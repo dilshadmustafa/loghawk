@@ -1,5 +1,5 @@
 """Authenticated standalone incident and incident-evidence APIs."""
-from datetime import date, datetime, timezone
+from datetime import date
 from typing import Literal
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
@@ -76,17 +76,6 @@ def listing(offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
 
 @router.post("", status_code=201)
 def create(body: IncidentCreate, user=Depends(require_authenticated_user)):
-    try:
-        start_time = datetime.fromisoformat(body.start_time.replace("Z", "+00:00"))
-        end_time = datetime.fromisoformat(body.end_time.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise HTTPException(422, "Incident times must be valid ISO-8601 timestamps.") from exc
-    if start_time.tzinfo is None:
-        start_time = start_time.replace(tzinfo=timezone.utc)
-    if end_time.tzinfo is None:
-        end_time = end_time.replace(tzinfo=timezone.utc)
-    if end_time < start_time:
-        raise HTTPException(422, "Incident end time must be at or after its start time.")
     return call(store.create, user, body.incident_id, body.summary, body.start_time, body.end_time,
                 body.severity, body.primary_service, body.services, body.details)
 

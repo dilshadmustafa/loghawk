@@ -3,7 +3,7 @@ import json
 from datetime import date, timedelta
 from uuid import uuid4
 from loghawk.database.database_layer import connect
-from loghawk.database.timestamps import utc_now
+from loghawk.database.timestamps import normalize_utc_interval, utc_now
 from loghawk.api.services import evidence_membership as membership
 
 MANAGERS = {"Administrator", "Power User"}
@@ -185,6 +185,9 @@ def add_incident(key,user,source_id,record_number):
                 db.execute("INSERT INTO rca_investigation_incidents (id,investigation_id,incident_id,created_at) VALUES (?,?,?,?)",(uuid4().hex,key,existing,utc_now()))
             incident=existing
         else:
+            details["start_time"], details["end_time"] = normalize_utc_interval(
+                details.get("start_time"), details.get("end_time")
+            )
             incident,now=uuid4().hex,utc_now()
             db.execute("INSERT INTO rca_incidents (id,userid,source_incident_id,primary_details_json,created_at,updated_at) VALUES (?,?,?,?,?,?)",(incident,parent["userid"],str(details.get("incident_id") or ""),encode(details),now,now))
             db.execute("INSERT INTO rca_investigation_incidents (id,investigation_id,incident_id,created_at) VALUES (?,?,?,?)",(uuid4().hex,key,incident,now))
@@ -240,6 +243,12 @@ def add_incidents(key, user, source_id, record_numbers):
                     db.execute("INSERT INTO rca_investigation_incidents (id,investigation_id,incident_id,created_at) VALUES (?,?,?,?)", (uuid4().hex, key, existing, now))
                 incident_id = existing
             else:
+                try:
+                    details["start_time"], details["end_time"] = normalize_utc_interval(
+                        details["start_time"], details["end_time"]
+                    )
+                except ValueError as exc:
+                    raise ValueError(f"Record {number}: {exc}") from exc
                 incident_id = uuid4().hex
                 db.execute("INSERT INTO rca_incidents (id,userid,source_incident_id,primary_details_json,created_at,updated_at) VALUES (?,?,?,?,?,?)", (incident_id, parent["userid"], str(details["incident_id"]), encode(details), now, now))
                 db.execute("INSERT INTO rca_investigation_incidents (id,investigation_id,incident_id,created_at) VALUES (?,?,?,?)", (uuid4().hex, key, incident_id, now))

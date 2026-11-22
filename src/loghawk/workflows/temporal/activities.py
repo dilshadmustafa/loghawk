@@ -46,15 +46,15 @@ async def run_stage_a(
     )
 
     from loghawk.feature_engineering import (
-        pyspark_s3_feature_engineering13
+        pyspark_s3_feature_engineering14
     )
 
     activity.logger.info(
         f"Stage A module: "
-        f"{pyspark_s3_feature_engineering13.__file__}"
+        f"{pyspark_s3_feature_engineering14.__file__}"
     )
 
-    result = pyspark_s3_feature_engineering13.run(
+    result = pyspark_s3_feature_engineering14.run(
         sources,
         output_path,
         mapping_root,
@@ -72,13 +72,13 @@ async def run_stage_a(
 @activity.defn
 async def run_stage_b_train(feature_root: str, model_root: str) -> str:
     """Train and persist grouped anomaly detector model artifacts."""
-    from loghawk.anomaly_detection import s3_anomaly_detector4
+    from loghawk.anomaly_detection import s3_anomaly_detector5
 
     activity.logger.info(
         f"Training Stage B models: {feature_root} -> {model_root}; "
-        f"module={s3_anomaly_detector4.__file__}"
+        f"module={s3_anomaly_detector5.__file__}"
     )
-    return s3_anomaly_detector4.train(feature_root, model_root)
+    return s3_anomaly_detector5.train(feature_root, model_root)
 
 
 @activity.defn
@@ -88,13 +88,13 @@ async def run_stage_b_detect(
     model_root: str,
 ) -> str:
     """Load trained artifacts and detect anomalies in grouped raw features."""
-    from loghawk.anomaly_detection import s3_anomaly_detector4
+    from loghawk.anomaly_detection import s3_anomaly_detector5
 
     activity.logger.info(
         f"Detecting Stage B anomalies: {feature_root} -> {anomaly_root}; "
-        f"models={model_root}; module={s3_anomaly_detector4.__file__}"
+        f"models={model_root}; module={s3_anomaly_detector5.__file__}"
     )
-    return s3_anomaly_detector4.detect(
+    return s3_anomaly_detector5.detect(
         feature_root, anomaly_root, model_root,
     )
 
@@ -114,19 +114,19 @@ async def run_stage_c(
     )
 
     from loghawk.correlation import (
-        event_correlation,
+        event_correlation2,
     )
 
     activity.logger.info(
         f"Stage C module: "
-        f"{event_correlation.__file__}"
+        f"{event_correlation2.__file__}"
     )
 
-    result = event_correlation.run(
+    result = event_correlation2.run(
         input_path,
         output_path,
         correlation_window_minutes=(
-            event_correlation.DEFAULT_CORRELATION_WINDOW_MINUTES
+            event_correlation2.DEFAULT_CORRELATION_WINDOW_MINUTES
         ),
     )
 

@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from loghawk.api.services import investigation_store as evidence_store
 from loghawk.database.database_layer import connect
-from loghawk.database.timestamps import utc_now
+from loghawk.database.timestamps import normalize_utc_interval, utc_now
 from loghawk.api.services import evidence_membership as membership
 
 MANAGERS = {"Administrator", "Power User"}
@@ -38,6 +38,9 @@ def create(user, source_incident_id, summary, start_time, end_time, severity, pr
     start_time, end_time = str(start_time).strip(), str(end_time).strip()
     if not source_incident_id or not start_time or not end_time:
         raise ValueError("Incident ID, start time, and end time are required.")
+    start_time, end_time = normalize_utc_interval(
+        start_time, end_time, assume_naive_utc=True
+    )
     if summary:
         details = dict(details or {})
         details["summary"] = summary
@@ -331,6 +334,12 @@ def create_from_import(user, source_id, record_numbers):
             if existing:
                 incident_id = existing
             else:
+                try:
+                    details["start_time"], details["end_time"] = normalize_utc_interval(
+                        details["start_time"], details["end_time"]
+                    )
+                except ValueError as exc:
+                    raise ValueError(f"Record {number}: {exc}") from exc
                 incident_id = uuid4().hex
                 db.execute(
                     "INSERT INTO rca_incidents (id,userid,source_incident_id,primary_details_json,created_at,updated_at) VALUES (?,?,?,?,?,?)",
