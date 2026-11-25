@@ -34,7 +34,12 @@ SEARCH_SCHEMA = {
 
 
 def tools():
+    from loghawk.api.services.investigation_raw_correlation import ANALYZE_RAW_LOGS_SCHEMA
     return [
+        {"type": "function", "function": {
+            "name": "analyze_raw_logs",
+            "description": "Ask the Reasoning model to correlate saved Raw logs by request/trace/span identifiers. The server selects records only by UTC time windows. Omit windows to use linked incidents; use a returned continuation to examine further batches. Explicit windows analyze surrounding context without adding evidence or changing linked incidents. No collector runs.",
+            "parameters": ANALYZE_RAW_LOGS_SCHEMA}},
         {"type": "function", "function": {
             "name": "search_knowledge",
             "description": "Retrieve saved RAG document excerpts as background knowledge, not live observations.",
@@ -130,9 +135,14 @@ def validate_model_assessment(value, aliases, references):
               *result["contradictions"], result["conclusion"]]
     # Check every supplied label before deduplicating and enforcing the configured cap.
     for claim in claims:
-        if any(label not in alias_to_reference for label in claim["references"]):
+        unknown = sorted({label for label in claim["references"]
+                          if label not in alias_to_reference})
+        if unknown:
+            shown = ", ".join(unknown[:10])
+            suffix = f" (+{len(unknown) - 10} more)" if len(unknown) > 10 else ""
             raise ValueError(
-                "Unknown or unavailable evidence label(s). Cite only the supplied E-labels."
+                f"Unknown or unavailable evidence label(s): {shown}{suffix}. "
+                "Cite only the supplied E-labels."
             )
     for claim in claims:
         labels = list(dict.fromkeys(claim["references"]))

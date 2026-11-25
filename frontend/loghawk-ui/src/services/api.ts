@@ -221,10 +221,12 @@ export const sendRcaMessage = (
   requestId?: string,
   model?: string,
   reasoningModel?: string,
+  rawlogCorrelationModel?: string,
 ) => request<import("../types/api").RcaAnswer>("/rca/chat", {
   method: "POST", body: JSON.stringify({
     messages, review_arguments: reviewArguments, redact_evidence: redactEvidence,
     investigation_id: investigationId || null, mode, model, reasoning_model: reasoningModel,
+    rawlog_correlation_model: rawlogCorrelationModel,
     request_id: requestId,
   }),
 });

@@ -78,6 +78,20 @@ def claim(request_id: str, userid: str, confirmation_id: str, origin_software: s
         if not row or row["origin_software"] != origin_software or row["status"] != "PENDING" or row["expires_at"] <= now():
             raise ValueError("Confirmation expired, already handled, or not owned by this user.")
         state = json.loads(row["state_json"])
+        # Requests created before dedicated correlation settings retain their original values.
+        saved_settings = json.loads(row["settings_json"] or "{}")
+        for suffix in ("model", "context_length", "max_tokens"):
+            key = "rawlog_correlation_" + suffix
+            previous = state.get("reasoning_" + suffix, saved_settings.get("LH_LLM_REASONING_" + suffix.upper()))
+            if key not in state and previous is not None:
+                state[key] = previous
+        previous_timeout = saved_settings.get(
+            "LH_LLM_RAWLOG_CORRELATION_TIMEOUT_SECONDS",
+            saved_settings.get("LH_LLM_RAW_CORRELATION_TIMEOUT_SECONDS"),
+        )
+        if previous_timeout is not None:
+            state.setdefault("rawlog_correlation_timeout_seconds", previous_timeout)
+        # raw_correlation_remaining_seconds is never replenished on confirmation.
         if state["pending"]["confirmation_id"] != confirmation_id:
             raise ValueError("This confirmation does not match the current proposal.")
         # Validation is performed before the one-use claim. Invalid input leaves it pending.
@@ -99,7 +113,7 @@ def record(request_id: str, target: dict, arguments: dict, status: str,
         "list_collectors": "discovery", "request_settings": "control",
         "stop_without_execution": "control", "search_knowledge": "knowledge_search",
         "finish_investigation": "assessment", "investigation_progress": "control",
-        "ai_explanation": "explanation",
+        "ai_explanation": "explanation", "analyze_raw_logs": "raw_correlation",
     }.get(target.get("name"), "collector"))
     timestamp = now()
     with connect("server") as db:
@@ -123,6 +137,19 @@ def record(request_id: str, target: dict, arguments: dict, status: str,
                     target.get("artifact_id"), status, json.dumps(arguments), evidence, run_id,
                     timestamp, None if status in {"RUNNING", "EXPLANATION_RUNNING"} else timestamp, timestamp, tool_type))
     return call_id
+
+
+def _raw_correlation_report(event: dict) -> dict | None:
+    """Expose structured correlation reports without treating them as collectors."""
+    if event.get("tool_type") != "raw_correlation":
+        return None
+    try:
+        value = json.loads(event.get("result_text") or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(value, dict) or not isinstance(value.get("coverage"), dict):
+        return None
+    return value
 
 
 def execution_summary(request_id: str) -> dict:
@@ -159,7 +186,8 @@ def execution_summary(request_id: str) -> dict:
                            if status in {"RUNNING", "COMPLETED", "FAILED"} else None,
                        "status": status, "run_id": row["run_id"],
                        "evidence": row["result_text"] if status in {"COMPLETED", "FAILED"} else None,
-                       "reason": row["result_text"] if status in {"REJECTED", "CANCELLED"} else None})
+                       "reason": row["result_text"] if status in {"REJECTED", "CANCELLED"} else None,
+                       "raw_correlation": _raw_correlation_report(dict(row))})
     try:
         request_settings = json.loads(request["settings_json"] or "{}")
     except (TypeError, ValueError):
@@ -282,7 +310,8 @@ def explanation_info(request_id: str) -> dict | None:
 def settings_snapshot() -> dict:
     from loghawk import config
     names = ("MODEL", "CONTEXT_LENGTH", "MAX_TOKENS", "MAX_DISCOVERY_CALLS",
-             "MAX_EXECUTION_REQUESTS", "MAX_MODEL_TURNS", "MAX_RAG_SEARCHES", "TIMEOUT_SECONDS",
+             "MAX_EXECUTION_REQUESTS", "MAX_MODEL_TURNS", "MAX_RAG_SEARCHES",
+             "MAX_RAW_CORRELATION_CALLS", "TIMEOUT_SECONDS",
              "MODEL_CALL_TIMEOUT_SECONDS", "MAX_RESULT_CHARS")
     settings = {"LH_LLM_TOOL_" + name: getattr(config, "LH_LLM_TOOL_" + name) for name in names}
     settings.update({
@@ -290,6 +319,11 @@ def settings_snapshot() -> dict:
         "LH_LLM_REASONING_CONTEXT_LENGTH": config.LH_LLM_REASONING_CONTEXT_LENGTH,
         "LH_LLM_REASONING_MAX_TOKENS": config.LH_LLM_REASONING_MAX_TOKENS,
         "LH_LLM_REASONING_TIMEOUT_SECONDS": config.LH_LLM_REASONING_TIMEOUT_SECONDS,
+        "LH_LLM_RAWLOG_CORRELATION_MODEL": config.LH_LLM_RAWLOG_CORRELATION_MODEL,
+        "LH_LLM_RAWLOG_CORRELATION_MODEL_LIST": list(config.LH_LLM_RAWLOG_CORRELATION_MODEL_LIST),
+        "LH_LLM_RAWLOG_CORRELATION_CONTEXT_LENGTH": config.LH_LLM_RAWLOG_CORRELATION_CONTEXT_LENGTH,
+        "LH_LLM_RAWLOG_CORRELATION_MAX_TOKENS": config.LH_LLM_RAWLOG_CORRELATION_MAX_TOKENS,
+        "LH_LLM_RAWLOG_CORRELATION_TIMEOUT_SECONDS": config.LH_LLM_RAWLOG_CORRELATION_TIMEOUT_SECONDS,
     })
     return settings
 
@@ -393,6 +427,29 @@ def _json_fields(row, fields):
     return result
 
 
+def _raw_correlation_links(events, invocations, views) -> dict:
+    """Use explicit audit relationships, including evidence views from older requests."""
+    event_ids = {
+        event["id"] for event in events
+        if event["tool_type"] == "raw_correlation" or event["collector_name"] == "analyze_raw_logs"
+    }
+    candidates = {}
+    for view in views:
+        if (view["stage"] == "raw_log_correlation_input" and view["invocation_id"]
+                and view["tool_call_id"] in event_ids):
+            candidates.setdefault(view["invocation_id"], set()).add(view["tool_call_id"])
+    links = {}
+    for invocation in invocations:
+        if invocation["stage"] != "raw_log_correlation":
+            continue
+        explicit = (invocation.get("settings") or {}).get("tool_call_id")
+        if isinstance(explicit, str) and explicit in event_ids:
+            links[invocation["id"]] = explicit
+        elif len(candidates.get(invocation["id"], ())) == 1:
+            links[invocation["id"]] = next(iter(candidates[invocation["id"]]))
+    return links
+
+
 def _activity_summary(event: dict) -> str:
     """Summarize bounded evidence metadata; never return collector payload fragments."""
     status, kind = event["status"], event["tool_type"]
@@ -401,6 +458,7 @@ def _activity_summary(event: dict) -> str:
     if status in {"RUNNING", "EXPLANATION_RUNNING"}:
         return {"explanation": "Waiting for model response.",
                 "knowledge_search": "Searching indexed runbooks.",
+                "raw_correlation": "Preparing raw events or waiting for AI correlation.",
                 "discovery": "Discovering collectors."}.get(kind, "Collector running.")
     if status == "COMPLETED":
         try:
@@ -416,6 +474,8 @@ def _activity_summary(event: dict) -> str:
             if isinstance(collectors, list):
                 return f"{len(collectors)} eligible collectors found."
             return "Collector discovery completed."
+        if kind == "raw_correlation":
+            return "Raw-log analysis saved; review findings and coverage in RCA History."
         if kind == "collector":
             result = value.get("result", {}) if isinstance(value, dict) else {}
             data = result.get("data", {}) if isinstance(result, dict) else {}
@@ -438,6 +498,11 @@ def _activity_summary(event: dict) -> str:
                                     else f"Execution succeeded; {count} {noun} returned.")
             return "Execution succeeded; evidence saved."
         return "Assessment completed." if kind == "assessment" else "Completed."
+    if kind == "raw_correlation" and status == "FAILED":
+        return "Raw-log analysis failed; saved inputs and diagnostics are available in RCA History."
+    if (kind == "collector" and status == "REJECTED" and event.get("result_preview") ==
+            "Duplicate collector/version/arguments request; no collector ran again. Use saved evidence or finish."):
+        return "Duplicate collector request skipped; review the earlier saved result."
     return {"FAILED": "Execution failed; details are available in RCA History.",
             "REJECTED": "Request rejected; details are available in RCA History.",
             "CANCELLED": "Cancelled by the user.", "CONFIRMED": "Execution confirmed.",
@@ -466,8 +531,12 @@ def progress_detail(request_id: str, userid: str, *, origin_software: str = "web
         ).fetchall()
         invocations = db.execute(
             "SELECT id, stage, invocation_number, status, started_at, completed_at, duration_ms, "
-            "error_text, settings_json FROM rca_llm_invocations WHERE request_id = ? "
+            "error_text, configured_model, settings_json FROM rca_llm_invocations WHERE request_id = ? "
             "ORDER BY invocation_number, id", (request_id,),
+        ).fetchall()
+        views = db.execute(
+            "SELECT tool_call_id, invocation_id, stage FROM rca_evidence_views "
+            "WHERE request_id = ? AND stage = 'raw_log_correlation_input'", (request_id,),
         ).fetchall()
         investigation = db.execute(
             "SELECT investigation_id FROM rca_investigation_requests WHERE request_id = ?", (request_id,),
@@ -483,15 +552,15 @@ def progress_detail(request_id: str, userid: str, *, origin_software: str = "web
         event["summary"] = _activity_summary(event)
         event.pop("result_preview", None)
         public_events.append(event)
-    public_invocations = []
-    for item in invocations:
-        invocation = _json_fields(item, ["settings_json"])
+    public_invocations = [_json_fields(item, ["settings_json"]) for item in invocations]
+    links = _raw_correlation_links(public_events, public_invocations, views)
+    for invocation in public_invocations:
+        invocation["tool_call_id"] = links.get(invocation["id"])
         invocation["settings"] = {key: value for key, value in (invocation.get("settings") or {}).items()
                                   if key in {"effective_timeout_seconds", "context_preparation"}}
-        public_invocations.append(invocation)
     revision = sha256(json.dumps(
         [status, row["updated_at"], [(e["id"], e["status"], e["completed_at"]) for e in events],
-         [(i["id"], i["status"], i["completed_at"]) for i in invocations]],
+         [(i["id"], i["status"], i["completed_at"]) for i in invocations], links],
         separators=(",", ":"),
     ).encode()).hexdigest()
     result = {"id": request_id, "request_id": request_id, "status": status,
@@ -615,8 +684,13 @@ def history_detail(request_id, user):
     if isinstance(detail.get("settings"), dict):
         detail["settings"].pop("submission_hash", None)
     detail["events"] = [_json_fields(r, ["arguments_json"]) for r in events]
+    for event in detail["events"]:
+        event["raw_correlation"] = _raw_correlation_report(event)
     detail["invocations"] = [_json_fields(r, ["settings_json", "usage_json"]) for r in invocations]
     detail["evidence_views"] = [_json_fields(r, ["transformation_json"]) for r in views]
+    links = _raw_correlation_links(detail["events"], detail["invocations"], views)
+    for invocation in detail["invocations"]:
+        invocation["tool_call_id"] = links.get(invocation["id"])
     from loghawk.api.services.investigation_context import saved
     detail["investigation"] = saved(request_id)
     detail["execution"] = execution_summary(request_id)

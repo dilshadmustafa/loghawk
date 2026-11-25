@@ -1,6 +1,50 @@
 Title: Prometheus Queries and Evidence Interpretation
 Scope: LogHawk Kind demo, namespace loghawk-demo.
 
+Build queries from discovered metrics:
+Use prometheus-discover before guessing a metric's type or labels.
+- operation=metric_names and metric_prefix=kube_pod_ finds bounded names.
+- operation=metric_details and metric_name=kube_pod_status_ready returns
+  current type metadata and observed label sets.
+- Supply the historical incident start_time/end_time with explicit Z or
+  offset when inspecting names/series for an old incident. Both omitted
+  uses the last hour. Optional label_filters are exact observed values.
+- Discovery uses the same collector execution budget as metric queries.
+  Reuse saved discovery and reserve an execution for the actual query.
+- Metadata may be unavailable or conflicting. Current metadata is not
+  historical type evidence. Series discovery can return labels for series
+  without samples inside the requested window. Respect omission notices.
+
+Pod readiness (example only; confirm these names and labels first):
+kube_pod_status_ready{
+  namespace="loghawk-demo",pod=~"payment-service-.*",condition="true"
+}
+A readiness value describes the pod condition, not successful payments.
+
+Restarts during a recent five-minute window (verify counter type):
+increase(kube_pod_container_status_restarts_total{
+  namespace="loghawk-demo",pod=~"payment-service-.*"
+}[5m])
+For old incidents, evaluate through the historical range collector at
+incident times. Missing samples or resets can limit interpretation.
+
+Selector and metric rules:
+- Regex label matches are fully anchored. pod=~"payment-service" matches
+  only that complete pod name, not payment-service-<deployment suffix>.
+- Prefer observed full names. Use payment-service-.* only if observed
+  names support that pattern; never broaden a selector automatically.
+- job, pod, service and namespace values differ by metric and installation.
+  Inspect labels instead of assuming a Kubernetes Service equals a job.
+- up{job="kube-state-metrics"} describes scraping of that exporter target.
+  Its target pod is not the payment-service pod represented by pod metrics.
+- kube_pod_info is an information gauge. Do not apply rate/increase to it
+  or to readiness gauges. Use rate/increase for confirmed counters or
+  confirmed counter components.
+- For application errors and latency, use the demo request counters and
+  histogram metrics below, after confirming their names and label values.
+- A connection refusal or authentication failure prevents collection.
+  Trying different PromQL against the same endpoint cannot fix it.
+
 Recent request rate by service and response status:
 sum by (service, status) (
   rate(demo_requests_total{namespace="loghawk-demo"}[5m])

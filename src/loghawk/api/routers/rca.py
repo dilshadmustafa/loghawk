@@ -16,6 +16,7 @@ class ChatRequest(BaseModel):
     mode: Literal["quality", "balanced", "performance"] = rca_profiles.DEFAULT_MODE
     model: str | None = Field(default=None, min_length=1, max_length=200)
     reasoning_model: str | None = Field(default=None, min_length=1, max_length=200)
+    rawlog_correlation_model: str | None = Field(default=None, min_length=1, max_length=200)
     request_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
 class Confirmation(BaseModel):
@@ -33,7 +34,8 @@ def chat(body: ChatRequest, user: dict = Depends(require_webui_user)) -> dict:
             body.messages, user["userid"], origin_software="web",
             review_arguments=body.review_arguments, redact_evidence=body.redact_evidence,
             investigation_id=body.investigation_id, mode=body.mode, model=body.model,
-            reasoning_model=body.reasoning_model, request_id=body.request_id,
+            reasoning_model=body.reasoning_model,
+            rawlog_correlation_model=body.rawlog_correlation_model, request_id=body.request_id,
         )
     except collector_tool_store.ExistingRequest as exc:
         # A duplicate follows the original request through the progress endpoint.

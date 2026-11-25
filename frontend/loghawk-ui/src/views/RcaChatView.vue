@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter, onBeforeRouteUpdate } from "vue-router";
 import { ApiError, sendRcaMessage, confirmRcaCollector, retryRcaExplanation, regenerateRcaExplanation, getRcaProfiles, getRcaProgress, getCurrentUser, listInvestigations } from "../services/api";
 import RcaLiveProgress from "../components/RcaLiveProgress.vue";
-import type { Investigation, RcaMessage, RcaAnswer, RcaExecutionSummary, RcaMode, RcaProfile, RcaLiveProgress as Progress } from "../types/api";
+import type { Investigation, RcaMessage, RcaAnswer, RcaExecutionSummary, RcaRawCorrelationReport, RcaMode, RcaProfile, RcaLiveProgress as Progress } from "../types/api";
 type ChatEntry = RcaMessage & { requestId?: string; execution?: RcaExecutionSummary; explanation?: RcaAnswer["explanation"] };
-type SavedRequest = { id: string; mode: RcaMode; model?: string; reasoningModel?: string; startedAt: string; baseline: string; operationLabel: string; reviewArguments: boolean; redactEvidence: boolean; confirmationId?: string; explanationAttempts?: number; investigationId?: string };
+type SavedRequest = { id: string; mode: RcaMode; model?: string; reasoningModel?: string; rawlogCorrelationModel?: string; startedAt: string; baseline: string; operationLabel: string; reviewArguments: boolean; redactEvidence: boolean; confirmationId?: string; explanationAttempts?: number; investigationId?: string };
 const route = useRoute(), router = useRouter();
 const investigationId = computed(() => typeof route.query.investigation === "string" ? route.query.investigation : "");
 const directEntry = ref(!investigationId.value);
@@ -42,6 +42,24 @@ const availableReasoningModels = ref<string[]>([]);
 const defaultReasoningModel = ref("");
 const selectedReasoningModel = ref("");
 const requestReasoningModel = ref("");
+const availableRawlogCorrelationModels = ref<string[]>([]);
+const defaultRawlogCorrelationModel = ref("");
+const selectedRawlogCorrelationModel = ref("");
+const requestRawlogCorrelationModel = ref("");
+const rawlogCorrelationModels = computed(() => {
+  const configured = availableRawlogCorrelationModels.value.length
+    ? availableRawlogCorrelationModels.value
+    : defaultRawlogCorrelationModel.value ? [defaultRawlogCorrelationModel.value] : [];
+  const selected = selectedRawlogCorrelationModel.value;
+  return (busy.value || pending.value || uncertain.value) && selected && !configured.includes(selected)
+    ? [selected, ...configured] : configured;
+});
+watch([busy, pending, uncertain, rawlogCorrelationModels], () => {
+  if (busy.value || pending.value || uncertain.value) return;
+  if (!rawlogCorrelationModels.value.includes(selectedRawlogCorrelationModel.value)) {
+    selectedRawlogCorrelationModel.value = defaultRawlogCorrelationModel.value;
+  }
+});
 const retryReasoningModel = ref("");
 const retryReasoningModels = computed(() =>
   availableReasoningModels.value.length ? availableReasoningModels.value
@@ -58,6 +76,7 @@ const checkedAt = ref<number | null>(null);
 const connectionMessage = ref("");
 const waitingForAction = ref(false);
 const operationLabel = ref("Submitting request");
+const finalResponse = ref<{ status: string; receivedAt: number } | null>(null);
 const conversation = computed(() => {
   const entries: { message?: ChatEntry; showProgress?: boolean }[] = messages.value.map(message => ({ message }));
   if (activeId.value) entries.splice(progressAnchor.value + 1, 0, { showProgress: true });
@@ -65,14 +84,26 @@ const conversation = computed(() => {
 });
 const assessmentCitations = (references: string[], execution?: RcaExecutionSummary) =>
   references.map(reference => execution?.assessment_citations?.[reference] ?? "Evidence citation unavailable").join("; ");
+const rawCoverage = (report: RcaRawCorrelationReport) => {
+  const labels: Record<string, string> = {
+    selected_records: "Selected records", eligible_records: "Eligible records", examined_records: "Examined records",
+    included_records: "Included in model input", omitted_records: "Omitted records",
+    invalid_timestamp_records: "Invalid timestamps", timezone_unresolved_records: "Unresolved time zones",
+    outside_window_records: "Outside the time window", oversized_records: "Records exceeding the size limit",
+  };
+  return Object.entries(labels).flatMap(([key, label]) => typeof report.coverage?.[key] === "number"
+    ? [{ label, value: report.coverage[key] as number }] : []);
+};
 let storageKey = "", baseline = "", operation = 0, resolved = false, disposed = false, postInFlight = false;
 let confirmationId = "", explanationAttempts: number | undefined;
 let timer: number | undefined;
 let pollController: AbortController | undefined;
+let finalSnapshotController: AbortController | undefined;
 
 function saveActive() {
   if (!storageKey || !activeId.value) return;
   const value: SavedRequest = { id: activeId.value, mode: requestMode.value, model: requestModel.value, reasoningModel: requestReasoningModel.value, startedAt: startedAt.value,
+    rawlogCorrelationModel: requestRawlogCorrelationModel.value,
     baseline, operationLabel: operationLabel.value, reviewArguments: reviewInputArgs.value, redactEvidence: redactEvidence.value,
     confirmationId, explanationAttempts, investigationId: requestInvestigationId.value };
   try { sessionStorage.setItem(storageKey, JSON.stringify(value)); } catch { /* Polling remains available in this page. */ }
@@ -83,12 +114,14 @@ function stopPolling() {
   timer = undefined;
   pollController?.abort();
   pollController = undefined;
+  finalSnapshotController?.abort();
+  finalSnapshotController = undefined;
 }
 function isCurrent(current: number) { return !disposed && current === operation; }
 function resetTracking() {
   stopPolling(); ++operation; resolved = true; clearSaved();
   activeId.value = ""; progress.value = null; checkedAt.value = null; connectionMessage.value = "";
-  waitingForAction.value = false; busy.value = false; uncertain.value = false;
+  waitingForAction.value = false; finalResponse.value = null; busy.value = false; uncertain.value = false;
 }
 function requestNewChat() {
   if (busy.value || pending.value || uncertain.value) return;
@@ -167,6 +200,18 @@ function loadMoreInvestigations() {
 function formatEvidence(evidence: string): string {
   try { return JSON.stringify(JSON.parse(evidence), null, 2); } catch { return evidence; }
 }
+function firstSavedErrorLine(evidence: string | null | undefined): string {
+  if (!evidence) return "";
+  try {
+    const saved = JSON.parse(evidence) as Record<string, unknown>;
+    const result = saved.result && typeof saved.result === "object"
+      ? saved.result as Record<string, unknown> : saved;
+    const diagnostic = [result.stderr, result.error, saved.error]
+      .find(value => typeof value === "string" && value.trim());
+    return typeof diagnostic === "string"
+      ? diagnostic.split(/\r?\n/).find(line => line.trim())?.trim() ?? "" : "";
+  } catch { return ""; }
+}
 function receive(answer: RcaAnswer) {
   pending.value = answer.pending ? answer : null;
   argumentDraft.value = answer.pending ? JSON.stringify(answer.pending.arguments, null, 2) : "";
@@ -195,6 +240,12 @@ function applySnapshot(value: Progress) {
     requestReasoningModel.value = savedReasoningModel;
     if (busy.value || pending.value || uncertain.value) selectedReasoningModel.value = savedReasoningModel;
   }
+  const savedRawlogCorrelationModel = value.settings?.rawlog_correlation_model
+    ?? value.live_progress?.rawlog_correlation_model ?? value.settings?.reasoning_model;
+  if (typeof savedRawlogCorrelationModel === "string" && savedRawlogCorrelationModel) {
+    requestRawlogCorrelationModel.value = savedRawlogCorrelationModel;
+    if (busy.value || pending.value || uncertain.value) selectedRawlogCorrelationModel.value = savedRawlogCorrelationModel;
+  }
   if (savedMode === "quality" || savedMode === "balanced" || savedMode === "performance") {
     requestMode.value = savedMode;
     if (busy.value || pending.value || uncertain.value) mode.value = savedMode;
@@ -202,14 +253,32 @@ function applySnapshot(value: Progress) {
   requestInvestigationId.value = value.investigation_id || requestInvestigationId.value;
 }
 async function finishSnapshot(current: number) {
+  const requestId = activeId.value;
+  const controller = new AbortController();
+  finalSnapshotController = controller;
+  const timeout = window.setTimeout(() => controller.abort(), 10000);
   try {
-    const value = await getRcaProgress(activeId.value);
-    if (!isCurrent(current)) return;
+    const value = await getRcaProgress(requestId, controller.signal);
+    if (!isCurrent(current) || activeId.value !== requestId) return;
+    if (value.snapshot_stale || !value.answer) throw new Error("Saved status is still updating.");
+    if (!!pending.value !== !!value.answer.pending) {
+      pending.value = value.answer.pending ? value.answer : null;
+      argumentDraft.value = value.answer.pending ? JSON.stringify(value.answer.pending.arguments, null, 2) : "";
+    }
     applySnapshot(value); waitingForAction.value = false; connectionMessage.value = "";
-  } catch {
-    if (!isCurrent(current)) return;
-    connectionMessage.value = "The response was received. Reconnecting to refresh its recorded activity…";
+    finalResponse.value = null;
+    if (!value.answer.pending) clearSaved();
+  } catch (e) {
+    if (!isCurrent(current) || activeId.value !== requestId) return;
+    if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
+      connectionMessage.value = "Timeline refresh requires a valid session. Sign in again to reconnect to this request.";
+      return;
+    }
+    connectionMessage.value = "The response is saved below. Timeline refresh was interrupted; retrying. RCA History has the recorded result.";
     timer = window.setTimeout(() => { void finishSnapshot(current); }, 2000);
+  } finally {
+    window.clearTimeout(timeout);
+    if (finalSnapshotController === controller) finalSnapshotController = undefined;
   }
 }
 function settle(answer: RcaAnswer, current: number) {
@@ -219,10 +288,11 @@ function settle(answer: RcaAnswer, current: number) {
   waitingForAction.value = false; baseline = ""; confirmationId = ""; explanationAttempts = undefined;
   connectionMessage.value = ""; error.value = "";
   receive(answer);
+  finalResponse.value = answer.pending ? null : { status: answer.status || "COMPLETED", receivedAt: Date.now() };
   if (!answer.request_id) { clearSaved(); activeId.value = ""; progress.value = null; return; }
-  if (answer.pending) saveActive(); else clearSaved();
   waitingForAction.value = true;
   operationLabel.value = answer.pending ? "Awaiting collector confirmation" : "Request finished; refreshing recorded activity";
+  saveActive();
   void finishSnapshot(current);
 }
 async function poll(current: number) {
@@ -267,7 +337,7 @@ function beginTracking(id: string, label: string, previousRevision = "", restore
   stopPolling(); const current = ++operation;
   if (activeId.value !== id) { progress.value = null; checkedAt.value = null; }
   activeId.value = id; requestMode.value = mode.value; startedAt.value = restoredAt || new Date().toISOString(); baseline = previousRevision;
-  operationLabel.value = label; waitingForAction.value = !!previousRevision || !progress.value;
+  operationLabel.value = label; waitingForAction.value = !!previousRevision || !progress.value; finalResponse.value = null;
   resolved = false; busy.value = true; uncertain.value = false; error.value = ""; connectionMessage.value = "";
   saveActive();
   timer = window.setTimeout(() => { void poll(current); }, 0);
@@ -288,6 +358,11 @@ async function initialize() {
     selectedReasoningModel.value = defaultReasoningModel.value;
     requestReasoningModel.value = defaultReasoningModel.value;
     retryReasoningModel.value = defaultReasoningModel.value;
+    availableRawlogCorrelationModels.value = available.rawlog_correlation_models || [];
+    defaultRawlogCorrelationModel.value = availableRawlogCorrelationModels.value[0]
+      || available.default_rawlog_correlation_model || "";
+    selectedRawlogCorrelationModel.value = defaultRawlogCorrelationModel.value;
+    requestRawlogCorrelationModel.value = defaultRawlogCorrelationModel.value;
     defaultMode.value = available.default_mode;
     mode.value = available.default_mode;
     requestMode.value = available.default_mode;
@@ -299,6 +374,10 @@ async function initialize() {
       mode.value = saved.mode;
       if (saved.model) { selectedModel.value = saved.model; requestModel.value = saved.model; }
       if (saved.reasoningModel) { selectedReasoningModel.value = saved.reasoningModel; requestReasoningModel.value = saved.reasoningModel; }
+      if (saved.rawlogCorrelationModel) {
+        selectedRawlogCorrelationModel.value = saved.rawlogCorrelationModel;
+        requestRawlogCorrelationModel.value = saved.rawlogCorrelationModel;
+      }
       reviewInputArgs.value = saved.reviewArguments; redactEvidence.value = saved.redactEvidence;
       confirmationId = saved.confirmationId || ""; explanationAttempts = saved.explanationAttempts;
       requestInvestigationId.value = saved.investigationId || "";
@@ -336,9 +415,16 @@ async function send() {
   confirmationId = ""; explanationAttempts = undefined; requestInvestigationId.value = investigationId.value;
   requestModel.value = selectedModel.value || defaultModel.value;
   requestReasoningModel.value = selectedReasoningModel.value || defaultReasoningModel.value;
+  requestRawlogCorrelationModel.value = selectedRawlogCorrelationModel.value || defaultRawlogCorrelationModel.value;
   const current = beginTracking(id, "Submitting request");
   postInFlight = true;
-  try { settle(await sendRcaMessage(history, reviewInputArgs.value, redactEvidence.value, investigationId.value, mode.value, id, requestModel.value, requestReasoningModel.value), current); }
+  try {
+    settle(await sendRcaMessage(
+      history, reviewInputArgs.value, redactEvidence.value, investigationId.value,
+      mode.value, id, requestModel.value, requestReasoningModel.value,
+      requestRawlogCorrelationModel.value || undefined,
+    ), current);
+  }
   catch (e) {
     if (!isCurrent(current) || resolved) return;
     if (e instanceof ApiError && e.executionNotStarted) {
@@ -494,7 +580,8 @@ async function decide(approved: boolean) {
         <p class="mode-limits">Effective maximums: {{ selectedProfile.limits.MAX_MODEL_TURNS }} model turns ·
           {{ selectedProfile.limits.MAX_DISCOVERY_CALLS }} discovery requests ·
           {{ selectedProfile.limits.MAX_EXECUTION_REQUESTS }} execution requests ·
-          {{ selectedProfile.limits.MAX_RAG_SEARCHES }} RAG searches</p>
+          {{ selectedProfile.limits.MAX_RAG_SEARCHES }} RAG searches<template v-if="currentInvestigationId && selectedProfile.limits.MAX_RAW_CORRELATION_CALLS != null"> ·
+          {{ selectedProfile.limits.MAX_RAW_CORRELATION_CALLS }} raw-log correlations</template></p>
         <p v-if="selectedProfile.limited_by_configuration">Administrator limits reduce this mode's preset.</p>
         <p v-if="!investigationId">RAG searches are available when this chat is linked to an investigation.</p>
       </template>
@@ -502,11 +589,11 @@ async function decide(approved: boolean) {
     </fieldset>
     <button v-if="!ready && error" @click="initialize">Reload investigation modes</button>
     <section
-      v-if="availableModels.length || availableReasoningModels.length"
+      v-if="availableModels.length || availableReasoningModels.length || rawlogCorrelationModels.length"
       class="model-routing"
       aria-labelledby="model-routing-title">
       <h2 id="model-routing-title">Model routing</h2>
-      <div class="model-routing-grid">
+      <div class="model-routing-grid" :class="{ 'with-rawlog-model': rawlogCorrelationModels.length }">
         <div v-if="availableModels.length" class="rca-model-picker">
           <label for="rca-investigation-model">Investigation model</label>
           <select id="rca-investigation-model" v-model="selectedModel" :disabled="!ready || busy || !!pending || uncertain">
@@ -519,7 +606,15 @@ async function decide(approved: boolean) {
           <select id="rca-reasoning-model" v-model="selectedReasoningModel" :disabled="!ready || busy || !!pending || uncertain">
             <option v-for="item in availableReasoningModels" :key="item" :value="item">{{ item }}</option>
           </select>
-          <p>Analyzes evidence and writes the assessment.</p>
+          <p>Reviews evidence and writes the assessment.</p>
+        </div>
+        <div v-if="rawlogCorrelationModels.length" class="rca-model-picker">
+          <label for="rca-rawlog-correlation-model">Raw-log correlation model</label>
+          <select id="rca-rawlog-correlation-model" v-model="selectedRawlogCorrelationModel"
+            :disabled="!ready || busy || !!pending || uncertain">
+            <option v-for="item in rawlogCorrelationModels" :key="item" :value="item">{{ item }}</option>
+          </select>
+          <p>Correlates saved raw logs for linked investigations.</p>
         </div>
       </div>
     </section>
@@ -549,7 +644,9 @@ async function decide(approved: boolean) {
             <p>Model turns: {{ message.execution.loop_progress.model_turns }} / {{ message.execution.loop_progress.limits.MAX_MODEL_TURNS }}
               · Discovery requests: {{ message.execution.loop_progress.discovery_calls }} / {{ message.execution.loop_progress.limits.MAX_DISCOVERY_CALLS }}
               · Execution requests: {{ message.execution.loop_progress.execution_requests }} / {{ message.execution.loop_progress.limits.MAX_EXECUTION_REQUESTS }}
-              · RAG searches: {{ message.execution.loop_progress.knowledge_searches }}<template v-if="message.execution.loop_progress.limits.MAX_RAG_SEARCHES != null"> / {{ message.execution.loop_progress.limits.MAX_RAG_SEARCHES }}</template></p>
+              · RAG searches: {{ message.execution.loop_progress.knowledge_searches }}<template v-if="message.execution.loop_progress.limits.MAX_RAG_SEARCHES != null"> / {{ message.execution.loop_progress.limits.MAX_RAG_SEARCHES }}</template>
+              <template v-if="message.execution.loop_progress.raw_correlation_calls != null && (currentInvestigationId || message.execution.loop_progress.raw_correlation_calls > 0)"> · Raw-log correlations: {{ message.execution.loop_progress.raw_correlation_calls }}<template v-if="message.execution.loop_progress.limits.MAX_RAW_CORRELATION_CALLS != null"> / {{ message.execution.loop_progress.limits.MAX_RAW_CORRELATION_CALLS }}</template></template></p>
+            <p v-if="currentInvestigationId && message.execution.loop_progress.raw_correlation_remaining_seconds != null">Raw-log correlation budget at last update: {{ Math.max(0, Math.floor(message.execution.loop_progress.raw_correlation_remaining_seconds)) }} seconds</p>
             <p v-if="message.execution.loop_progress.stop_reason">{{ message.execution.loop_progress.stop_reason }}</p>
           </div>
           <details v-if="message.execution.assessment">
@@ -564,18 +661,38 @@ async function decide(approved: boolean) {
           </details>
           <ul v-if="message.execution.events.length">
             <li v-for="(event, eventIndex) in message.execution.events" :key="eventIndex">
-              <span v-if="event.tool_type === 'knowledge_search'">RAG search · </span>
-              {{ event.collector === 'unknown' ? 'Tool request' : event.collector }}
+              {{ event.tool_type === 'raw_correlation' || event.collector === 'analyze_raw_logs' ? 'Raw-log correlation'
+                : event.tool_type === 'knowledge_search' ? 'RAG search' : event.collector === 'unknown' ? 'Tool request' : event.collector }}
               <span v-if="event.version"> · Version {{ event.version }}</span> — {{ event.status }}
               <span v-if="event.run_id"> · Run {{ event.run_id }}</span>
+              <p v-if="event.status === 'FAILED' && (event.tool_type === 'collector' || !event.tool_type) && firstSavedErrorLine(event.evidence)">Failure: {{ firstSavedErrorLine(event.evidence) }}</p>
               <div v-if="event.reason">{{ event.reason }}</div>
               <details v-if="event.arguments">
                 <summary>Input arguments</summary>
                 <pre>{{ JSON.stringify(event.arguments, null, 2) }}</pre>
               </details>
+              <details v-if="event.raw_correlation" class="raw-correlation-report" open>
+                <summary>Saved raw-log correlation report</summary>
+                <p>Uses the saved, redacted request evidence. Findings apply to the recorded coverage below.</p>
+                <p v-if="event.raw_correlation.status">Report status: {{ event.raw_correlation.status.replaceAll('_', ' ') }}</p>
+                <p v-if="event.raw_correlation.error">{{ event.raw_correlation.error }}</p>
+                <p v-if="event.raw_correlation.notice">{{ event.raw_correlation.notice }}</p>
+                <dl class="raw-coverage"><div v-for="item in rawCoverage(event.raw_correlation)" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ item.value }}</dd></div></dl>
+                <p v-if="event.raw_correlation.next_cursor">More selected records remain available for a later correlation call.</p>
+                <template v-if="event.raw_correlation.assessment">
+                  <h4>Observations</h4><ul><li v-for="(claim, n) in event.raw_correlation.assessment.observations" :key="n">{{ claim.text }} <code>{{ assessmentCitations(claim.references, message.execution) }}</code></li></ul>
+                  <h4>Hypotheses</h4><ul><li v-for="(claim, n) in event.raw_correlation.assessment.hypotheses" :key="n">{{ claim.text }} <code>{{ assessmentCitations(claim.references, message.execution) }}</code></li></ul>
+                  <h4>Contradictions</h4><ul><li v-for="(claim, n) in event.raw_correlation.assessment.contradictions" :key="n">{{ claim.text }} <code>{{ assessmentCitations(claim.references, message.execution) }}</code></li></ul>
+                  <h4>Missing evidence</h4><ul><li v-for="(item, n) in event.raw_correlation.assessment.missing_evidence" :key="n">{{ item }}</li></ul>
+                  <h4>Conclusion</h4><p>{{ event.raw_correlation.assessment.conclusion.text }} <code>{{ assessmentCitations(event.raw_correlation.assessment.conclusion.references, message.execution) }}</code></p>
+                  <h4>Next steps</h4><ul><li v-for="(item, n) in event.raw_correlation.assessment.next_steps" :key="n">{{ item }}</li></ul>
+                </template>
+                <details v-if="event.raw_correlation.supporting_records?.length"><summary>Supporting raw records · {{ event.raw_correlation.supporting_records.length }}</summary><pre>{{ JSON.stringify(event.raw_correlation.supporting_records, null, 2) }}</pre></details>
+                <details v-if="event.raw_correlation.coverage"><summary>Coverage details</summary><pre>{{ JSON.stringify(event.raw_correlation.coverage, null, 2) }}</pre></details>
+              </details>
               <details v-if="event.evidence">
-                <summary>{{ event.tool_type === "knowledge_search" ? "RAG excerpts · background knowledge" : event.tool_type === "assessment" ? "Assessment" : "Collector evidence" }}</summary>
-                <p>
+                <summary>{{ event.tool_type === "knowledge_search" ? "RAG excerpts · background knowledge" : event.tool_type === "assessment" ? "Assessment" : event.tool_type === "raw_correlation" ? "Saved correlation data" : "Collector evidence" }}</summary>
+                <p v-if="event.tool_type !== 'raw_correlation'">
                   {{ event.tool_type === "knowledge_search" || message.execution.evidence_redaction_enabled
                     ? "Sensitive-value redaction was enabled for this request; output may also be truncated."
                     : "Sensitive-value redaction was disabled for this request; output may also be truncated." }}
@@ -601,12 +718,12 @@ async function decide(approved: boolean) {
             </label>
           </div>
           <p>Uses the selected reasoning model and saved evidence. The API server's current reasoning timeout applies.
-            Collectors will not run again.</p>
+            Collectors, RAG searches, and raw-log correlations will not run again; saved correlation reports are reused.</p>
         </div>
       </article>
       <RcaLiveProgress v-if="showProgress" :request-id="activeId" :mode="requestMode" :progress="progress" :investigation-id="requestInvestigationId"
         :started-at="startedAt" :checked-at="checkedAt" :connection-message="connectionMessage"
-        :waiting-for-action="waitingForAction" :operation-label="operationLabel">
+        :waiting-for-action="waitingForAction" :operation-label="operationLabel" :final-response="finalResponse">
         <section v-if="pending?.pending" class="confirmation">
           <h2>{{ pending.pending.review_arguments === false
             ? "Confirm collector execution" : "Review input arguments" }}</h2>
@@ -660,15 +777,16 @@ async function decide(approved: boolean) {
 .context-load-more { margin-top: .65rem; }
 .context-detail-link { display: inline-block; margin-top: .45rem; }
 .message, .confirmation { margin: 1rem 0; padding: 1rem; border: 1px solid #b8c3d1; border-radius: 8px; }
-.model-routing { max-width: 680px; margin: 1rem 0; padding: 1rem; border: 1px solid #344553; border-radius: .65rem; background: #111c26; }
+.model-routing { max-width: 900px; margin: 1rem 0; padding: .75rem; border: 1px solid #344553; border-radius: .65rem; background: #111c26; }
 .model-routing > h2 { margin: 0 0 .75rem; font-size: 1rem; }
 .model-routing-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+.model-routing-grid.with-rawlog-model { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .rca-model-picker { min-width: 0; margin: 0; }
-.rca-model-picker label { display: block; margin-bottom: .35rem; font-weight: 700; }
-.rca-model-picker select { width: 100%; min-width: 0; box-sizing: border-box; padding: .7rem .85rem; color: #e8edf2; background: #17232d; border: 1px solid #51716f; border-radius: .5rem; font: inherit; }
+.rca-model-picker label { display: block; margin-bottom: .35rem; font-size: .9rem; font-weight: 700; }
+.rca-model-picker select { width: 100%; min-width: 0; box-sizing: border-box; padding: .5rem .65rem; color: #e8edf2; background: #17232d; border: 1px solid #51716f; border-radius: .5rem; font: inherit; font-size: .9rem; }
 .rca-model-picker p { margin: .4rem 0 0; color: #aebbc7; font-size: .85rem; }
 @media (max-width: 640px) {
-  .model-routing-grid { grid-template-columns: 1fr; }
+  .model-routing-grid, .model-routing-grid.with-rawlog-model { grid-template-columns: 1fr; }
 }
 .investigation-modes { margin: 1rem 0; border: 1px solid #a9c9c5; border-radius: .65rem; padding: 1rem; }
 .investigation-modes legend { font-weight: 700; }
@@ -678,6 +796,9 @@ async function decide(approved: boolean) {
 .mode-options input { accent-color: #0f766e; }
 .mode-limits { font-size: .9rem; }
 .execution-summary { padding: .75rem; margin: .5rem 0; border-left: 4px solid #3684bd; overflow-wrap: anywhere; }
+.raw-correlation-report { margin: .75rem 0; }
+.raw-coverage { display: flex; flex-wrap: wrap; gap: .6rem 1.25rem; }
+.raw-coverage dt { font-size: .85rem; } .raw-coverage dd { margin: .25rem 0 0; font-weight: 700; }
 .message-text { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: .5rem; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 label, textarea { display: block; }

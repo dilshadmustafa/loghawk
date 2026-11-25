@@ -185,6 +185,15 @@ _raw_reasoning_model_list = os.getenv("LH_LLM_REASONING_MODEL_LIST", "").strip()
 LH_LLM_REASONING_MODEL_LIST = tuple(dict.fromkeys(
     model.strip() for model in _raw_reasoning_model_list.split(",") if model.strip()
 ))
+LH_LLM_RAWLOG_CORRELATION_MODEL = (
+    os.getenv("LH_LLM_RAWLOG_CORRELATION_MODEL", "").strip() or LH_LLM_REASONING_MODEL
+)
+_raw_rawlog_correlation_model_list = os.getenv("LH_LLM_RAWLOG_CORRELATION_MODEL_LIST", "").strip()
+LH_LLM_RAWLOG_CORRELATION_MODEL_LIST = tuple(dict.fromkeys(
+    model.strip() for model in _raw_rawlog_correlation_model_list.split(",") if model.strip()
+))
+if not LH_LLM_RAWLOG_CORRELATION_MODEL and not LH_LLM_RAWLOG_CORRELATION_MODEL_LIST:
+    raise ValueError("LH_LLM_RAWLOG_CORRELATION_MODEL must not be blank when no raw-log model list is configured")
 if not LH_LLM_REASONING_MODEL and not LH_LLM_REASONING_MODEL_LIST:
     raise ValueError("LH_LLM_REASONING_MODEL must not be blank when no reasoning model list is configured")
 if LH_LLM_TOOL_CALLING_ENABLED and not LH_LLM_TOOL_MODEL:
@@ -210,6 +219,12 @@ LH_LLM_TOOL_MAX_EVIDENCE_REFERENCES_PER_CLAIM = _tool_calling_positive_int(
 LH_LLM_TOOL_MAX_DISCOVERY_CALLS = _tool_calling_positive_int("LH_LLM_TOOL_MAX_DISCOVERY_CALLS", 5)
 LH_LLM_TOOL_MAX_EXECUTION_REQUESTS = _tool_calling_positive_int("LH_LLM_TOOL_MAX_EXECUTION_REQUESTS", 5)
 LH_LLM_TOOL_MAX_RAG_SEARCHES = _tool_calling_positive_int("LH_LLM_TOOL_MAX_RAG_SEARCHES", 5)
+LH_LLM_TOOL_MAX_RAW_CORRELATION_CALLS = _tool_calling_positive_int(
+    "LH_LLM_TOOL_MAX_RAW_CORRELATION_CALLS", 4
+)
+LH_LLM_RAWLOG_CORRELATION_TIMEOUT_SECONDS = _tool_calling_positive_int(
+    "LH_LLM_RAWLOG_CORRELATION_TIMEOUT_SECONDS", 600
+)
 LH_LLM_TOOL_MODEL_CALL_TIMEOUT_SECONDS = _tool_calling_positive_int("LH_LLM_TOOL_MODEL_CALL_TIMEOUT_SECONDS", 180)
 LH_LLM_TOOL_TIMEOUT_SECONDS = _tool_calling_positive_int("LH_LLM_TOOL_TIMEOUT_SECONDS", 300)
 LH_LLM_REASONING_CONTEXT_LENGTH = _tool_calling_positive_int(
@@ -217,6 +232,12 @@ LH_LLM_REASONING_CONTEXT_LENGTH = _tool_calling_positive_int(
 )
 LH_LLM_REASONING_MAX_TOKENS = _tool_calling_positive_int(
     "LH_LLM_REASONING_MAX_TOKENS", LH_LLM_TOOL_MAX_TOKENS
+)
+LH_LLM_RAWLOG_CORRELATION_CONTEXT_LENGTH = _tool_calling_positive_int(
+    "LH_LLM_RAWLOG_CORRELATION_CONTEXT_LENGTH", LH_LLM_REASONING_CONTEXT_LENGTH
+)
+LH_LLM_RAWLOG_CORRELATION_MAX_TOKENS = _tool_calling_positive_int(
+    "LH_LLM_RAWLOG_CORRELATION_MAX_TOKENS", LH_LLM_REASONING_MAX_TOKENS
 )
 LH_LLM_REASONING_TIMEOUT_SECONDS = _tool_calling_positive_int(
     "LH_LLM_REASONING_TIMEOUT_SECONDS", 300

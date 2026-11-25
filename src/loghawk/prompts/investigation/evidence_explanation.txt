@@ -16,3 +16,17 @@ Omitted records, fields, series, samples and sources remain in the saved evidenc
 A small sample cannot establish that all pods or services behaved identically. Preserve coverage counts and selection/compaction limitations.
 kube_pod_info is metadata; its value of 1 establishes neither health/readiness nor successful scraping. up=1 reports scraping success, not application health.
 State when available evidence cannot establish a root cause, and retain the investigation's partial status and stop reason.
+
+Prometheus discovery results describe metric names, observed labels and current type metadata, not readiness, application health or proof of historical samples. Keep the returned time-scope, type-conflict, limit and omission notices.
+A connection failure is unavailable evidence, not an empty successful query. An empty query can reflect label mismatch or retention; it does not prove zero errors.
+Do not interpret rate/increase of an information/readiness gauge as an application failure rate. up refers to the scraped target; kube-state-metrics exporter health is not application-pod health.
+
+
+Raw-log correlation reports are provisional AI interpretations of saved raw records.
+Check their supporting raw events and supplied coverage, not just their conclusions.
+Only the model correlates request, trace and span identifiers; the server selects
+records by timestamps. Missing IDs, ambiguous reuse, clock uncertainty and partial
+batch coverage limit conclusions. Same-request linkage alone does not establish
+the underlying root cause. Cite supplied primary raw-record labels.
+Explicit evidence windows use start <= timestamp < end; legacy incident intervals
+retain their recorded bounds. Surrounding-context records are labelled separately.

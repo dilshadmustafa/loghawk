@@ -5,7 +5,7 @@ from datetime import datetime
 from uuid import uuid4
 from loghawk.api.services import investigation_store as store, investigation_assessment as assessment
 from loghawk.database.database_layer import connect
-from loghawk.database.timestamps import utc_now
+from loghawk.database.timestamps import normalize_incident_evidence_window, utc_now
 from loghawk.prompts.loader import prompt_snapshot
 from loghawk.api.services.collector_evidence import bounded_json, prepare_model_evidence
 
@@ -17,7 +17,8 @@ def capture(key,userid,request_id,question,redact,conversation=None):
                  "incidents":[],"evidence":[],"findings":[],"prompts":[
                      prompt_snapshot("investigation/incident_context.txt"),
                      prompt_snapshot("investigation/evidence_explanation.txt"),
-                     prompt_snapshot("investigation/evidence_driven_loop.txt")]}
+                     prompt_snapshot("investigation/evidence_driven_loop.txt")],
+                 "raw_correlation_prompt": prompt_snapshot("investigation/raw_log_correlation.txt")}
         links=list(db.execute("SELECT source_id,selection_json FROM rca_investigation_evidence WHERE investigation_id=?",(key,)).fetchall())
         for row in db.execute("SELECT i.* FROM rca_incidents i JOIN rca_investigation_incidents l ON i.id=l.incident_id WHERE l.investigation_id=? AND i.deleted_at IS NULL ORDER BY i.id",(key,)).fetchall():
             context["incidents"].append(store.decoded(row))
@@ -74,10 +75,16 @@ def _incident_intervals(context):
     intervals = []
     for incident in context.get("incidents", []):
         details = incident.get("primary_details", {})
-        start, end = _timestamp(details.get("start_time")), _timestamp(details.get("end_time"))
+        try:
+            explicit = normalize_incident_evidence_window(details)
+        except ValueError:
+            # Invalid explicit bounds must not silently become a legacy interval.
+            continue
+        start = _timestamp(explicit.get("evidence_start_time", details.get("start_time")))
+        end = _timestamp(explicit.get("evidence_end_time", details.get("end_time")))
         if start is not None and end is not None and (start.tzinfo is None) == (end.tzinfo is None):
             if start <= end:
-                intervals.append((start, end))
+                intervals.append((start, end, bool(explicit)))
     return intervals
 
 
@@ -87,11 +94,13 @@ def _record_relation(record, mapping, intervals):
     point = _timestamp(fields.get(timestamp_key)) or _timestamp(fields.get("start_time"))
     if point is None or not intervals:
         return "unknown"
-    comparable = [(start, end) for start, end in intervals
-                  if (point.tzinfo is None) == (start.tzinfo is None)]
+    comparable = [(interval[0], interval[1], interval[2] if len(interval) > 2 else False)
+                  for interval in intervals
+                  if (point.tzinfo is None) == (interval[0].tzinfo is None)]
     if not comparable:
         return "timezone_unresolved"
-    inside = any(start <= point <= end for start, end in comparable)
+    inside = any(start <= point and (point < end if exclusive else point <= end)
+                 for start, end, exclusive in comparable)
     suffix = "_naive_interval" if point.tzinfo is None else "_incident_interval"
     return ("within" if inside else "outside") + suffix
 
@@ -212,7 +221,8 @@ def prepared(context, limit, aliases=None):
         details = incident.get("primary_details", {})
         useful = {key: details[key] for key in (
             "incident_id", "start_time", "end_time", "primary_service", "services",
-            "max_severity", "anomaly_count", "correlation_score") if key in details}
+            "max_severity", "anomaly_count", "correlation_score",
+            "evidence_start_time", "evidence_end_time", "evidence_end_exclusive") if key in details}
         item = model({"evidence_ref": "incident:" + incident["id"], "primary_details": useful,
                       "omitted_fields": len(details) - len(useful)})
         result["incidents"].append(item)

@@ -29,6 +29,43 @@ For historical metrics, discover a collector supporting the incident time interv
 Omission counters mean selected saved data was withheld from this model view, not missing from storage. Do not infer absence of errors from omitted sources/rows/fields.
 Actual contradictions require incompatible observations for comparable services, times and measurements. Missing data is not a contradiction.
 
+When saved raw logs are present, an initial bounded correlation analysis may already
+be available. Use analyze_raw_logs to continue its returned cursor, select linked
+incident labels, or request explicit UTC windows that resolve a specific gap.
+A continuation cannot change its scope. Do not invent a timezone for a legacy
+incident. Requests cannot read outside the saved selected evidence.
+Do not repeat the same analysis. Correlation calls have a separate count and shared
+time budget; they do not execute collectors. If more batches remain, report incomplete
+coverage rather than absence of evidence.
+
+Raw-log correlation reports are provisional AI interpretations of saved raw records.
+Check their supporting raw events and supplied coverage, not just their conclusions.
+Only the model correlates request, trace and span identifiers; the server selects
+records by timestamps. Missing IDs, ambiguous reuse, clock uncertainty and partial
+batch coverage limit conclusions. Same-request linkage alone does not establish
+the underlying root cause. Cite supplied primary raw-record labels.
+Explicit evidence windows use start <= timestamp < end. If an incident has no
+explicit evidence window, use its recorded start and end times without inferring
+an extension. Surrounding-context records are labelled separately.
+For a full historical metric query, prefer the incident's timezone-aware
+evidence_start_time/evidence_end_time when present. Its start_time/end_time
+may identify the first and last anomaly timestamps rather than the full
+evidence window. Preserve deliberately narrower queries.
+
+Prometheus query planning:
+- list_collectors searches collector contracts, not metric names. No collector match for a metric name does not prove the metric is absent.
+- To inspect metrics, call list_collectors with query "prometheus-discover"; then execute its returned collector_id and version with arguments {"operation":"metric_names","metric_prefix":"kube_pod_"} or {"operation":"metric_details","metric_name":"kube_pod_info"}. metric_details requires an exact discovered metric_name and must omit metric_prefix; metric_names requires metric_prefix and must omit metric_name/label_filters. Do not put collector names or operations into PromQL.
+- Use saved discovery evidence first. If metric names, types or labels are unknown, use prometheus-discover. Discovery is a collector execution and consumes that budget; reserve capacity for the actual query.
+- metric_details returns observed label sets and current type metadata. For historical incidents supply the explicit timezone-aware evidence_start_time/evidence_end_time when present; otherwise use the recorded start_time/end_time without inventing an extension. Series/label discovery is approximate and can include series without samples in that interval; current type metadata does not establish historical availability.
+- Choose measurements for the question: kube_pod_info is metadata, kube_pod_status_ready is readiness, kube_pod_container_status_restarts_total is a restart counter, and application request/error/latency metrics describe application behavior. These are examples; establish that the metric exists and inspect its actual labels.
+- Use rate/increase only for counters or confirmed counter components, never metadata or readiness gauges. Unknown or conflicting metric types require clarification, not a guessed rate query.
+- Group counter changes with an aggregation such as sum by (pod) (increase(verified_counter_metric[5m])) after confirming the counter and pod label. The metric name is a placeholder. rate(verified_counter_metric[5m]) by (pod) is invalid PromQL; by belongs on the aggregation.
+- PromQL label regexes match the entire value. An exact service name is not automatically an actual pod name. Use observed full label values; use a suffix pattern only when observed names justify it. Never broaden selectors silently or assume job, pod, service or namespace labels exist.
+- up measures successful scraping of a target. The kube-state-metrics exporter target is not the application pod described by its metrics. Inspect the selected metric's labels; do not combine an exporter job with an unrelated application-pod label.
+- For an old incident, use a historical collector and its explicit evidence window when present; current instant queries cannot fill a historical evidence gap. For a full-window prometheus-query-range call, pass evidence_end_time unchanged as end_time. Prometheus includes that boundary as an evaluation point; subtracting a second can skip it. Distinguish missing retained samples, unmatched labels and failed requests from zero errors.
+- If historical metric_names returns no names, record that scoped empty result. Check retention or make one bounded historical coverage query when feasible, then report the uncertainty. Do not guess metric names or spend RAG searches treating documentation as a live metric inventory. Empty names for one prefix do not prove all historical metrics or samples are absent.
+- After a connection/authentication failure, changing PromQL or switching collectors against the same endpoint cannot repair connectivity. Report the endpoint-access gap and continue with other saved evidence; do not spend the remaining budget repeating that failure.
+
 [explanation]
 Explain the saved investigation evidence without tools or further collection.
 Return ONLY a JSON object matching the supplied output schema, without Markdown fences.

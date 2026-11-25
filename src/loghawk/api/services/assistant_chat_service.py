@@ -8,6 +8,7 @@ def chat(chat_messages: list[dict], userid: str, *, origin_software: str,
          review_arguments: bool = False, redact_evidence: bool = True,
          investigation_id: str | None = None, mode: str | None = None,
          model: str | None = None, reasoning_model: str | None = None,
+         rawlog_correlation_model: str | None = None,
          request_id: str | None = None) -> dict:
     if investigation_id and not config.LH_LLM_TOOL_CALLING_ENABLED:
         raise HTTPException(status_code=422, detail="Enable LLM tool calling to use investigation context.",
@@ -19,7 +20,8 @@ def chat(chat_messages: list[dict], userid: str, *, origin_software: str,
                 chat_messages, userid, origin_software=origin_software,
                 review_arguments=review_arguments, redact_evidence=redact_evidence,
                 investigation_id=investigation_id, mode=mode, model=model,
-                reasoning_model=reasoning_model, request_id=request_id,
+                reasoning_model=reasoning_model,
+                rawlog_correlation_model=rawlog_correlation_model, request_id=request_id,
             )
         except collector_tool_store.RequestConflict:
             raise

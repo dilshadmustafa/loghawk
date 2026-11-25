@@ -2220,7 +2220,23 @@ Ordinary RCA requests without an investigation retain their existing collection 
 
 **RAG:** index relevant runbooks, troubleshooting guides or architecture documents through RAG Operations first. The model can use **search_knowledge** to retrieve up to five excerpts from the shared server RAG index. Retrieval uses embeddings but does not ask a second answering LLM. Document guidance is distinguished from live collector observations. Excerpts are always redacted, saved with source names, content hashes, original character counts and omitted-character counts. Each saved excerpt is limited to 4,000 characters; the model input is additionally bounded by `LH_LLM_TOOL_MAX_RESULT_CHARS` and available context. Full RAG documents are not copied into the RCA audit record.
 
-**Limits and confirmations:** server configuration sets administrator ceilings. `LH_LLM_TOOL_MAX_MODEL_TURNS` defaults to 15. Discovery and execution-request defaults remain 5; the configuration example below uses 10 for each. `LH_LLM_TOOL_MAX_RAG_SEARCHES` defaults to 5 and separately limits RAG searches. Rejected discovery or execution requests consume their corresponding allowance. Duplicate collector/version/validated-argument combinations are rejected and consume an execution request; confirmation does not count again. There is no separate collector-execution setting. RAG searches permit at most one search per model turn and do not consume collector discovery or execution allowances. An identical RAG query and limit is not repeated within the request.
+**AI correlation of raw logs:** a new RCA request starts raw-log correlation only when its saved evidence snapshot contains a source classified `raw-logs` (**Raw logs** in the UI). Sources attached directly to the investigation, attached to a linked incident, or referenced by a finding count. Without one, LogHawk skips correlation and does not offer **analyze_raw_logs** to the Investigation model. The mode's raw-log correlation count is a maximum, not a required number of calls. If a raw-log source exists but no records are eligible, LogHawk saves a coverage report and skips the correlation model call.
+
+To use correlation, attach the relevant files with evidence type **Raw logs** and select the records to include before starting a new investigation request. When records are eligible, LogHawk prepares a timestamp-filtered batch from the saved request snapshot and asks the selected **Raw-log correlation model** to correlate them. The Investigation model can then request more batches with **analyze_raw_logs**, focus on selected linked incidents, or recommend explicit UTC windows with a reason. A recommended window can only select records already saved in this request; it cannot fetch unselected or newly attached logs.
+
+LogHawk filters by evidence type and timestamps, orders events chronologically, and counts coverage. **The AI performs request-ID, trace-ID and span-ID correlation.** The server does not match identifiers or infer a failure chain. Batches preserve complete event fields from the saved, redacted snapshot, including retained identifiers. The correlation prompt receives raw events, window/coverage metadata and bounded earlier AI findings with their supporting raw events; it does not receive Stage A/B/C values, collector metrics or RAG excerpts as correlation evidence. The broader investigation and final assessment can still use those other evidence types.
+
+**Incident evidence windows:** the next pipeline versions are Stage A15, B6 and C3. Stage A retains each aggregation's UTC `window_start` and exclusive `window_end`; Stage B preserves and validates the pair. Stage C keeps its existing incident start/end, ID and duration semantics, and additionally emits `evidence_start_time`, `evidence_end_time` and `evidence_end_exclusive=true`. Raw-event selection uses this half-open interval: **start included, end excluded**. This includes events throughout the last anomalous aggregation window. Legacy incidents without these fields use their timezone-aware start/end inclusively and report that fallback. Invalid explicit windows and timestamps without a timezone are reported as excluded rather than silently treated as UTC.
+
+Multiple linked incident windows are supported. Overlapping windows do not duplicate a saved raw record, and time membership alone does not imply causality. Oversized records that cannot fit a complete model input are skipped with explicit counts; their identifier fields are not shortened. Reports show eligible, included, remaining, excluded and oversized counts. A continuation token permits the model to request the next chronological batch. A bounded earlier finding is carried forward only together with all its cited raw records; omitted findings and coverage gaps remain explicit. Cross-batch correlation can therefore remain incomplete when records or findings do not fit, or when a call/time limit is reached.
+
+**Raw-log budgets and history:** `LH_LLM_TOOL_MAX_RAW_CORRELATION_CALLS=4` is the administrator ceiling across all raw-log model calls in one request; mode defaults are Quality 4, Balanced 2 and Performance 1. These calls do not consume collector discovery/execution allowances or investigation model turns. `LH_LLM_RAWLOG_CORRELATION_TIMEOUT_SECONDS=1800` in the example below is one shared active-time budget for raw-log preparation and analysis across all batches, not 1800 seconds per batch (code default: 600). Each model call is also capped by the remaining investigation budget and `LH_LLM_TOOL_MODEL_CALL_TIMEOUT_SECONDS`. Human confirmation waits do not replenish or consume the separate raw-log budget. Raw-log input/output sizes use `LH_LLM_RAWLOG_CORRELATION_CONTEXT_LENGTH` and `LH_LLM_RAWLOG_CORRELATION_MAX_TOKENS`. The final explanation retains its separate reasoning model, context/output settings and `LH_LLM_REASONING_TIMEOUT_SECONDS`. The former `LH_LLM_RAW_CORRELATION_TIMEOUT_SECONDS` environment variable is no longer read; rename it to the new spelling.
+
+**Model routing:** below Investigation mode, RCA Chat places **Investigation model**, **Reasoning model**, and **Raw-log correlation model** side by side; they stack on small screens. A non-empty `LH_LLM_RAWLOG_CORRELATION_MODEL_LIST` supplies the correlation choices and defaults to its first entry. An empty list uses `LH_LLM_RAWLOG_CORRELATION_MODEL`. The chosen model and correlation budgets are saved with each request and retained across confirmation and reconnection. Existing pending requests keep their saved settings and remaining budget. Changing the correlation model affects new requests; explanation regeneration reuses the saved correlation reports.
+
+Live progress shows the raw-log phase and call counter. Live activity and RCA History Timeline group a correlation operation and its explicitly linked model invocation into one expandable entry. Expand it for the model, timing, timeout, prepared-input coverage and any error. Older runs use their recorded evidence-view links; unmatched invocations remain visible. LLM Usage continues to show every individual invocation. RCA History retains the model invocation, exact prepared input, coverage, validated citations, supporting events and errors. A validated citation establishes that a supplied saved record exists, not that the AI's interpretation is correct. Failure or incomplete coverage is retained for the broader assessment. **Retry / Regenerate AI Explanation reuses saved correlation reports; it does not rerun raw-log analysis.** Start a new RCA request to analyze a changed evidence selection or obtain new correlation results. Restart the API and Temporal worker after deploying these changes; rerun the pipeline with the new versions and import its output to obtain explicit evidence windows. Existing saved requests and source files are unchanged.
+
+**Limits and confirmations:** server configuration sets administrator ceilings. `LH_LLM_TOOL_MAX_MODEL_TURNS` defaults to 15. Discovery and execution-request defaults remain 5; the configuration example below uses 10 for each. `LH_LLM_TOOL_MAX_RAG_SEARCHES` defaults to 5 and separately limits RAG searches. Rejected discovery requests consume their allowance. A collector execution request consumes its allowance after its ID, version and arguments are validated and it passes duplicate detection. Failed or cancelled accepted requests count once; confirmation does not count again. Pre-execution validation and duplicate rejections remain in RCA History without consuming the execution allowance. There is no separate collector-execution setting. RAG searches permit at most one search per model turn and do not consume collector discovery or execution allowances. An identical RAG query and limit is not repeated within the request.
 
 **Investigation modes:** select a mode above RCA Chat before submitting. The default is controlled by `LH_RCA_DEFAULT_MODE` and is Balanced if unset. The server resolves and saves its effective limits with the request, and RCA History shows the saved mode and limits.
 
@@ -2232,6 +2248,7 @@ If an investigation is marked **PARTIAL** because it reached its model-turn limi
 | Discovery requests | 10 | 4 | 2 |
 | Execution requests | 10 | 4 | 2 |
 | RAG searches | 5 | 2 | 1 |
+| Raw-log correlation model calls | 4 | 2 | 1 |
 
 These are ceilings; an investigation can finish earlier. Quality permits more evidence and alternative explanations, Balanced permits moderate investigation depth, and Performance focuses on supplied evidence and a few additional checks. Administrator ceilings can reduce any preset; the UI displays the effective values. Selection stays fixed while a request is running or awaiting confirmation. Clients that omit a mode, including existing Hawk Console requests, retain configured ceilings. Mode selection does not change collector eligibility, argument review, confirmation or redaction. More investigation capacity does not guarantee a more accurate conclusion or a particular response time.
 
@@ -2239,7 +2256,7 @@ These are ceilings; an investigation can finish earlier. Quality permits more ev
 
 Pending confirmation saves the conversation, evidence references, remaining processing time, counters, duplicate tracking and queued actions in `llm_tool_requests.state_json`. Confirm continues the same request. Cancel skips that proposed collector and lets the investigation assess previous evidence or choose another action. Human waiting time is excluded from `LH_LLM_TOOL_TIMEOUT_SECONDS`; pending confirmations retain their existing expiry. Confirmations never reset request limits, even after a server restart.
 
-**History and results:** RCA Chat, RCA History and Hawk Console RCA Output show investigation progress and the saved assessment. Timeline distinguishes investigation evaluation, narration correction, collector execution, RAG search and explanation. Only collector events contribute to collector success/failure counts. Assessment references are checked against selected snapshot records, saved collector results and retrieved excerpts. This validates provenance, not the correctness of an AI interpretation.
+**History and results:** RCA Chat, RCA History and Hawk Console RCA Output show investigation progress and the saved assessment. Timeline distinguishes investigation evaluation, raw-log correlation, narration correction, collector execution, RAG search and explanation. Only collector events contribute to collector success/failure counts. Assessment references are checked against selected snapshot records, saved collector results and retrieved excerpts. This validates provenance, not the correctness of an AI interpretation.
 
 **Final assessment:** the Investigation model's validated **finish_investigation** result is retained as a provisional assessment. The selected Reasoning model then reviews the saved evidence and produces the final validated assessment. This adds one model call after the investigation loop; if it fails, the provisional assessment remains saved and can be retried without rerunning collectors or RAG searches. Prompts target a concise assessment of roughly 500-700 tokens with primary evidence references, while retaining uncertainty, stop reasons and coverage caveats. Response shape and all evidence labels are validated before exact duplicate labels are removed. The limit of ten references per claim applies to distinct labels; an assessment with too many distinct references is rejected without discarding them.
 
@@ -2247,7 +2264,17 @@ Pending confirmation saves the conversation, evidence references, remaining proc
 
 **Why an RCA input may show 1,500 characters:** there is no environment variable set to 1,500. `LH_LLM_TOOL_MAX_RESULT_CHARS=6000` is the starting character ceiling per model tool result. Prompt preparation estimates the complete input and fits it within the available token budget, bounded by `LH_LLM_TOOL_CONTEXT_LENGTH - LH_LLM_TOOL_MAX_TOKENS` and the current request budget. It drops older chat turns first, then reduces model-facing evidence limits. The investigation snapshot builder also allocates at most `min(1500, remaining character space / included sources)` characters to each attached collector-evidence source. That 1,500-character value is an internal per-source allocation cap, not an environment setting; the actual allocation can be smaller. RCA History records the effective model-input limits.
 
-For example, context length 10,240 with 2,048 output tokens leaves up to 8,192 input tokens; context length 8,192 with the same output reserve leaves 6,144. Character limits and token budgets are different measures. Increasing `LH_LLM_TOOL_MAX_TOKENS` alone reserves more output space and therefore leaves less room for evidence. Increasing context can admit more input but uses more memory. The Qwen3 listing advertises a 256K context for `qwen3:4b-instruct`, which is a model capability rather than a practical target for every laptop. Ollama cautions that memory use increases with longer context windows: [Qwen3 model listing](https://ollama.com/library/qwen3/tags), [Ollama context guidance](https://ollama.com/blog/streaming-tool).
+Think of a context window as one shared token budget for the model's input and answer in a single call. The configured `CONTEXT_LENGTH` is the total capacity. The corresponding `MAX_TOKENS` is the maximum answer length, and LogHawk reserves that space before preparing the input:
+
+```text
+Total context window             16,384 tokens
+Reserved for model output       - 4,096 tokens
+Maximum input budget             12,288 tokens
+```
+
+For example, RCA History's `estimated_input_tokens: 11045` means the prepared input was estimated at 11,045 tokens, within the 12,288-token budget. It does not describe the answer size. The input includes instructions, conversation, applicable tool descriptions, selected incident and evidence context, collector results and RAG excerpts. The model may produce fewer than 4,096 answer tokens. A request-level budget can reduce the available input further. The same calculation applies separately to Investigation (`LH_LLM_TOOL_*`), Reasoning (`LH_LLM_REASONING_*`) and Raw-log correlation (`LH_LLM_RAWLOG_CORRELATION_*`) model calls, using each model's own context and output settings.
+
+Tokens and characters are different measures. `LH_LLM_TOOL_MAX_RESULT_CHARS` is a starting **character** cap for one model-facing tool result; prompt preparation can lower its effective limit. Increasing a model's `MAX_TOKENS` alone reserves more output space and leaves less room for input evidence. Increasing its context can admit more input but uses more memory. The Qwen3 listing advertises a 256K context for `qwen3:4b-instruct`, which is a model capability rather than a practical target for every laptop. Ollama cautions that memory use increases with longer context windows: [Qwen3 model listing](https://ollama.com/library/qwen3/tags), [Ollama context guidance](https://ollama.com/blog/streaming-tool).
 
 Prometheus vector compaction factors out labels shared by series and, if the result still exceeds the available limit, removes series from the end in source order; it does not evenly sample vector series. Matrix results can have time points sampled before series are removed. If RCA History reports `included_series: 0` and `omitted_series: 16`, those series were omitted from that model view; check saved collector evidence to see what the collector returned. Returned evidence is retained separately before model compaction, subject to any limits already applied by the collector or runner.
 
@@ -2290,6 +2317,8 @@ the server validates the request and executes it through deterministic code.
 | Built-in collector | Purpose |
 |---|---|
 | `prometheus-query` | Read-only instant PromQL query |
+| `prometheus-query-range` | Historical PromQL query for an explicit incident interval |
+| `prometheus-discover` | Bounded metric-name, type and label discovery before constructing PromQL |
 | `kubernetes-pods` | Pod names and status within a namespace |
 | `jira-issue-search` | Read-only Jira issue search using JQL |
 
@@ -2303,6 +2332,74 @@ latest saved version. If the latest version is ineligible, AI discovery does
 not fall back to an older approved version.
 
 ![Web UI built-in collector management](loghawk_webui_builtin_collector_screen1.jpg)
+
+#### Build Prometheus queries from discovered metrics
+
+The Investigation model chooses PromQL. Its guidance and the collector
+descriptions distinguish metadata, scrape health, pod readiness/restarts and
+application errors/latency. `rate()` and `increase()` require counters
+or confirmed counter components. `kube_pod_info` is metadata; applying
+`rate()` to it does not measure application errors.
+
+Use the new `prometheus-discover` collector when saved evidence does not
+establish available metrics, types or label values:
+
+```json
+{"operation":"metric_names","metric_prefix":"kube_pod_","limit":5}
+```
+
+Then inspect a relevant metric, using the incident's actual UTC interval:
+
+```json
+{"operation":"metric_details","metric_name":"kube_pod_status_ready","start_time":"2026-11-03T09:07:00Z","end_time":"2026-11-03T09:09:00Z","limit":5}
+```
+
+The examples illustrate the contract; discover names and labels for your own
+environment. Optional `label_filters` are a list of exact matches such
+as `[{"label":"namespace","value":"loghawk-demo"}]`. Use only observed
+values. Regex label matches are fully anchored: `pod=~"payment-service"`
+does not match generated pod names with suffixes. A pattern such as
+`payment-service-.*` is appropriate only when observed names justify it.
+The application pod labels on `kube_pod_status_ready` differ from the
+exporter target labels on `up{job="kube-state-metrics"}`.
+
+Discovery returns names or complete label sets, current metric type metadata,
+and explicit bounds/omissions. It uses the configured Prometheus URL and
+credentials from `.env_tools`, with no model-supplied URL or arbitrary
+PromQL. The default window is the preceding hour; historical discovery
+requires both timezone-aware timestamps and permits up to 24 hours.
+The result limit defaults to 5 and permits up to 20.
+
+**Discovery metadata does not prove historical sample coverage.** Prometheus
+series/label endpoints may include series without samples inside the requested
+interval. Metric type metadata describes current targets and may be unavailable
+or ambiguous. Follow discovery with the appropriate metric query; for an old
+incident, use `prometheus-query-range` rather than substituting a current
+instant query.
+
+Discovery goes through the existing argument review, execution policy and
+audit controls. Each invocation consumes one collector execution, not one
+`list_collectors` discovery request; reuse saved results and reserve
+budget for the actual query. New installations register this collector with
+AI-Assisted policy, so execution confirmation is required. Existing saved
+collector permissions are retained.
+
+These changes guide the model; they are not a complete PromQL semantic
+validator. An empty result can reflect labels or retention and does not prove
+zero errors. After a connection/authentication failure, the model is instructed
+to report the access gap instead of trying alternate queries against the same
+unavailable endpoint.
+
+The demo metrics runbook is
+`simulate_prod/kind_incident_demo/rag_documents/04_Metrics_and_Evidence_Interpretation.txt`.
+When updating an existing deployment, re-index its existing source in RAG
+Operations so the indexed guidance matches the file. Custom Prometheus
+collectors also need equivalent task-description guidance; changing the
+built-in manifest does not alter custom task metadata.
+
+Prompt files are cached until the API restarts. Restart after deployment
+and start a new RCA request to capture the updated investigation guidance;
+saved requests retain their original prompt snapshots.
 
 #### Review Input Args
 
@@ -2417,19 +2514,25 @@ Configure these values in `.env` on the API server:
 | `LH_RCA_DEFAULT_MODE` | Default mode for new Web UI RCA chats; valid values are `quality`, `balanced`, or `performance` | `balanced` |
 | `LH_LLM_TOOL_MODEL` | Default tool-capable model and fallback when no model list is configured | `qwen3:4b-instruct` |
 | `LH_LLM_TOOL_MODEL_LIST` | Optional comma-separated Investigation model choices; RCA Chat defaults to the first listed model | Empty (uses `LH_LLM_TOOL_MODEL`) |
-| `LH_LLM_TOOL_CONTEXT_LENGTH` | Ollama context window; prompt input is bounded by this value minus reserved output tokens | `8192` |
-| `LH_LLM_TOOL_MAX_TOKENS` | Maximum generated tokens per model response | `2048` |
+| `LH_LLM_TOOL_CONTEXT_LENGTH` | Combined input and reserved output token capacity per Investigation model call; subtract `LH_LLM_TOOL_MAX_TOKENS` for the maximum input budget | `8192` |
+| `LH_LLM_TOOL_MAX_TOKENS` | Maximum answer tokens per Investigation model call; this space is reserved from its context before input preparation | `2048` |
 | `LH_LLM_TOOL_MAX_MODEL_TURNS` | Count limit for investigation model turns, including narration corrections; not a timeout | `15` |
 | `LH_LLM_TOOL_MAX_EVIDENCE_REFERENCES_PER_CLAIM` | Maximum distinct saved-evidence references allowed for each assessment claim | `20` |
 | `LH_LLM_TOOL_MAX_DISCOVERY_CALLS` | Maximum discovery calls per request, including pagination and rejected discovery arguments | `5` |
-| `LH_LLM_TOOL_MAX_EXECUTION_REQUESTS` | Maximum execution requests, including rejected requests; confirmation does not count again | `5` |
+| `LH_LLM_TOOL_MAX_EXECUTION_REQUESTS` | Maximum validated, non-duplicate execution requests; failed or cancelled accepted requests count once, and confirmation does not count again | `5` |
 | `LH_LLM_TOOL_MAX_RAG_SEARCHES` | Maximum RAG searches per request; administrator ceiling for investigation modes | `5` |
+| `LH_LLM_TOOL_MAX_RAW_CORRELATION_CALLS` | Maximum raw-log correlation model calls per request; administrator ceiling for investigation modes | `4` |
+| `LH_LLM_RAWLOG_CORRELATION_MODEL` | Default raw-log correlation model when its list is empty; falls back to the reasoning model when unset | `LH_LLM_REASONING_MODEL` |
+| `LH_LLM_RAWLOG_CORRELATION_MODEL_LIST` | Optional comma-separated correlation model choices; defaults to the first listed model | Empty (uses `LH_LLM_RAWLOG_CORRELATION_MODEL`) |
+| `LH_LLM_RAWLOG_CORRELATION_CONTEXT_LENGTH` | Combined input and reserved output token capacity per raw-log correlation model call; subtract `LH_LLM_RAWLOG_CORRELATION_MAX_TOKENS` for the maximum input budget | `LH_LLM_REASONING_CONTEXT_LENGTH` |
+| `LH_LLM_RAWLOG_CORRELATION_MAX_TOKENS` | Maximum answer tokens per raw-log correlation model call; this space is reserved from its context before input preparation | `LH_LLM_REASONING_MAX_TOKENS` |
+| `LH_LLM_RAWLOG_CORRELATION_TIMEOUT_SECONDS` | Shared active-time budget across raw-log preparation and model calls; also bounded by the investigation deadline and per-call cap | `600` |
 | `LH_LLM_TOOL_MODEL_CALL_TIMEOUT_SECONDS` | Maximum time for one investigation model call; the effective cap can be shorter if less overall time remains | `180` |
 | `LH_LLM_TOOL_TIMEOUT_SECONDS` | Overall active investigation processing budget across model and tool work; excludes human confirmation wait | `300` |
 | `LH_LLM_REASONING_MODEL` | Default Reasoning model; falls back to `LH_LLM_TOOL_MODEL` when unset and the list is empty | `LH_LLM_TOOL_MODEL` |
 | `LH_LLM_REASONING_MODEL_LIST` | Optional comma-separated Reasoning model choices; RCA Chat defaults to the first listed model | Empty (uses `LH_LLM_REASONING_MODEL`) |
-| `LH_LLM_REASONING_CONTEXT_LENGTH` | Ollama context window for final assessments and explanations; prompt input is bounded by this value minus reserved output tokens | `LH_LLM_TOOL_CONTEXT_LENGTH` |
-| `LH_LLM_REASONING_MAX_TOKENS` | Maximum generated tokens for final assessments and explanations | `LH_LLM_TOOL_MAX_TOKENS` |
+| `LH_LLM_REASONING_CONTEXT_LENGTH` | Combined input and reserved output token capacity per final assessment or explanation call; subtract `LH_LLM_REASONING_MAX_TOKENS` for the maximum input budget | `LH_LLM_TOOL_CONTEXT_LENGTH` |
+| `LH_LLM_REASONING_MAX_TOKENS` | Maximum answer tokens per final assessment or explanation call; this space is reserved from its context before input preparation | `LH_LLM_TOOL_MAX_TOKENS` |
 | `LH_LLM_REASONING_TIMEOUT_SECONDS` | Separate budget for the final assessment or explanation attempt and each retry; retries use saved evidence | `300` |
 | `LH_LLM_TOOL_MAX_RESULT_CHARS` | Starting character ceiling per model tool result; prompt preparation may lower the effective limit | `6000` |
 
@@ -2447,6 +2550,12 @@ LH_LLM_TOOL_MAX_EVIDENCE_REFERENCES_PER_CLAIM=20
 LH_LLM_TOOL_MAX_DISCOVERY_CALLS=10
 LH_LLM_TOOL_MAX_EXECUTION_REQUESTS=10
 LH_LLM_TOOL_MAX_RAG_SEARCHES=5
+LH_LLM_TOOL_MAX_RAW_CORRELATION_CALLS=4
+LH_LLM_RAWLOG_CORRELATION_MODEL_LIST=llama3.2:3b,qwen3:4b-instruct,bonsai-2:9b
+LH_LLM_RAWLOG_CORRELATION_MODEL=llama3.2:3b
+LH_LLM_RAWLOG_CORRELATION_CONTEXT_LENGTH=16384
+LH_LLM_RAWLOG_CORRELATION_MAX_TOKENS=4096
+LH_LLM_RAWLOG_CORRELATION_TIMEOUT_SECONDS=1800
 LH_LLM_TOOL_MODEL_CALL_TIMEOUT_SECONDS=600
 LH_LLM_TOOL_TIMEOUT_SECONDS=3000
 LH_LLM_REASONING_MODEL=qwen3:4b-instruct
@@ -2462,7 +2571,10 @@ provider credentials. Task drafting can separately use
 `LH_LLM_CODEASSIST_MODEL`; leaving that blank uses `LH_LLM_MODEL`.
 
 The Investigation model coordinates collector discovery, collector execution
-requests and RAG searches. A successful finish is then reviewed by the selected
+requests and RAG searches. The Raw-log correlation model analyzes timestamp-filtered
+saved raw events without execution tools, using its own context and output-token
+settings. All three model roles use the configured LLM provider and credentials.
+A successful finish is then reviewed by the selected
 Reasoning model, which creates the final evidence-validated assessment without
 execution tools. The reasoning call has its own context length, output-token
 reservation and timeout; it is additional to the investigation budget and is

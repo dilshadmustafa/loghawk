@@ -3,7 +3,7 @@ import json
 from datetime import date, timedelta
 from uuid import uuid4
 from loghawk.database.database_layer import connect
-from loghawk.database.timestamps import normalize_utc_interval, utc_now
+from loghawk.database.timestamps import normalize_incident_evidence_window, normalize_utc_interval, utc_now
 from loghawk.api.services import evidence_membership as membership
 
 MANAGERS = {"Administrator", "Power User"}
@@ -171,7 +171,7 @@ def add_incident(key,user,source_id,record_number):
         select_records(db,source,[record_number])
         row=db.execute("SELECT * FROM rca_evidence_records WHERE source_id=? AND record_number=?",(source_id,record_number)).fetchone()
         original=json.loads(row["original_record_json"]); mapping=json.loads(source["mapping_json"])
-        fields=("incident_id","start_time","end_time","entity_id","max_severity","primary_service","services","duration_seconds","anomaly_count","service_count","correlation_score")
+        fields=("incident_id","start_time","end_time","entity_id","max_severity","primary_service","services","duration_seconds","anomaly_count","service_count","correlation_score","evidence_start_time","evidence_end_time","evidence_end_exclusive")
         details={field:original[mapping.get(field,field)] for field in fields if mapping.get(field,field) in original}
         details["source_record_id"]=row["id"]
         # Repeated import of the exact source record reuses its incident. Matching
@@ -188,6 +188,7 @@ def add_incident(key,user,source_id,record_number):
             details["start_time"], details["end_time"] = normalize_utc_interval(
                 details.get("start_time"), details.get("end_time")
             )
+            details.update(normalize_incident_evidence_window(details))
             incident,now=uuid4().hex,utc_now()
             db.execute("INSERT INTO rca_incidents (id,userid,source_incident_id,primary_details_json,created_at,updated_at) VALUES (?,?,?,?,?,?)",(incident,parent["userid"],str(details.get("incident_id") or ""),encode(details),now,now))
             db.execute("INSERT INTO rca_investigation_incidents (id,investigation_id,incident_id,created_at) VALUES (?,?,?,?)",(uuid4().hex,key,incident,now))
@@ -216,7 +217,7 @@ def add_incidents(key, user, source_id, record_numbers):
         mapping = json.loads(source["mapping_json"])
         validated = []
         problems = []
-        fields = ("incident_id", "start_time", "end_time", "entity_id", "max_severity", "primary_service", "services", "duration_seconds", "anomaly_count", "service_count", "correlation_score")
+        fields = ("incident_id", "start_time", "end_time", "entity_id", "max_severity", "primary_service", "services", "duration_seconds", "anomaly_count", "service_count", "correlation_score", "evidence_start_time", "evidence_end_time", "evidence_end_exclusive")
         for number in numbers:
             row = by_number[number]
             original = json.loads(row["original_record_json"])
@@ -247,6 +248,7 @@ def add_incidents(key, user, source_id, record_numbers):
                     details["start_time"], details["end_time"] = normalize_utc_interval(
                         details["start_time"], details["end_time"]
                     )
+                    details.update(normalize_incident_evidence_window(details))
                 except ValueError as exc:
                     raise ValueError(f"Record {number}: {exc}") from exc
                 incident_id = uuid4().hex

@@ -175,6 +175,7 @@ export interface RcaLimits {
   MAX_DISCOVERY_CALLS: number;
   MAX_EXECUTION_REQUESTS: number;
   MAX_RAG_SEARCHES: number;
+  MAX_RAW_CORRELATION_CALLS?: number;
 }
 export interface RcaProfile {
   mode: RcaMode;
@@ -184,7 +185,16 @@ export interface RcaProfile {
   preset_limits: RcaLimits;
   limited_by_configuration: boolean;
 }
-export interface RcaProfiles { default_mode: RcaMode; profiles: RcaProfile[]; models: string[]; default_model: string; reasoning_models: string[]; default_reasoning_model: string; }
+export interface RcaProfiles {
+  default_mode: RcaMode;
+  profiles: RcaProfile[];
+  models: string[];
+  default_model: string;
+  reasoning_models: string[];
+  default_reasoning_model: string;
+  rawlog_correlation_models?: string[];
+  default_rawlog_correlation_model?: string;
+}
 export interface RcaProgressEvent {
   id: string; collector_name: string; collector_version: string; tool_type?: string;
   status: string; arguments: Record<string, unknown> | null; run_id: string | null;
@@ -192,6 +202,7 @@ export interface RcaProgressEvent {
 }
 export interface RcaProgressInvocation {
   id: string; stage: string; invocation_number: number; status: string;
+  tool_call_id?: string | null; configured_model?: string | null;
   started_at: string; completed_at: string | null; duration_ms: number | null;
   error_text: string | null;
   settings: { effective_timeout_seconds?: number; context_preparation?: Record<string, unknown> } | null;
@@ -213,6 +224,8 @@ export interface RcaLoopProgress {
   discovery_calls: number;
   execution_requests: number;
   knowledge_searches: number;
+  raw_correlation_calls?: number;
+  raw_correlation_remaining_seconds?: number;
   limits: Record<string, number>;
   remaining_seconds: number;
   partial: boolean;
@@ -225,6 +238,16 @@ export interface RcaAssessment {
   missing_evidence: string[];
   conclusion: { text: string; references: string[] };
   next_steps: string[];
+}
+export interface RcaRawCorrelationReport {
+  notice?: string;
+  coverage?: Record<string, unknown>;
+  assessment?: RcaAssessment | null;
+  supporting_records?: Record<string, unknown>[];
+  windows?: Record<string, unknown>[];
+  next_cursor?: string | null;
+  error?: string;
+  status?: string;
 }
 export interface RcaExecutionSummary {
   loop_progress?: RcaLoopProgress | null;
@@ -251,6 +274,7 @@ export interface RcaExecutionSummary {
     reason: string | null;
     arguments?: Record<string, unknown> | null;
     evidence?: string | null;
+    raw_correlation?: RcaRawCorrelationReport | null;
   }[];
 }
 export interface RcaAnswer {
@@ -309,6 +333,7 @@ export interface RcaHistoryPage {
 }
 export interface RcaHistoryEvent {
   tool_type?: string;
+  raw_correlation?: RcaRawCorrelationReport | null;
   id: string; collector_name: string; collector_version: string; status: string;
   origin_userid: string; origin_software: string; origin: string;
   run_id: string | null; arguments: Record<string, unknown> | null;
@@ -316,6 +341,7 @@ export interface RcaHistoryEvent {
 }
 export interface RcaInvocation {
   id: string; stage: string; invocation_number: number; explanation_attempt_id: string | null;
+  tool_call_id?: string | null;
   configured_model: string | null; returned_model: string | null; provider: string | null;
   settings: Record<string, unknown> | null; usage: Record<string, unknown> | null;
   started_at: string; completed_at: string | null; duration_ms: number | null;

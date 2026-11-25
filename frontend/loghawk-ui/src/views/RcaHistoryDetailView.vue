@@ -2,7 +2,8 @@
 import { computed, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { getRcaHistoryDetail, getRcaProfiles, retryRcaExplanation, regenerateRcaExplanation } from "../services/api";
-import type { RcaHistoryDetail, RcaLimits } from "../types/api";
+import { groupRawCorrelationInvocations, isRawCorrelationEvent } from "../utils/rcaTimeline";
+import type { RcaInvocation, RcaHistoryDetail, RcaLimits, RcaRawCorrelationReport } from "../types/api";
 const route = useRoute();
 const record = ref<RcaHistoryDetail | null>(null);
 const busy = ref(false), error = ref(""), notice = ref("");
@@ -20,6 +21,7 @@ const stageLabel = (stage: string) =>
     narration_correction: "Narration correction",
     empty_response_recovery: "Empty-response recovery",
     investigation_evaluation: "Investigation evaluation / next action",
+    raw_log_correlation: "Raw-log correlation",
     initial_explanation: "Initial explanation",
     explanation_retry: "Explanation retry",
     explanation_regeneration: "Explanation regeneration",
@@ -27,20 +29,53 @@ const stageLabel = (stage: string) =>
 const pretty = (value: unknown) => value == null ? "Not recorded" : JSON.stringify(value, null, 2);
 const assessmentCitations = (references: string[]) =>
   references.map(reference => record.value?.execution.assessment_citations?.[reference] ?? "Evidence citation unavailable").join("; ");
+const rawCoverage = (report: RcaRawCorrelationReport) => {
+  const labels: Record<string, string> = {
+    selected_records: "Selected records", eligible_records: "Eligible records", examined_records: "Examined records",
+    included_records: "Included in model input", omitted_records: "Omitted records",
+    invalid_timestamp_records: "Invalid timestamps", timezone_unresolved_records: "Unresolved time zones",
+    outside_window_records: "Outside the time window", oversized_records: "Records exceeding the size limit",
+  };
+  return Object.entries(labels).flatMap(([key, label]) => typeof report.coverage?.[key] === "number"
+    ? [{ label, value: report.coverage[key] as number }] : []);
+};
 const evidence = (value: string | null) => { if (value == null) return "Not recorded"; try { return pretty(JSON.parse(value)); } catch { return value; } };
+const firstSavedErrorLine = (value: string | null): string => {
+  if (!value) return "";
+  try {
+    const saved = JSON.parse(value) as Record<string, unknown>;
+    const result = saved.result && typeof saved.result === "object"
+      ? saved.result as Record<string, unknown> : saved;
+    const diagnostic = [result.stderr, result.error, saved.error]
+      .find(item => typeof item === "string" && item.trim());
+    return typeof diagnostic === "string"
+      ? diagnostic.split(/\r?\n/).find(line => line.trim())?.trim() ?? "" : "";
+  } catch { return ""; }
+};
 const time = (value: string | null) => value ? new Date(value).toLocaleString() : "Not recorded";
 const savedMode = computed(() => record.value?.settings?.mode);
 const effectiveLimits = computed(() => record.value?.settings?.effective_limits as Partial<RcaLimits> | undefined);
+const hasRawCorrelation = computed(() => !!(record.value?.investigation ||
+  record.value?.events.some(e => e.tool_type === "raw_correlation" || e.collector_name === "analyze_raw_logs") ||
+  (record.value?.execution.loop_progress?.raw_correlation_calls ?? 0) > 0));
 const explanations = computed(() => record.value?.events.filter(e => e.status.startsWith("EXPLANATION_")) ?? []);
 const collectors = computed(() => record.value?.events.filter(e =>
-  !e.status.startsWith("EXPLANATION_") && (e.tool_type ? ["collector", "knowledge_search"].includes(e.tool_type) : !["list_collectors", "request_settings", "stop_without_execution"].includes(e.collector_name))) ?? []);
+  !e.status.startsWith("EXPLANATION_") && (e.tool_type ? ["collector", "knowledge_search", "raw_correlation"].includes(e.tool_type) : !["list_collectors", "request_settings", "stop_without_execution"].includes(e.collector_name))) ?? []);
 const timeline = computed(() => {
   const r = record.value;
   if (!r) return [];
+  const grouped = groupRawCorrelationInvocations(r.events, r.invocations);
   return [
-    { id: r.id, at: r.created_at, label: "Request created", detail: `${r.userid} · ${r.origin_software}` },
-    ...r.events.map(e => ({ id: e.id, at: e.started_at, label: `${e.tool_type === "knowledge_search" ? "RAG search" : e.collector_name} · ${e.status}`, detail: e.run_id ? `Run: ${e.run_id}` : e.id })),
-    ...r.invocations.map(i => ({ id: i.id, at: i.started_at, label: `${stageLabel(i.stage)} · ${i.status}`, detail: `${i.configured_model ?? 'Not recorded'} · Invocation ${i.invocation_number}` }))
+    { id: r.id, at: r.created_at, label: "Request created", detail: `${r.userid} · ${r.origin_software}`, models: [] as RcaInvocation[] },
+    ...r.events.map(e => ({
+      id: e.id, at: e.started_at,
+      label: `${isRawCorrelationEvent(e) ? "Raw-log correlation" : e.tool_type === "knowledge_search" ? "RAG search" : e.collector_name} · ${e.status}`,
+      detail: e.status === "REJECTED" && e.tool_type === "collector" &&
+        e.result_text === "Duplicate collector/version/arguments request; no collector ran again. Use saved evidence or finish."
+        ? e.result_text : e.run_id ? `Run: ${e.run_id}` : isRawCorrelationEvent(e) ? "Saved request evidence" : e.id,
+      models: grouped.byEvent.get(e.id) ?? [],
+    })),
+    ...grouped.standalone.map(i => ({ id: i.id, at: i.started_at, label: `${stageLabel(i.stage)} · ${i.status}`, detail: `${i.configured_model ?? 'Not recorded'} · Invocation ${i.invocation_number}`, models: [] as RcaInvocation[] }))
   ].sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
 });
 let generation = 0;
@@ -85,7 +120,7 @@ async function explainAgain() {
     const refreshed = await getRcaHistoryDetail(requestId);
     if (pageGeneration === generation) {
       record.value = refreshed;
-      notice.value = "Explanation attempt saved. Collectors were not rerun.";
+      notice.value = "Explanation attempt saved. Saved evidence and correlation reports were reused; collectors, RAG searches, and raw-log correlations were not rerun.";
     }
   } catch (e) {
     if (pageGeneration === generation) {
@@ -144,7 +179,8 @@ function download() {
           <p v-if="effectiveLimits">Saved effective maximums: {{ effectiveLimits.MAX_MODEL_TURNS ?? 'Not recorded' }} model turns ·
             {{ effectiveLimits.MAX_DISCOVERY_CALLS ?? 'Not recorded' }} discovery requests ·
             {{ effectiveLimits.MAX_EXECUTION_REQUESTS ?? 'Not recorded' }} execution requests ·
-            {{ effectiveLimits.MAX_RAG_SEARCHES ?? 'Not recorded' }} RAG searches</p>
+            {{ effectiveLimits.MAX_RAG_SEARCHES ?? 'Not recorded' }} RAG searches<template v-if="hasRawCorrelation && effectiveLimits.MAX_RAW_CORRELATION_CALLS != null"> ·
+            {{ effectiveLimits.MAX_RAW_CORRELATION_CALLS }} raw-log correlations</template></p>
         </section>
         <h2>Execution status reported by server</h2><p>{{ record.execution.summary }}</p>
         <section v-if="record.execution.loop_progress">
@@ -152,20 +188,26 @@ function download() {
           <p>Model turns: {{ record.execution.loop_progress.model_turns }} / {{ record.execution.loop_progress.limits.MAX_MODEL_TURNS }}
             · Discovery requests: {{ record.execution.loop_progress.discovery_calls }} / {{ record.execution.loop_progress.limits.MAX_DISCOVERY_CALLS }}
             · Execution requests: {{ record.execution.loop_progress.execution_requests }} / {{ record.execution.loop_progress.limits.MAX_EXECUTION_REQUESTS }}
-            · RAG searches: {{ record.execution.loop_progress.knowledge_searches }}<template v-if="record.execution.loop_progress.limits.MAX_RAG_SEARCHES != null"> / {{ record.execution.loop_progress.limits.MAX_RAG_SEARCHES }}</template></p>
+            · RAG searches: {{ record.execution.loop_progress.knowledge_searches }}<template v-if="record.execution.loop_progress.limits.MAX_RAG_SEARCHES != null"> / {{ record.execution.loop_progress.limits.MAX_RAG_SEARCHES }}</template>
+            <template v-if="hasRawCorrelation && record.execution.loop_progress.raw_correlation_calls != null"> · Raw-log correlations: {{ record.execution.loop_progress.raw_correlation_calls }}<template v-if="record.execution.loop_progress.limits.MAX_RAW_CORRELATION_CALLS != null"> / {{ record.execution.loop_progress.limits.MAX_RAW_CORRELATION_CALLS }}</template></template></p>
+          <p v-if="hasRawCorrelation && record.execution.loop_progress.raw_correlation_remaining_seconds != null">Raw-log correlation budget at last update: {{ Math.max(0, Math.floor(record.execution.loop_progress.raw_correlation_remaining_seconds)) }} seconds</p>
           <p>{{ record.execution.loop_progress.stop_reason }}</p>
         </section>
-        <section v-if="record.execution.assessment">
-          <h2>Saved investigation assessment</h2>
-          <p>Evidence references were validated against saved records. This checks provenance, not whether an AI interpretation is correct.</p>
+        <h2>{{ record.explanation?.status === 'COMPLETED' ? 'Latest AI explanation'
+          : record.explanation?.status === 'FAILED' ? 'Latest explanation error'
+          : 'Latest saved response' }}</h2>
+        <p v-if="record.explanation?.status === 'COMPLETED'">This is the latest reasoning model explanation. It may revise the earlier assessment.</p>
+        <p class="text">{{ record.response_text ?? 'Not recorded; inspect saved explanation events below.' }}</p>
+        <details v-if="record.execution.assessment" :open="!record.response_text">
+          <summary>Earlier investigation assessment · before explanation</summary>
+          <p>Evidence references were validated against saved records. The later explanation may revise these interpretations.</p>
           <h3>Observations</h3><ul><li v-for="(claim, n) in record.execution.assessment.observations" :key="n">{{ claim.text }} <code>{{ assessmentCitations(claim.references) }}</code></li></ul>
           <h3>Hypotheses</h3><ul><li v-for="(claim, n) in record.execution.assessment.hypotheses" :key="n">{{ claim.text }} <code>{{ assessmentCitations(claim.references) }}</code></li></ul>
           <h3>Contradictions</h3><ul><li v-for="(claim, n) in record.execution.assessment.contradictions" :key="n">{{ claim.text }} <code>{{ assessmentCitations(claim.references) }}</code></li></ul>
           <h3>Missing evidence</h3><ul><li v-for="(item, n) in record.execution.assessment.missing_evidence" :key="n">{{ item }}</li></ul>
           <h3>Conclusion</h3><p>{{ record.execution.assessment.conclusion.text }} <code>{{ assessmentCitations(record.execution.assessment.conclusion.references) }}</code></p>
           <h3>Next steps</h3><ul><li v-for="(item, n) in record.execution.assessment.next_steps" :key="n">{{ item }}</li></ul>
-        </section>
-        <h2>Latest saved response</h2><p class="text">{{ record.response_text ?? 'Not recorded; inspect saved explanation events below.' }}</p>
+        </details>
         <p>Hypotheses and conclusions are shown within the original explanation. They are AI interpretations, not independently verified findings.</p>
         <details><summary>Settings at request creation</summary><pre>{{ pretty(record.settings) }}</pre></details>
         <p>Older requests may lack questions, settings or model-usage metadata. Not recorded means unavailable, not zero.</p>
@@ -174,12 +216,32 @@ function download() {
         <p v-if="record.settings?.redact_evidence !== false">Sensitive-value redaction was enabled. Saved collector results, arguments, failure diagnostics, and rejected tool arguments are redacted; redacted collector evidence is sent to the model. Evidence may also be compacted for model input or limited by its source/runner. While awaiting confirmation, the API temporarily retains exact arguments for up to 10 minutes so execution can resume; that pending state is not controlled by this setting. Character counts are not token counts.</p>
         <p v-else>Sensitive-value redaction was disabled. Collector results, arguments, failure diagnostics, and rejected tool arguments may contain sensitive values in RCA History; collector evidence is also sent to the configured model unredacted. Evidence may still be compacted for model input or limited by its source/runner. While awaiting confirmation, the API temporarily retains exact arguments for up to 10 minutes so execution can resume. Character counts are not token counts.</p>
         <article v-for="event in collectors" :key="event.id">
-          <h2>{{ event.tool_type === "knowledge_search" ? "RAG search" : event.collector_name }} · Version {{ event.collector_version }} · {{ event.status }}</h2>
+          <h2>{{ event.tool_type === "raw_correlation" || event.collector_name === "analyze_raw_logs" ? "Raw-log correlation" : event.tool_type === "knowledge_search" ? "RAG search" : event.collector_name }} · Version {{ event.collector_version }} · {{ event.status }}</h2>
+          <p v-if="event.status === 'FAILED' && (event.tool_type === 'collector' || !event.tool_type) && firstSavedErrorLine(event.result_text)" class="alert failure">Failure: {{ firstSavedErrorLine(event.result_text) }}</p>
           <p v-if="event.tool_type === 'knowledge_search'">Saved document excerpts are background guidance, not live observations. Source, content hash and excerpt truncation are recorded below.</p>
-          <p>Event: {{ event.id }} · Run: {{ event.run_id ?? 'No run recorded' }}</p>
+          <p v-if="event.tool_type !== 'raw_correlation'">Event: {{ event.id }} · Run: {{ event.run_id ?? 'No run recorded' }}</p>
           <p>{{ time(event.started_at) }} — {{ time(event.completed_at) }}</p>
           <h3>{{ event.status === 'AWAITING_CONFIRMATION' ? 'Proposed arguments' : event.status === 'CONFIRMED' ? 'Confirmed arguments' : 'Recorded arguments' }}</h3>
           <pre>{{ pretty(event.arguments) }}</pre><button @click="copy(pretty(event.arguments))">Copy arguments</button>
+          <details v-if="event.raw_correlation" class="raw-correlation-report" open>
+            <summary>Saved raw-log correlation report</summary>
+            <p>Uses the saved, redacted request evidence. Findings apply to the recorded coverage below.</p>
+            <p v-if="event.raw_correlation.status">Report status: {{ event.raw_correlation.status.replaceAll('_', ' ') }}</p>
+            <p v-if="event.raw_correlation.error">{{ event.raw_correlation.error }}</p>
+            <p v-if="event.raw_correlation.notice">{{ event.raw_correlation.notice }}</p>
+            <dl class="raw-coverage"><div v-for="item in rawCoverage(event.raw_correlation)" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ item.value }}</dd></div></dl>
+            <p v-if="event.raw_correlation.next_cursor">More selected records remain available for a later correlation call.</p>
+            <template v-if="event.raw_correlation.assessment">
+              <h3>Observations</h3><ul><li v-for="(claim, n) in event.raw_correlation.assessment.observations" :key="n">{{ claim.text }} <code>{{ assessmentCitations(claim.references) }}</code></li></ul>
+              <h3>Hypotheses</h3><ul><li v-for="(claim, n) in event.raw_correlation.assessment.hypotheses" :key="n">{{ claim.text }} <code>{{ assessmentCitations(claim.references) }}</code></li></ul>
+              <h3>Contradictions</h3><ul><li v-for="(claim, n) in event.raw_correlation.assessment.contradictions" :key="n">{{ claim.text }} <code>{{ assessmentCitations(claim.references) }}</code></li></ul>
+              <h3>Missing evidence</h3><ul><li v-for="(item, n) in event.raw_correlation.assessment.missing_evidence" :key="n">{{ item }}</li></ul>
+              <h3>Conclusion</h3><p>{{ event.raw_correlation.assessment.conclusion.text }} <code>{{ assessmentCitations(event.raw_correlation.assessment.conclusion.references) }}</code></p>
+              <h3>Next steps</h3><ul><li v-for="(item, n) in event.raw_correlation.assessment.next_steps" :key="n">{{ item }}</li></ul>
+            </template>
+            <details v-if="event.raw_correlation.supporting_records?.length"><summary>Supporting raw records · {{ event.raw_correlation.supporting_records.length }}</summary><pre>{{ pretty(event.raw_correlation.supporting_records) }}</pre></details>
+            <details v-if="event.raw_correlation.coverage"><summary>Coverage details</summary><pre>{{ pretty(event.raw_correlation.coverage) }}</pre></details>
+          </details>
           <details><summary>Saved evidence or event information</summary><pre>{{ evidence(event.result_text) }}</pre><button @click="copy(event.result_text ?? '')">Copy evidence</button></details>
           <p v-if="!record.evidence_views.some(v => v.tool_call_id === event.id)">Truncation metadata: Not recorded for this event.</p>
           <div v-for="view in record.evidence_views.filter(v => v.tool_call_id === event.id)" :key="view.id">
@@ -191,7 +253,7 @@ function download() {
             <details><summary>Prepared model evidence</summary><pre>{{ evidence(view.model_evidence_text) }}</pre><button @click="copy(view.model_evidence_text)">Copy model evidence</button></details>
           </div>
         </article>
-        <p v-if="!collectors.length">No collector execution, RAG search or input review events recorded.</p>
+        <p v-if="!collectors.length">No collector execution, RAG search, raw-log correlation or input review events recorded.</p>
       </section>
       <section v-if="tab === 'AI Explanations'" class="card history-panel">
         <p>Every recorded explanation attempt is retained. A failed explanation does not mean collection failed.</p>
@@ -209,7 +271,7 @@ function download() {
         </div>
         <p v-if="explaining" role="status">Generating explanation from saved evidence…</p>
         <p>Uses the selected reasoning model. The API server's current reasoning timeout applies.
-          After changing server settings in .env, restart the API server. Retries use saved evidence and do not rerun collectors or RAG searches.</p>
+          After changing server settings in .env, restart the API server. Retries reuse saved evidence and correlation reports. Collectors, RAG searches, and raw-log correlations do not run again.</p>
         <article v-for="event in explanations" :key="event.id">
           <h2>{{ event.status }}</h2><p>{{ time(event.started_at) }} — {{ time(event.completed_at) }}</p>
           <h3>Attempt and model metadata</h3><pre>{{ pretty(event.arguments) }}</pre>
@@ -218,7 +280,30 @@ function download() {
         </article><p v-if="!explanations.length">No explanation attempts recorded.</p>
       </section>
       <section v-if="tab === 'Timeline'" class="card history-panel">
-        <ol><li v-for="entry in timeline" :key="entry.id"><strong>{{ time(entry.at) }} · {{ entry.label }}</strong><p>{{ entry.detail }}</p></li></ol>
+        <ol class="history-timeline">
+          <li v-for="entry in timeline" :key="entry.id">
+            <details v-if="entry.models.length">
+              <summary><strong>{{ time(entry.at) }} · {{ entry.label }}</strong></summary>
+              <p>{{ entry.detail }}</p>
+              <section v-for="model in entry.models" :key="model.id" class="model-call-details">
+                <h3>Model call {{ model.invocation_number }} · {{ model.status }}</h3>
+                <p>Model: {{ model.configured_model ?? 'Not recorded' }}</p>
+                <p>{{ time(model.started_at) }} — {{ time(model.completed_at) }}
+                  <template v-if="model.duration_ms != null"> · Duration: {{ (model.duration_ms / 1000).toFixed(1) }} seconds</template></p>
+                <p v-if="typeof model.settings?.effective_timeout_seconds === 'number'">Model call timeout: {{ Number(model.settings?.effective_timeout_seconds).toFixed(1) }} seconds</p>
+                <p v-if="model.error_text" class="text">{{ model.error_text }}</p>
+                <details v-if="model.settings?.context_preparation">
+                  <summary>Prepared input and coverage</summary><pre>{{ pretty(model.settings.context_preparation) }}</pre>
+                </details>
+                <details v-for="view in record.evidence_views.filter(v => v.invocation_id === model.id)" :key="view.id">
+                  <summary>Saved model input · {{ view.output_chars }} characters</summary>
+                  <pre>{{ evidence(view.model_evidence_text) }}</pre>
+                </details>
+              </section>
+            </details>
+            <template v-else><strong>{{ time(entry.at) }} · {{ entry.label }}</strong><p>{{ entry.detail }}</p></template>
+          </li>
+        </ol>
         <p>Events are ordered by recorded timestamp. View the other tabs for evidence and full attempt details.</p>
       </section>
       <section v-if="tab === 'LLM Usage'" class="card history-panel">
@@ -232,7 +317,8 @@ function download() {
           <p v-if="invocation.stage === 'empty_response_recovery'">
             The previous model response contained neither text nor tool calls. LogHawk made one bounded recovery attempt using saved evidence. Previously completed collectors were not rerun.
           </p>
-          <p v-if="invocation.stage === 'investigation_evaluation'">The model evaluates saved context and available evidence, then chooses discovery, collection, RAG retrieval or a finish assessment. A completed invocation does not mean a collector executed.</p>
+          <p v-if="invocation.stage === 'investigation_evaluation'">The model evaluates saved context and available evidence, then chooses discovery, collection, RAG retrieval, raw-log correlation or a finish assessment. A completed invocation does not mean a collector executed.</p>
+          <p v-if="invocation.stage === 'raw_log_correlation'">The raw-log correlation model correlates a bounded selection of saved raw records. The report retains coverage and references to supporting records.</p>
           <p>Invocation: {{ invocation.id }} · Explanation attempt: {{ invocation.explanation_attempt_id ?? 'Not applicable' }}</p>
           <p>Provider: {{ invocation.provider ?? 'Not recorded' }} · Configured model: {{ invocation.configured_model ?? 'Not recorded' }} · Returned model: {{ invocation.returned_model ?? 'Not reported' }}</p>
           <p>{{ time(invocation.started_at) }} — {{ time(invocation.completed_at) }} · Duration including preparation: {{ invocation.duration_ms == null ? 'Not recorded' : (invocation.duration_ms / 1000).toFixed(2) + ' seconds' }}</p>
@@ -262,6 +348,10 @@ function download() {
 .history-tabs { display: flex; gap: .3rem; overflow-x: auto; border-bottom: 1px solid #344553; padding-bottom: .5rem; }
 .history-tabs button { white-space: nowrap; border-color: transparent; background: transparent; }
 .history-tabs button.active { color: #8fe5ce; background: #203d3b; border-color: #47766b; }
+.history-timeline > li { margin: .75rem 0; }
+.history-timeline summary { cursor: pointer; }
+.model-call-details { margin: .75rem 0; padding-left: .75rem; border-left: 2px solid #51716f; }
+.model-call-details h3 { font-size: .95rem; }
 .history-panel { display: grid; gap: .85rem; min-width: 0; }
 .history-panel > .btn.primary { justify-self: start; width: fit-content; }
 .explanation-actions { display: flex; align-items: end; flex-wrap: wrap; gap: .75rem; }
@@ -284,6 +374,9 @@ table { width: 100%; border-collapse: collapse; }
 .settings-table th:first-child, .settings-table td:first-child { white-space: nowrap; overflow-wrap: normal; }
 th { color: #93a7b6; font-size: .75rem; letter-spacing: .04em; text-align: left; text-transform: uppercase; }
 th, td { padding: .65rem; border-bottom: 1px solid #293a46; vertical-align: top; }
+.raw-correlation-report { margin: .75rem 0; }
+.raw-coverage { display: flex; flex-wrap: wrap; gap: .6rem 1.25rem; }
+.raw-coverage dt { font-size: .85rem; } .raw-coverage dd { margin: .25rem 0 0; font-weight: 700; }
 dt { font-weight: bold; } dd { margin-bottom: .5rem; }
 @media (max-width: 700px) {
   .rca-history-detail .actions { align-items: stretch; }

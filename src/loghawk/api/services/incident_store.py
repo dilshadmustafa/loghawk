@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from loghawk.api.services import investigation_store as evidence_store
 from loghawk.database.database_layer import connect
-from loghawk.database.timestamps import normalize_utc_interval, utc_now
+from loghawk.database.timestamps import normalize_incident_evidence_window, normalize_utc_interval, utc_now
 from loghawk.api.services import evidence_membership as membership
 
 MANAGERS = {"Administrator", "Power User"}
@@ -49,6 +49,7 @@ def create(user, source_incident_id, summary, start_time, end_time, severity, pr
                "max_severity": str(severity or "").strip(),
                "primary_service": str(primary_service or "").strip(),
                "services": services or []}
+    payload.update(normalize_incident_evidence_window(payload))
     key, now = uuid4().hex, utc_now()
     with connect("server") as db:
         db.execute(
@@ -253,7 +254,8 @@ def _stage_c_details(source, original):
     mapping = json.loads(source["mapping_json"] or "{}")
     fields = ("incident_id", "start_time", "end_time", "entity_id", "max_severity",
               "primary_service", "services", "duration_seconds", "anomaly_count",
-              "service_count", "correlation_score")
+              "service_count", "correlation_score", "evidence_start_time",
+              "evidence_end_time", "evidence_end_exclusive")
     return {field: original[mapping.get(field, field)] for field in fields
             if mapping.get(field, field) in original}
 
@@ -338,6 +340,7 @@ def create_from_import(user, source_id, record_numbers):
                     details["start_time"], details["end_time"] = normalize_utc_interval(
                         details["start_time"], details["end_time"]
                     )
+                    details.update(normalize_incident_evidence_window(details))
                 except ValueError as exc:
                     raise ValueError(f"Record {number}: {exc}") from exc
                 incident_id = uuid4().hex
