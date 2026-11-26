@@ -671,7 +671,7 @@ async function decide(approved: boolean) {
                 <summary>Input arguments</summary>
                 <pre>{{ JSON.stringify(event.arguments, null, 2) }}</pre>
               </details>
-              <details v-if="event.raw_correlation" class="raw-correlation-report" open>
+              <details v-if="event.raw_correlation" class="raw-correlation-report">
                 <summary>Saved raw-log correlation report</summary>
                 <p>Uses the saved, redacted request evidence. Findings apply to the recorded coverage below.</p>
                 <p v-if="event.raw_correlation.status">Report status: {{ event.raw_correlation.status.replaceAll('_', ' ') }}</p>

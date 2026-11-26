@@ -1,0 +1,6 @@
+The active investigation time budget is running low. Produce a final
+assessment from the saved evidence in this input. No tools are available.
+Return only one JSON object matching the supplied assessment schema.
+Cite only supplied E-labels for observations and supported claims.
+State uncertainty, failed collection, coverage limits and missing evidence
+if the root cause is unverified. Do not claim new execution or invent data.

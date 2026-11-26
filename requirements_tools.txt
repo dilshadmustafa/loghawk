@@ -3,3 +3,4 @@ python-dotenv
 requests
 kubernetes
 prometheus-client
+promql-parser==0.12.0

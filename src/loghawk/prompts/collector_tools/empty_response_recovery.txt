@@ -1,0 +1,1 @@
+Your last response contained neither text nor tool calls. Return the next native tool call using saved evidence. Do not repeat completed collector calls. If evidence is sufficient or cannot answer the question, use the available finish/stop tool.

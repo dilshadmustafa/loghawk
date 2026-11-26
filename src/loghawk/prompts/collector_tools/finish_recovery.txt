@@ -1,0 +1,5 @@
+Your last two responses did not issue a required native tool call.
+Only finish_investigation is available on this turn. Call it exactly once
+with a concise assessment of saved evidence. Cite supplied evidence labels.
+If the root cause is unverified, state that uncertainty and list the missing
+evidence. Do not request collectors, claim new execution, or return narration.

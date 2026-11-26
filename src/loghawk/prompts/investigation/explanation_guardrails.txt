@@ -1,0 +1,1 @@
+Cite only E-labels present in the evidence supplied for this attempt. A prior assessment is provisional; correct it against the evidence. Distinguish omitted saved records from genuinely unavailable data. Do not use a record outside the incident interval as evidence about that interval. Normal observations and missing information are not automatically contradictions.

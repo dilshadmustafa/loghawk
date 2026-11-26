@@ -90,6 +90,8 @@ const stageLabel = (stage: string) => ({
   explanation_retry: "Retrying explanation",
   explanation_regeneration: "Regenerating explanation",
   narration_correction: "Correcting model response",
+  finish_recovery: "Requesting final assessment",
+  time_budget_finish: "Finalizing within the time budget",
   empty_response_recovery: "Recovering an empty model response",
 } as Record<string, string>)[stage] ?? stage.replaceAll("_", " ");
 const timeline = computed(() => {

@@ -15,6 +15,7 @@ import sys
 from urllib.parse import urlparse
 
 import requests
+import promql_parser
 
 
 MAX_SERIES = 10
@@ -22,9 +23,36 @@ MAX_EVALUATION_POINTS = 300
 MAX_WINDOW_SECONDS = 24 * 60 * 60
 # Keep complete JSON below lhrunner.MAX_OUTPUT_CHARS, including print's newline.
 MAX_OUTPUT_CHARS = 99_999
+ERROR_BODY_BYTES = 2048
+ERROR_HEADERS = ("Content-Type", "Server", "Via", "Retry-After", "X-Request-ID", "X-Correlation-ID")
 TIMESTAMP = re.compile(
     r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})"
 )
+
+
+class PrometheusHTTPFailure(RuntimeError):
+    """Keep bounded response diagnostics separate from the generic run summary."""
+
+    def __init__(self, response: requests.Response, payload: dict):
+        body = response.content
+        status = response.status_code
+        error_type = str(payload.get("errorType") or "unknown")[:100]
+        self.result = {
+            "summary": f"Prometheus HTTP {status} failed.",
+            "data": {"http_response": {
+                "status_code": status,
+                "error_type": error_type,
+                "error": str(payload["error"])[:1000] if payload.get("error") is not None else None,
+                "response_headers": {
+                    name: str(response.headers[name])[:256] for name in ERROR_HEADERS
+                    if name in response.headers
+                },
+                "body_preview": body[:ERROR_BODY_BYTES].decode("utf-8", errors="replace"),
+                "body_bytes_observed": len(body),
+                "body_truncated": len(body) > ERROR_BODY_BYTES,
+            }},
+        }
+        super().__init__("Prometheus HTTP request failed; response diagnostics saved.")
 
 
 def _timestamp(value: object, name: str) -> datetime:
@@ -82,6 +110,10 @@ def collect(arguments: dict) -> dict:
     query = arguments.get("query")
     if not isinstance(query, str) or not query.strip() or len(query) > 2000:
         raise ValueError("query must be a nonempty PromQL expression of at most 2000 characters.")
+    try:
+        promql_parser.parse(query)
+    except ValueError as exc:
+        raise ValueError(f"Invalid PromQL expression: {str(exc)[:300]}") from None
     start = _timestamp(arguments.get("start_time"), "start_time")
     end = _timestamp(arguments.get("end_time"), "end_time")
     duration = end - start
@@ -125,9 +157,7 @@ def collect(arguments: dict) -> dict:
     if not isinstance(payload, dict):
         payload = {}
     if not response.ok or payload.get("status") != "success":
-        error_type = str(payload.get("errorType", "unknown"))[:100]
-        detail = str(payload.get("error", "No structured Prometheus error details were returned."))[:1000]
-        raise RuntimeError(f"Prometheus HTTP {response.status_code} — {error_type}: {detail}")
+        raise PrometheusHTTPFailure(response, payload)
     data = payload.get("data")
     if (not isinstance(data, dict) or data.get("resultType") != "matrix"
             or not isinstance(data.get("result"), list)):
@@ -178,6 +208,10 @@ def main() -> int:
         arguments = json.loads(os.environ.get("LH_RUNNER_ARGUMENTS_JSON", "{}"))
         print(_encoded(collect(arguments)))
         return 0
+    except PrometheusHTTPFailure as exc:
+        print(json.dumps(exc.result, ensure_ascii=False))
+        print("RuntimeError: Prometheus HTTP request failed; response diagnostics saved.", file=sys.stderr)
+        return 1
     except Exception as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 1

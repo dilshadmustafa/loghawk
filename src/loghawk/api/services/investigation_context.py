@@ -17,7 +17,8 @@ def capture(key,userid,request_id,question,redact,conversation=None):
                  "incidents":[],"evidence":[],"findings":[],"prompts":[
                      prompt_snapshot("investigation/incident_context.txt"),
                      prompt_snapshot("investigation/evidence_explanation.txt"),
-                     prompt_snapshot("investigation/evidence_driven_loop.txt")],
+                     prompt_snapshot("investigation/evidence_driven_loop.txt"),
+                     prompt_snapshot("investigation/explanation_guardrails.txt")],
                  "raw_correlation_prompt": prompt_snapshot("investigation/raw_log_correlation.txt")}
         links=list(db.execute("SELECT source_id,selection_json FROM rca_investigation_evidence WHERE investigation_id=?",(key,)).fetchall())
         for row in db.execute("SELECT i.* FROM rca_incidents i JOIN rca_investigation_incidents l ON i.id=l.incident_id WHERE l.investigation_id=? AND i.deleted_at IS NULL ORDER BY i.id",(key,)).fetchall():

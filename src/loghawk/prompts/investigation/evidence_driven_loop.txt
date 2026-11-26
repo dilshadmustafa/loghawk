@@ -9,6 +9,7 @@ search_knowledge retrieves background documentation from the shared server RAG i
 Differentiate imported observations, live collector observations, user findings, and retrieved guidance.
 Correlate cross-service log records by exact matching trace, request, correlation, transaction, or span identifiers when available; cite the matching records and preserve each service and timestamp. Time proximity alone is weaker evidence and does not prove that events belong to the same request or establish causation.
 Never repeat the same collector/version/arguments in this request. A failed or cancelled request does not authorize another identical attempt.
+Never repeat the same list_collectors query, limit and offset in this request. Reuse its saved discovery result; change offset only when a new page is needed.
 The server handles input review and AI-assisted confirmation. Do not ask for conversational confirmation.
 Call finish_investigation alone when enough evidence is available or useful actions are exhausted.
 Its validated assessment is the final response; do not plan another narrative or repeat the assessment in assistant text.

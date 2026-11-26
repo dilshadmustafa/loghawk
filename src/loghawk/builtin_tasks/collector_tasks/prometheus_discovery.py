@@ -23,6 +23,8 @@ MAX_RESPONSE_BYTES = 256 * 1024
 MAX_OUTPUT_CHARS = 6000
 REQUEST_BUDGET_SECONDS = 30
 SOCKET_WAIT_SECONDS = 5
+ERROR_BODY_BYTES = 2048
+ERROR_HEADERS = ("Content-Type", "Server", "Via", "Retry-After", "X-Request-ID", "X-Correlation-ID")
 METRIC_NAME = re.compile(r"[A-Za-z_:][A-Za-z0-9_:]*")
 LABEL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 TIMESTAMP = re.compile(
@@ -33,6 +35,31 @@ NOTICE = (
     "series without samples in this interval. Type metadata is current, not historical. "
     "Limits can omit matches; an empty result does not establish absence or zero errors."
 )
+
+
+class PrometheusHTTPFailure(RuntimeError):
+    """Keep bounded response diagnostics separate from the generic run summary."""
+
+    def __init__(self, response: requests.Response, payload: dict, body: bytes, *,
+                 incomplete=False, body_bytes_observed=None):
+        status = response.status_code
+        error_type = str(payload.get("errorType") or "unknown")[:100]
+        self.result = {
+            "summary": f"Prometheus HTTP {status} failed.",
+            "data": {"http_response": {
+                "status_code": status,
+                "error_type": error_type,
+                "error": str(payload["error"])[:1000] if payload.get("error") is not None else None,
+                "response_headers": {
+                    name: str(response.headers[name])[:256] for name in ERROR_HEADERS
+                    if name in response.headers
+                },
+                "body_preview": body[:ERROR_BODY_BYTES].decode("utf-8", errors="replace"),
+                "body_bytes_observed": body_bytes_observed if body_bytes_observed is not None else len(body),
+                "body_truncated": incomplete or len(body) > ERROR_BODY_BYTES,
+            }},
+        }
+        super().__init__("Prometheus HTTP request failed; response diagnostics saved.")
 
 
 def _dump(value):
@@ -126,6 +153,10 @@ def _request(session, base_url, endpoint, parameters, deadline, *, method="GET")
                 if time.monotonic() >= deadline:
                     raise RuntimeError("Prometheus discovery time budget exhausted; narrow the request.")
                 if len(content) + len(chunk) > MAX_RESPONSE_BYTES:
+                    if not response.ok:
+                        prefix = (content + chunk[:ERROR_BODY_BYTES + 1])[:ERROR_BODY_BYTES + 1]
+                        raise PrometheusHTTPFailure(response, {}, bytes(prefix), incomplete=True,
+                                                     body_bytes_observed=len(content) + len(chunk))
                     raise RuntimeError(
                         "Prometheus discovery response exceeds 256 KiB; narrow the prefix, "
                         "metric, label filters or time interval. No partial JSON was accepted."
@@ -136,21 +167,17 @@ def _request(session, base_url, endpoint, parameters, deadline, *, method="GET")
             try:
                 payload = json.loads(content)
             except (ValueError, UnicodeError):
+                if not response.ok:
+                    raise PrometheusHTTPFailure(response, {}, bytes(content)) from None
                 raise RuntimeError(
                     f"Prometheus discovery HTTP {response.status_code}: invalid JSON response."
                 ) from None
             if not isinstance(payload, dict):
+                if not response.ok:
+                    raise PrometheusHTTPFailure(response, {}, bytes(content))
                 raise RuntimeError("Prometheus discovery returned an invalid response object.")
             if not response.ok or payload.get("status") != "success":
-                # Do not expose arbitrary response text, URLs or credentials.
-                error_type = payload.get("errorType")
-                safe_type = error_type if error_type in {
-                    "bad_data", "timeout", "canceled", "execution", "internal", "unavailable"
-                } else "unknown"
-                raise RuntimeError(
-                    f"Prometheus discovery HTTP {response.status_code} ({safe_type}); "
-                    "check endpoint access, supported API and discovery arguments."
-                )
+                raise PrometheusHTTPFailure(response, payload, bytes(content))
             return payload
     except requests.Timeout:
         raise RuntimeError("Prometheus discovery timed out; check server availability and narrow the request.") from None
@@ -302,6 +329,25 @@ def main():
         arguments = json.loads(os.environ.get("LH_RUNNER_ARGUMENTS_JSON", "{}"))
         print(_dump(collect(arguments)))
         return 0
+    except PrometheusHTTPFailure as exc:
+        result = exc.result
+        response = result["data"]["http_response"]
+        while len(_dump(result)) >= MAX_OUTPUT_CHARS:
+            fields = [(response, "body_preview"), (response, "error"),
+                      (response, "error_type"),
+                      *((response["response_headers"], name)
+                        for name in response["response_headers"])]
+            container, name = max(fields, key=lambda item: len(str(item[0].get(item[1]) or "")))
+            value = str(container.get(name) or "")
+            if not value:
+                break
+            container[name] = value[:len(value) // 2]
+            response["diagnostics_truncated"] = True
+            if name == "body_preview":
+                response["body_truncated"] = True
+        print(_dump(result))
+        print("RuntimeError: Prometheus HTTP request failed; response diagnostics saved.", file=sys.stderr)
+        return 1
     except Exception as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 1

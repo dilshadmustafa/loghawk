@@ -19,6 +19,8 @@ const tab = ref("Overview");
 const stageLabel = (stage: string) =>
   ({
     narration_correction: "Narration correction",
+    finish_recovery: "Focused finish recovery",
+    time_budget_finish: "Time-budget finalization",
     empty_response_recovery: "Empty-response recovery",
     investigation_evaluation: "Investigation evaluation / next action",
     raw_log_correlation: "Raw-log correlation",
@@ -313,6 +315,15 @@ function download() {
           <p v-if="invocation.stage === 'narration_correction'">
             The previous model response contained narration instead of a required tool call.
             LogHawk requested a correction, reusing the existing conversation and discovery results.
+          </p>
+          <p v-if="invocation.stage === 'finish_recovery'">
+            The model returned narration twice. LogHawk offered only
+            finish_investigation for one remaining model turn, using saved evidence.
+            No collector was run during this recovery.
+          </p>
+          <p v-if="invocation.stage === 'time_budget_finish'">
+            The active investigation time was running low. LogHawk asked the model
+            for a structured assessment of saved evidence without running tools.
           </p>
           <p v-if="invocation.stage === 'empty_response_recovery'">
             The previous model response contained neither text nor tool calls. LogHawk made one bounded recovery attempt using saved evidence. Previously completed collectors were not rerun.

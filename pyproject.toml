@@ -18,6 +18,7 @@ dependencies = [
     "litellm",
     "boto3",
     "pyarrow",
+    "promql-parser==0.12.0",
     "fastapi",
     "python-multipart",
     "uvicorn[standard]",
@@ -36,4 +37,4 @@ where = ["src"]
 [tool.setuptools.package-data]
 "loghawk.builtin_tasks" = ["manifest.json", "general_tasks/*.sh", "general_tasks/*.ps1", "general_tasks/*.cmd", "collector_tasks/*.sh", "collector_tasks/*.ps1", "collector_tasks/*.cmd", "remediation_tasks/*.sh", "remediation_tasks/*.ps1", "remediation_tasks/*.cmd", "rollback_tasks/*.sh", "rollback_tasks/*.ps1", "rollback_tasks/*.cmd"]
 
-"loghawk.prompts" = ["investigation/*.txt"]
+"loghawk.prompts" = ["investigation/*.txt", "collector_tools/*.txt"]
