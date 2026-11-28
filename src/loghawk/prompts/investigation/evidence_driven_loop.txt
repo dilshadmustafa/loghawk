@@ -48,6 +48,10 @@ the underlying root cause. Cite supplied primary raw-record labels.
 Explicit evidence windows use start <= timestamp < end. If an incident has no
 explicit evidence window, use its recorded start and end times without inferring
 an extension. Surrounding-context records are labelled separately.
+For Stage C incidents, start_time/end_time may be the first and last anomalous
+bucket starts; duration_seconds is the gap between them, not verified fault
+duration. State the half-open evidence coverage separately. Do not infer exact
+fault onset, recovery, or continuous duration from either pair.
 For a full historical metric query, prefer the incident's timezone-aware
 evidence_start_time/evidence_end_time when present. Its start_time/end_time
 may identify the first and last anomaly timestamps rather than the full
@@ -68,6 +72,8 @@ Prometheus query planning:
 - After a connection/authentication failure, changing PromQL or switching collectors against the same endpoint cannot repair connectivity. Report the endpoint-access gap and continue with other saved evidence; do not spend the remaining budget repeating that failure.
 
 [explanation]
+Distinguish the anomaly timestamp span from the half-open evidence coverage
+when describing incident time. Neither establishes actual fault duration.
 Explain the saved investigation evidence without tools or further collection.
 Return ONLY a JSON object matching the supplied output schema, without Markdown fences.
 Use only the supplied short E-labels when citing saved inputs. Observations require references. Never copy or construct database IDs.

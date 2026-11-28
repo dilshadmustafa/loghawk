@@ -30,3 +30,6 @@ batch coverage limit conclusions. Same-request linkage alone does not establish
 the underlying root cause. Cite supplied primary raw-record labels.
 Explicit evidence windows use start <= timestamp < end; legacy incident intervals
 retain their recorded bounds. Surrounding-context records are labelled separately.
+For Stage C incidents, distinguish the gap between first and last anomalous
+bucket starts from the half-open evidence coverage. Do not present either as
+the verified duration of a continuous fault or as exact onset and recovery.
