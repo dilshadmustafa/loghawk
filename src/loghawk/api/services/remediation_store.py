@@ -1,0 +1,281 @@
+"""Owned remediation plans and atomically claimed planning attempts.
+
+Only completed revisions contain reviewable plans. No method executes a Task.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, UTC
+from hashlib import sha256
+import json
+from uuid import uuid4
+
+from loghawk.database.database_layer import connect, DatabaseIntegrityError
+from loghawk.database.timestamps import utc_now
+
+ACTIVE = ("QUEUED", "PLANNING")
+MANAGERS = {"Administrator", "Power User"}
+
+
+class Conflict(ValueError):
+    """A submission or revision conflicts with an existing attempt."""
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, default=str)
+
+
+def digest(value):
+    return sha256(encode(value).encode("utf-8")).hexdigest()
+
+
+def _expiry(seconds=120):
+    return (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
+
+
+def _plan(db, plan_id, user, *, write=False):
+    row = db.execute("SELECT * FROM remediation_plans WHERE id=?", (plan_id,)).fetchone()
+    if not row or (row["userid"] != user["userid"] and (write or user.get("role") not in MANAGERS)):
+        raise PermissionError("Remediation plan not found or access denied.")
+    return dict(row)
+
+
+def _decode(row):
+    result = dict(row)
+    for key in list(result):
+        if key.endswith("_json"):
+            raw = result.pop(key)
+            result[key[:-5]] = json.loads(raw) if raw is not None else None
+    return result
+
+
+def _public_revision(row, *, progress=False):
+    result = _decode(row)
+    for key in ("lease_token", "lease_expires_at", "submission_hash", "submission_id", "catalog"):
+        result.pop(key, None)
+    if progress:
+        result.pop("source_snapshot", None)
+        result.pop("prompt_snapshot", None)
+    return result
+
+
+def expire_stale():
+    """Expire only abandoned leases; another API process's live attempt is untouched."""
+    timestamp = utc_now()
+    reason = "Planning was interrupted before completion. Generate a new revision to continue."
+    with connect("server") as db:
+        db.execute(
+            "UPDATE remediation_plan_revisions SET status='INTERRUPTED', stop_reason=?, completed_at=? "
+            "WHERE status IN ('QUEUED','PLANNING') AND lease_expires_at < ?",
+            (reason, timestamp, timestamp),
+        )
+        db.execute(
+            "UPDATE remediation_plan_events SET status='INTERRUPTED', completed_at=? "
+            "WHERE status='RUNNING' AND revision_id IN "
+            "(SELECT id FROM remediation_plan_revisions WHERE status='INTERRUPTED')",
+            (timestamp,),
+        )
+
+
+def existing_submission(submission_id, submission_hash, user):
+    with connect("server") as db:
+        row = db.execute(
+            "SELECT r.id,r.plan_id,r.submission_hash,p.userid FROM remediation_plan_revisions r "
+            "JOIN remediation_plans p ON p.id=r.plan_id WHERE r.submission_id=?", (submission_id,)
+        ).fetchone()
+    if row is None:
+        return None
+    if row["userid"] != user["userid"] or row["submission_hash"] != submission_hash:
+        raise Conflict("This submission ID was already used with different inputs.")
+    return {"plan_id": row["plan_id"], "revision_id": row["id"], "created": False}
+
+
+def save_revision(*, user, submission_id, submission_hash, title, investigation_id,
+                  instructions, source_snapshot, settings, prompts, catalog,
+                  plan_id=None, base_revision_id=None, model_plan=None, validated_plan=None,
+                  planning_evidence=None):
+    expire_stale()
+    existing = existing_submission(submission_id, submission_hash, user)
+    if existing:
+        return existing
+    key, revision_id, timestamp = plan_id or uuid4().hex, uuid4().hex, utc_now()
+    status = validated_plan["status"] if validated_plan is not None else "QUEUED"
+    try:
+        with connect("server") as db:
+            if plan_id:
+                _plan(db, key, user, write=True)
+                if not db.execute("SELECT id FROM remediation_plan_revisions WHERE id=? AND plan_id=?",
+                                  (base_revision_id, key)).fetchone():
+                    raise Conflict("The selected base revision does not belong to this plan.")
+                if db.execute("SELECT id FROM remediation_plan_revisions WHERE plan_id=? "
+                              "AND status IN ('QUEUED','PLANNING')", (key,)).fetchone():
+                    raise Conflict("This plan already has an active planning attempt.")
+                number = db.execute("SELECT COALESCE(MAX(number),0)+1 AS n FROM remediation_plan_revisions "
+                                    "WHERE plan_id=?", (key,)).fetchone()["n"]
+            else:
+                number = 1
+                db.execute("INSERT INTO remediation_plans "
+                           "(id,userid,title,investigation_id,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+                           (key, user["userid"], title, investigation_id, timestamp, timestamp))
+            db.execute(
+                "INSERT INTO remediation_plan_revisions "
+                "(id,plan_id,number,base_revision_id,submission_id,submission_hash,status,instructions,"
+                "source_snapshot_json,settings_json,prompt_snapshot_json,catalog_json,planning_evidence_json,model_plan_json,"
+                "plan_json,plan_sha256,created_at,completed_at,heartbeat_at,lease_expires_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (revision_id,key,number,base_revision_id,submission_id,submission_hash,status,instructions,
+                 encode(source_snapshot),encode(settings),encode(prompts),encode(catalog),encode(planning_evidence or {}),
+                 encode(model_plan) if model_plan is not None else None,
+                 encode(validated_plan) if validated_plan is not None else None,
+                 digest(validated_plan) if validated_plan is not None else None,
+                 timestamp,timestamp if validated_plan is not None else None,timestamp,_expiry()),
+            )
+            db.execute("UPDATE remediation_plans SET updated_at=? WHERE id=?", (timestamp,key))
+    except DatabaseIntegrityError as exc:
+        duplicate = existing_submission(submission_id, submission_hash, user)
+        if duplicate:
+            return duplicate
+        raise Conflict("Another revision was saved at the same time. Refresh this plan.") from exc
+    return {"plan_id": key, "revision_id": revision_id, "created": True}
+
+
+def private_revision(plan_id, revision_id, user):
+    with connect("server") as db:
+        _plan(db, plan_id, user, write=True)
+        row = db.execute("SELECT * FROM remediation_plan_revisions WHERE id=? AND plan_id=?",
+                         (revision_id,plan_id)).fetchone()
+    if not row:
+        raise PermissionError("Remediation revision not found.")
+    return _decode(row)
+
+
+def claim(revision_id):
+    expire_stale()
+    token, timestamp = uuid4().hex, utc_now()
+    with connect("server") as db:
+        claimed = db.execute(
+            "UPDATE remediation_plan_revisions SET status='PLANNING', lease_token=?, "
+            "started_at=?, heartbeat_at=?, lease_expires_at=? WHERE id=? AND status='QUEUED'",
+            (token,timestamp,timestamp,_expiry(),revision_id),
+        )
+        if claimed.rowcount != 1:
+            return None
+        row = db.execute("SELECT * FROM remediation_plan_revisions WHERE id=?", (revision_id,)).fetchone()
+    return token, _decode(row)
+
+
+def heartbeat(revision_id, token):
+    with connect("server") as db:
+        updated = db.execute(
+            "UPDATE remediation_plan_revisions SET heartbeat_at=?, lease_expires_at=? "
+            "WHERE id=? AND lease_token=? AND status='PLANNING'",
+            (utc_now(),_expiry(),revision_id,token),
+        )
+    return updated.rowcount == 1
+
+
+def event(revision_id, token, kind, title, details, *, status="RUNNING", event_id=None):
+    timestamp, key = utc_now(), event_id or uuid4().hex
+    with connect("server") as db:
+        # A lease heartbeat also serializes event writes against finalization.
+        lease = db.execute("UPDATE remediation_plan_revisions SET heartbeat_at=?,lease_expires_at=? "
+                           "WHERE id=? AND lease_token=? AND status='PLANNING'",
+                           (timestamp,_expiry(),revision_id,token))
+        if lease.rowcount != 1:
+            raise Conflict("This planning attempt no longer owns its revision.")
+        if event_id:
+            updated = db.execute(
+                "UPDATE remediation_plan_events SET status=?,details_json=?,completed_at=? "
+                "WHERE id=? AND revision_id=?",
+                (status,encode(details),timestamp if status != "RUNNING" else None,key,revision_id),
+            )
+            if updated.rowcount != 1:
+                raise Conflict("Planning event no longer exists.")
+        else:
+            db.execute("INSERT INTO remediation_plan_events "
+                       "(id,revision_id,kind,status,title,details_json,created_at,completed_at) "
+                       "VALUES (?,?,?,?,?,?,?,?)",
+                       (key,revision_id,kind,status,title,encode(details),timestamp,
+                        timestamp if status != "RUNNING" else None))
+    return key
+
+
+def checkpoint(revision_id, token, planning_evidence):
+    """Persist newly retrieved evidence and provenance while retaining lease ownership."""
+    with connect("server") as db:
+        result = db.execute(
+            "UPDATE remediation_plan_revisions SET planning_evidence_json=?,heartbeat_at=?,lease_expires_at=? "
+            "WHERE id=? AND lease_token=? AND status='PLANNING'",
+            (encode(planning_evidence),utc_now(),_expiry(),revision_id,token),
+        )
+    if result.rowcount != 1:
+        raise Conflict("This planning attempt no longer owns its revision.")
+
+
+def finish(revision_id, token, *, model_plan=None, validated_plan=None, error=None, planning_evidence=None):
+    timestamp = utc_now()
+    status = validated_plan["status"] if validated_plan is not None else "FAILED"
+    with connect("server") as db:
+        result = db.execute(
+            "UPDATE remediation_plan_revisions SET status=?,model_plan_json=?,plan_json=?,plan_sha256=?,"
+            "stop_reason=?,completed_at=?,heartbeat_at=?,planning_evidence_json=?,lease_token=NULL WHERE id=? AND lease_token=? "
+            "AND status='PLANNING'",
+            (status,encode(model_plan) if model_plan is not None else None,
+             encode(validated_plan) if validated_plan is not None else None,
+             digest(validated_plan) if validated_plan is not None else None,error,timestamp,timestamp,
+             encode(planning_evidence or {}),
+             revision_id,token),
+        )
+        if result.rowcount != 1:
+            return False
+        db.execute("UPDATE remediation_plans SET updated_at=? WHERE id="
+                   "(SELECT plan_id FROM remediation_plan_revisions WHERE id=?)", (timestamp,revision_id))
+        db.execute("UPDATE remediation_plan_events SET status='FAILED',completed_at=? "
+                   "WHERE revision_id=? AND status='RUNNING'", (timestamp,revision_id))
+    return True
+
+
+def detail(plan_id, user, revision_id=None, *, progress=False):
+    expire_stale()
+    with connect("server") as db:
+        result = _plan(db, plan_id, user)
+        revisions = db.execute(
+            "SELECT id,number,status,instructions,created_at,started_at,completed_at,stop_reason "
+            "FROM remediation_plan_revisions WHERE plan_id=? ORDER BY number DESC", (plan_id,)
+        ).fetchall()
+        selected = revision_id or (revisions[0]["id"] if revisions else None)
+        row = db.execute("SELECT * FROM remediation_plan_revisions WHERE id=? AND plan_id=?",
+                         (selected,plan_id)).fetchone()
+        if row is None:
+            raise PermissionError("Remediation revision not found.")
+        events = db.execute("SELECT * FROM remediation_plan_events WHERE revision_id=? ORDER BY created_at,id",
+                            (selected,)).fetchall()
+    result.update(can_modify=result["userid"]==user["userid"],revisions=[dict(r) for r in revisions],
+                  revision=_public_revision(row,progress=progress),events=[_decode(e) for e in events],
+                  server_time=utc_now())
+    return result
+
+
+def listing(user, *, query="", status="", offset=0, limit=25):
+    expire_stale()
+    clauses, values = [], []
+    if user.get("role") not in MANAGERS:
+        clauses.append("p.userid=?")
+        values.append(user["userid"])
+    if query.strip():
+        # Escape LIKE metacharacters so search text cannot change search semantics.
+        term = query.strip().lower().replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        clauses.append("(LOWER(p.title) LIKE ? ESCAPE '!' OR LOWER(p.userid) LIKE ? ESCAPE '!')")
+        values.extend(("%"+term+"%", "%"+term+"%"))
+    if status:
+        clauses.append("r.status=?")
+        values.append(status)
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    with connect("server") as db:
+        rows = db.execute(
+            "SELECT p.*,r.status,r.number AS revision_number FROM remediation_plans p "
+            "JOIN remediation_plan_revisions r ON r.plan_id=p.id AND r.number="
+            "(SELECT MAX(r2.number) FROM remediation_plan_revisions r2 WHERE r2.plan_id=p.id)"
+            +where+" ORDER BY p.updated_at DESC,p.id LIMIT ? OFFSET ?", (*values,limit+1,offset)
+        ).fetchall()
+    return {"items":[dict(r) for r in rows[:limit]],
+            "next_offset":offset+limit if len(rows)>limit else None}

@@ -244,6 +244,30 @@ LH_LLM_REASONING_TIMEOUT_SECONDS = _tool_calling_positive_int(
 )
 LH_LLM_TOOL_MAX_RESULT_CHARS = _tool_calling_positive_int("LH_LLM_TOOL_MAX_RESULT_CHARS", 6000)
 
+# Remediation planning has its own model and budgets; it cannot execute tasks.
+LH_LLM_REMEDIATION_MODEL = os.getenv("LH_LLM_REMEDIATION_MODEL", LH_LLM_TOOL_MODEL).strip()
+LH_LLM_REMEDIATION_MODEL_LIST = tuple(dict.fromkeys(
+    name.strip() for name in os.getenv("LH_LLM_REMEDIATION_MODEL_LIST", "").split(",") if name.strip()
+))
+if not LH_LLM_REMEDIATION_MODEL and not LH_LLM_REMEDIATION_MODEL_LIST:
+    raise ValueError("Configure LH_LLM_REMEDIATION_MODEL or LH_LLM_REMEDIATION_MODEL_LIST")
+_remediation_defaults = {
+    "CONTEXT_LENGTH": 12288, "MAX_TOKENS": 3072, "TIMEOUT_SECONDS": 1800,
+    "MODEL_CALL_TIMEOUT_SECONDS": 600, "MAX_MODEL_TURNS": 8,
+    "MAX_DISCOVERY_CALLS": 10, "MAX_EVIDENCE_READS": 4, "MAX_RAG_SEARCHES": 2,
+    "MAX_RESULT_CHARS": 6000, "MAX_PLAN_STEPS": 10,
+}
+for _remediation_key, _remediation_default in _remediation_defaults.items():
+    globals()["LH_LLM_REMEDIATION_" + _remediation_key] = _tool_calling_positive_int(
+        "LH_LLM_REMEDIATION_" + _remediation_key, _remediation_default
+    )
+if LH_LLM_REMEDIATION_MAX_TOKENS >= LH_LLM_REMEDIATION_CONTEXT_LENGTH:
+    raise ValueError("LH_LLM_REMEDIATION_MAX_TOKENS must be less than LH_LLM_REMEDIATION_CONTEXT_LENGTH")
+if LH_LLM_REMEDIATION_MAX_PLAN_STEPS > 50:
+    raise ValueError("LH_LLM_REMEDIATION_MAX_PLAN_STEPS must not exceed 50")
+if LH_LLM_REMEDIATION_MAX_RESULT_CHARS < 1024:
+    raise ValueError("LH_LLM_REMEDIATION_MAX_RESULT_CHARS must be at least 1024")
+
 LH_RCA_DEFAULT_MODE = os.getenv("LH_RCA_DEFAULT_MODE", "balanced").strip().lower()
 if LH_RCA_DEFAULT_MODE not in {"quality", "balanced", "performance"}:
     raise ValueError(

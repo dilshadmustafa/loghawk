@@ -2287,6 +2287,104 @@ Investigation prompts live in `src/loghawk/prompts/investigation/`; each request
 ![Web UI investigation RCA — screen 3](loghawk_webui_investigation_RCA_auto_screen3.jpg)
 ![Web UI investigation RCA — screen 4](loghawk_webui_investigation_RCA_auto_screen4.jpg)
 
+### AI Remediation: create and review plans
+
+Open **AI Remediation → Create Remediation** in the Web UI. This phase generates
+and validates plans for review. It has no execution controls and does not run
+remediation tasks, rollback tasks or verification collectors.
+
+1. Search for an investigation, then select its saved RCA request.
+2. Choose the saved investigation assessment or a completed explanation attempt.
+   The selection freezes that request's evidence and RCA basis; attachments added
+   later do not silently change this plan.
+3. Optionally add a title, goals, constraints and follow-up instructions. Choose
+   the **Remediation model**, then start planning.
+4. Follow **Planning activity** for model calls, task discovery, evidence reads,
+   runbook searches, limits and failure details. You can navigate away and reopen
+   the saved plan from **List Remediation**.
+5. Review each proposed remediation beside its rollback, including previous state,
+   current preconditions, dependencies, verification and readable evidence citations.
+   Alternatives are shown separately from the ordered steps.
+6. Submit follow-up instructions to generate a new revision, or review the step JSON
+   and save edited/excluded steps as a new revision. Dependency and argument errors
+   must be corrected before edits can be saved. Earlier revisions remain available.
+
+Only the plan owner can revise it. Administrators and Power Users can also read
+other owners' plans; source selection follows existing investigation and RCA
+access rules. **List Remediation** supports title/owner search, status filters and
+pagination.
+
+**What the statuses mean**
+
+| Status | Meaning |
+| --- | --- |
+| Queued / Planning | A saved planning attempt is waiting or running. |
+| Ready for review | The proposal passed structural and reference checks. It still requires human review and is not execution approval. |
+| Needs input | The proposal is saved with blockers such as missing task definitions, unresolved parameters, missing verification or evidence gaps. |
+| Failed | The model or validation could not produce a usable plan within the budgets. Review activity and generate a new revision. |
+| Interrupted | The API worker stopped renewing its lease. Reopen the plan and generate a new revision; it is not automatically rerun. |
+
+The planner discovers only registered tasks with the appropriate kind:
+`remediation`, `rollback`, or `collector` for proposed verification. It inspects
+exact versions and records artifact/schema hashes. A missing action is marked
+`TASK_REQUIRED`; the model cannot manufacture executable task definitions.
+Unavailable or unapproved task versions remain blocked. Historical evidence does
+not establish current target health, so preconditions and recovery verification
+remain part of the review.
+
+Redaction is enabled by default and applies to saved planning evidence, instructions,
+task descriptions/defaults, proposed values and diagnostics. Redacted values remain
+unresolved; they do not become usable credentials. Disabling redaction for this plan
+cannot restore values already removed from its saved RCA source.
+
+**Planner configuration**
+
+```env
+LH_LLM_REMEDIATION_MODEL_LIST=qwen3:4b-instruct,bonsai-2:9b
+LH_LLM_REMEDIATION_MODEL=qwen3:4b-instruct
+LH_LLM_REMEDIATION_CONTEXT_LENGTH=12288
+LH_LLM_REMEDIATION_MAX_TOKENS=3072
+LH_LLM_REMEDIATION_TIMEOUT_SECONDS=1800
+LH_LLM_REMEDIATION_MODEL_CALL_TIMEOUT_SECONDS=600
+LH_LLM_REMEDIATION_MAX_MODEL_TURNS=8
+LH_LLM_REMEDIATION_MAX_DISCOVERY_CALLS=10
+LH_LLM_REMEDIATION_MAX_EVIDENCE_READS=4
+LH_LLM_REMEDIATION_MAX_RAG_SEARCHES=2
+LH_LLM_REMEDIATION_MAX_RESULT_CHARS=6000
+LH_LLM_REMEDIATION_MAX_PLAN_STEPS=10
+```
+
+A nonempty model list supplies the dropdown and its **first entry is the default**.
+If the list is empty, the single `LH_LLM_REMEDIATION_MODEL` is used.
+The planner uses LogHawk's configured LiteLLM provider and credentials.
+
+- **Context length** covers input plus reserved output. With these settings,
+  `12288 − 3072 = 9216` tokens are available for the complete input, including
+  instructions, tool schemas and evidence. Token estimation includes headroom.
+- **Maximum tokens** caps one model response; increasing it alone reduces input space.
+- **Planning timeout** is the overall budget after the background attempt starts,
+  including model calls and retrieval. **Model-call timeout** bounds each individual
+  model invocation and is also capped by the time remaining.
+- **Model turns** includes recovery/finalization calls. The planner reserves a final
+  structured response when it reaches the last turn or has little time remaining.
+- **Discovery calls** covers task lists, verification collector lists and contract
+  inspections. **Evidence reads** accesses frozen evidence; **RAG searches** retrieves
+  background runbooks. These are maxima, not required steps. Identical successful
+  reads may reuse their saved result without consuming another read.
+- **Result characters** caps model-facing evidence/tool results. Complete saved
+  sources remain separate. Older complete tool exchanges may leave the input when
+  necessary; previously shown evidence labels retain their server mapping.
+  Task contracts are either shown in full or explicitly rejected as too large.
+- **Plan steps** limits the ordered plan (1–50 configured maximum); alternatives are
+  separate proposals requiring a reviewer-selected revision.
+
+Prompts live in `src/loghawk/prompts/remediation/`. Each revision saves its settings,
+prompt text/hashes, source snapshot and task catalog. New revisions use current
+planner settings; completed revisions retain their original values. Restart the
+API server after configuration or prompt changes. The normal database startup
+migration creates the remediation tables; no Temporal worker is used for this
+planning phase.
+
 ### AI-assisted RCA and collector tool calling
 
 Open **AI Investigation → RCA Chat** in the Web UI, or use the AI/LLM Terminal

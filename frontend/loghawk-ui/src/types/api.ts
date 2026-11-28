@@ -399,6 +399,54 @@ export interface IncidentEvidenceSource extends InvestigationSource {
   attachment_selection: number[] | null;
   attached_at?: string;
 }
+
+export type RemediationStatus = "QUEUED" | "PLANNING" | "READY_FOR_REVIEW" | "NEEDS_INPUT" | "FAILED" | "INTERRUPTED";
+export interface RemediationProfiles {
+  models: string[]; default_model: string; limits: Record<string, number>;
+}
+export interface RemediationSource {
+  request_id: string; status: string; created_at: string; has_assessment: boolean;
+  explanation_attempts: { attempt_id: string; status?: string; model?: string; created_at?: string; started_at?: string; completed_at?: string }[];
+}
+export interface RemediationAction {
+  task_ref: string | null; arguments: Record<string, unknown>; unresolved_inputs: string[];
+  missing_task_description: string | null; binding?: Record<string, unknown> | null;
+  readiness?: string; blockers?: string[];
+}
+export interface RemediationVerification {
+  description: string; collector: RemediationAction | null;
+  predicate: { path: string; operator: string; value?: unknown } | null; unresolved_inputs: string[];
+}
+export interface RemediationStep {
+  step_id: string; title: string; rationale: string; evidence_references: string[]; evidence_labels?: string[];
+  target_description: string; depends_on: string[]; remediation: RemediationAction; rollback: RemediationAction | null;
+  rollback_unavailable_reason: string | null; required_previous_state: string[]; preconditions: string[];
+  verification: RemediationVerification[]; readiness?: string; blockers?: string[];
+}
+export interface RemediationPlan {
+  title: string; summary: string; steps: RemediationStep[];
+  alternatives: { title: string; rationale: string; evidence_references: string[]; replaces_steps: string[]; suggested_action: string }[];
+  missing_evidence: string[]; status?: RemediationStatus; blockers?: string[]; citation_labels?: Record<string, string>;
+}
+export interface RemediationEvent {
+  id: string; kind: string; status: string; title: string; created_at: string; completed_at: string | null;
+  details: Record<string, unknown>;
+}
+export interface RemediationRevision {
+  id: string; number: number; status: RemediationStatus; created_at: string; started_at: string | null;
+  completed_at: string | null; heartbeat_at: string | null; stop_reason: string | null; instructions: string;
+  settings: { model: string; limits: Record<string, number>; redact_evidence: boolean; [key: string]: unknown };
+  source_snapshot?: Record<string, unknown>; model_plan: RemediationPlan | null; plan: RemediationPlan | null;
+}
+export interface RemediationDetail {
+  id: string; userid: string; title: string; investigation_id: string; created_at: string; updated_at: string;
+  can_modify: boolean; revisions: Pick<RemediationRevision, "id" | "number" | "status" | "created_at">[];
+  revision: RemediationRevision; events: RemediationEvent[];
+}
+export interface RemediationListItem {
+  id: string; title: string; userid: string; investigation_id: string; status: RemediationStatus;
+  revision_number: number; created_at: string; updated_at: string;
+}
 export interface Incident {
   id: string; userid: string; source_incident_id: string;
   primary_details: Record<string, unknown>; created_at: string; updated_at: string;

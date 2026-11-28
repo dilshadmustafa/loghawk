@@ -274,6 +274,27 @@ export const getRcaHistory = (query: URLSearchParams) =>
 export const getRcaHistoryDetail = (id: string) =>
   request<import("../types/api").RcaHistoryDetail>(`/rca/history/${encodeURIComponent(id)}`);
 
+export const getRemediationProfiles = (signal?: AbortSignal) =>
+  request<import("../types/api").RemediationProfiles>("/remediations/profiles", { signal });
+export const getRemediationSources = (investigationId: string, offset = 0, signal?: AbortSignal) =>
+  request<{ items: import("../types/api").RemediationSource[]; next_offset: number | null }>(
+    `/remediations/sources?investigation_id=${encodeURIComponent(investigationId)}&offset=${offset}`, { signal });
+export const createRemediation = (body: {
+  submission_id: string; investigation_id: string; source_request_id: string; explanation_attempt_id: string | null;
+  title: string; instructions: string; model: string | null; redact_evidence: boolean;
+}) => request<import("../types/api").RemediationDetail>("/remediations", { method: "POST", body: JSON.stringify(body) });
+export const listRemediations = (query: URLSearchParams, signal?: AbortSignal) =>
+  request<{ items: import("../types/api").RemediationListItem[]; next_offset: number | null }>(
+    `/remediations?${query.toString()}`, { signal });
+export const getRemediation = (id: string, revisionId = "", signal?: AbortSignal) =>
+  request<import("../types/api").RemediationDetail>(`/remediations/${encodeURIComponent(id)}${revisionId ? `?revision_id=${encodeURIComponent(revisionId)}` : ""}`, { signal });
+export const getRemediationProgress = (id: string, revisionId = "", signal?: AbortSignal) =>
+  request<import("../types/api").RemediationDetail>(`/remediations/${encodeURIComponent(id)}/progress${revisionId ? `?revision_id=${encodeURIComponent(revisionId)}` : ""}`, { signal });
+export const reviseRemediation = (id: string, body: {
+  submission_id: string; base_revision_id: string; instructions: string; model?: string;
+  edited_plan?: import("../types/api").RemediationPlan;
+}) => request<import("../types/api").RemediationDetail>(`/remediations/${encodeURIComponent(id)}/revisions`, { method: "POST", body: JSON.stringify(body) });
+
 export type InvestigationListFilters = {q?: string; status?: string; created_from?: string; created_to?: string};
 export const listInvestigations = (offset = 0, filters: InvestigationListFilters = {}) => {
   const query = new URLSearchParams({offset: String(offset)});

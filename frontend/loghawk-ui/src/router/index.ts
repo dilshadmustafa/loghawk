@@ -9,6 +9,8 @@ import IncidentsView from "../views/IncidentsView.vue";
 import IncidentDetailView from "../views/IncidentDetailView.vue";
 import RcaHistoryView from "../views/RcaHistoryView.vue";
 import RcaHistoryDetailView from "../views/RcaHistoryDetailView.vue";
+import RemediationWorkspaceView from "../views/RemediationWorkspaceView.vue";
+import RemediationsView from "../views/RemediationsView.vue";
 import PipelineRunsView from "../views/PipelineRunsView.vue";
 import ConfigSetListView from "../views/ConfigSetListView.vue";
 import ConfigSetFormView from "../views/ConfigSetFormView.vue";
@@ -38,6 +40,9 @@ const router = createRouter({
     { path: "/rca/incidents", name: "incidents", component: IncidentsView, meta: { requiresAuth: true } },
     { path: "/rca/incidents/:id", name: "incident-detail", component: IncidentDetailView, meta: { requiresAuth: true } },
     { path: "/rca/chat", name: "rca-chat", component: RcaChatView, meta: { requiresAuth: true } },
+    { path: "/remediations/new", name: "remediation-create", component: RemediationWorkspaceView, meta: { requiresAuth: true } },
+    { path: "/remediations", name: "remediations", component: RemediationsView, meta: { requiresAuth: true } },
+    { path: "/remediations/:id", name: "remediation-detail", component: RemediationWorkspaceView, meta: { requiresAuth: true } },
     { path: "/login", name: "login", component: LoginView },
     { path: "/account", name: "account", component: AccountSettingsView, meta: { requiresAuth: true } },
     { path: "/users", name: "users", component: UserManagementView, meta: { requiresAuth: true, requiresAdmin: true } },

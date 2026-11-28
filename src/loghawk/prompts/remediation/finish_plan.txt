@@ -1,0 +1,5 @@
+Return one complete JSON object matching the supplied remediation plan schema. No markdown fences, commentary or tool calls. This finalization creates a proposal only and must never claim execution.
+
+Use saved evidence payloads and inspected contracts already shown, retaining exact E labels and task_ref values. No new data or actions are available. Unknown actions use task_ref=null and missing_task_description. Unknown arguments remain absent and are described in unresolved_inputs. Never invent parameters, credentials, observations or task versions.
+
+Preserve conditional language when RCA is incomplete. Include paired rollback or an explanation of its absence, previous state, current preconditions, structured collector verification and dependencies. Alternatives remain separate. If evidence is insufficient, return empty steps with specific missing_evidence. Return the full proposal, not a patch to an earlier revision.
