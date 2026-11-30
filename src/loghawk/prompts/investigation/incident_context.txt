@@ -8,6 +8,7 @@ Do not interpret primary_service, severity, anomaly_score or correlation_score a
 Read each record's observation timestamp and time_relation. Imported/collected-at timestamps are provenance, not the incident observation time.
 A within_naive_interval comparison uses the written timestamps only; their timezone is unspecified. Do not invent UTC or a timezone conversion.
 Do not use an outside-interval baseline or a current collector observation to claim what happened during a historical incident.
+For an ongoing incident, end_time is null. Its provisional_evidence_window ends at this RCA request's capture time; that cutoff is not an observed recovery or actual incident end. Later requests may have a later cutoff, while this request's saved window remains fixed.
 Current successful observations do not contradict an earlier failure.
 
 This model view can contain projected fields and sampled rows. omitted_fields and omitted_records mean selected saved data was withheld from this model view, not that it is missing from storage.

@@ -109,29 +109,41 @@ def define_windows(snapshot, aliases, arguments):
     incident_windows = []
     excluded = []
     fallbacks = []
+    provisional_labels = []
     for label in selected_labels:
-        details = linked[label].get("primary_details") or {}
-        try:
-            evidence_window = normalize_incident_evidence_window(details)
-        except ValueError as exc:
-            excluded.append({"incident_label": label, "reason": str(exc)})
-            continue
-        if evidence_window:
+        incident = linked[label]
+        details = incident.get("primary_details") or {}
+        provisional = incident.get("provisional_evidence_window")
+        if provisional:
             window, error = _window(
-                evidence_window["evidence_start_time"], evidence_window["evidence_end_time"],
+                provisional.get("evidence_start_time"), provisional.get("evidence_end_time"),
                 end_exclusive=True, incident_label=label,
-                origin="incident_evidence_interval",
-            )
-        else:
-            window, error = _window(
-                details.get("start_time"), details.get("end_time"),
-                end_exclusive=False, incident_label=label,
-                origin="legacy_incident_interval",
+                origin="ongoing_incident_provisional_cutoff",
             )
             if window is not None:
-                fallbacks.append({
-                    "incident_label": label, "reason": "Explicit evidence window not present."
-                })
+                provisional_labels.append(label)
+        else:
+            try:
+                evidence_window = normalize_incident_evidence_window(details)
+            except ValueError as exc:
+                excluded.append({"incident_label": label, "reason": str(exc)})
+                continue
+            if evidence_window:
+                window, error = _window(
+                    evidence_window["evidence_start_time"], evidence_window["evidence_end_time"],
+                    end_exclusive=True, incident_label=label,
+                    origin="incident_evidence_interval",
+                )
+            else:
+                window, error = _window(
+                    details.get("start_time"), details.get("end_time"),
+                    end_exclusive=False, incident_label=label,
+                    origin="legacy_incident_interval",
+                )
+                if window is not None:
+                    fallbacks.append({
+                        "incident_label": label, "reason": "Explicit evidence window not present."
+                    })
         if window is None:
             excluded.append({"incident_label": label, "reason": error})
         else:
@@ -161,6 +173,7 @@ def define_windows(snapshot, aliases, arguments):
             "valid_incident_windows": len(incident_windows),
             "excluded_incident_windows": excluded,
             "incident_window_fallbacks": fallbacks,
+            "provisional_incident_windows": provisional_labels,
             "model_recommended_windows": "windows" in args,
             "no_valid_windows": not bool(windows),
         },

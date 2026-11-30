@@ -1,6 +1,6 @@
 """Standalone incidents and evidence attachments owned by authenticated users."""
 import json
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
 from loghawk.api.services import investigation_store as evidence_store
@@ -35,12 +35,21 @@ def _incident(db, incident_id, user, *, write=False, include_deleted=False):
 def create(user, source_incident_id, summary, start_time, end_time, severity, primary_service, services, details):
     source_incident_id = str(source_incident_id).strip()
     summary = str(summary).strip()
-    start_time, end_time = str(start_time).strip(), str(end_time).strip()
-    if not source_incident_id or not start_time or not end_time:
-        raise ValueError("Incident ID, start time, and end time are required.")
-    start_time, end_time = normalize_utc_interval(
-        start_time, end_time, assume_naive_utc=True
-    )
+    start_time = str(start_time).strip()
+    end_time = str(end_time).strip() if end_time is not None else ""
+    if not source_incident_id or not start_time:
+        raise ValueError("Incident ID and start time are required.")
+    if end_time:
+        start_time, end_time = normalize_utc_interval(
+            start_time, end_time, assume_naive_utc=True
+        )
+    else:
+        start_time, _ = normalize_utc_interval(
+            start_time, start_time, assume_naive_utc=True
+        )
+        if datetime.fromisoformat(start_time) >= datetime.now(UTC):
+            raise ValueError("An ongoing incident must start before the current time.")
+        end_time = None
     if summary:
         details = dict(details or {})
         details["summary"] = summary
@@ -57,6 +66,24 @@ def create(user, source_incident_id, summary, start_time, end_time, severity, pr
             (key, user["userid"], source_incident_id, _encode(payload), now, now),
         )
     return detail(key, user)
+
+
+def resolve(incident_id, user, end_time):
+    """Record the actual end of an ongoing incident; saved RCA snapshots stay immutable."""
+    with connect("server") as db:
+        row = _incident(db, incident_id, user, write=True)
+        details = json.loads(row["primary_details_json"])
+        if details.get("end_time") is not None:
+            raise ValueError("This incident already has an end time.")
+        _, resolved_end = normalize_utc_interval(details["start_time"], end_time)
+        if datetime.fromisoformat(resolved_end) > datetime.now(UTC):
+            raise ValueError("The actual incident end time cannot be in the future.")
+        details["end_time"] = resolved_end
+        db.execute(
+            "UPDATE rca_incidents SET primary_details_json=?,updated_at=? WHERE id=?",
+            (_encode(details), utc_now(), incident_id),
+        )
+    return detail(incident_id, user)
 
 
 def listing(user, offset=0, limit=50, query="", severity=None, service=None, created_from=None, created_to=None, include_all=False):
@@ -215,6 +242,31 @@ def unlink(incident_id,user,source_id):
   if not row:raise ValueError("This evidence is not attached to the incident.")
   db.execute("DELETE FROM rca_incident_evidence WHERE id=?",(row["id"],));selection=json.loads(row["selection_json"])
  return {"incident_id":incident_id,"source_id":source_id,"records":selection}
+def set_source_type(incident_id, user, source_id, evidence_type):
+    """Reclassify linked evidence; managers may do so across incident owners."""
+    if evidence_type not in {"stage-a", "stage-b", "stage-c", "raw-logs", "other"}:
+        raise ValueError("Invalid evidence type.")
+    with connect("server") as db:
+        incident = _incident(db, incident_id, user)
+        if not membership.exists(db, "incident", incident_id, source_id):
+            raise PermissionError("Evidence source is not linked to this incident.")
+        source = db.execute("SELECT * FROM rca_evidence_sources WHERE id=?", (source_id,)).fetchone()
+        if not source:
+            raise PermissionError("Evidence source not found.")
+        if user.get("role") not in MANAGERS and (
+            incident["userid"] != user["userid"] or source["userid"] != user["userid"]
+        ):
+            raise PermissionError("Only the incident and source owner, an Administrator or a Power User can change the evidence type.")
+        if source["status"] not in {"READY", "FAILED"}:
+            raise ValueError("Only ready or failed sources can be reclassified.")
+        previous = source["evidence_type"]
+        db.execute(
+            "UPDATE rca_evidence_sources SET evidence_type=?,updated_at=? WHERE id=?",
+            (evidence_type, utc_now(), source_id),
+        )
+    return {"source_id": source_id, "previous_type": previous, "evidence_type": evidence_type}
+
+
 def remove_source(incident_id,user,source_id):
  with connect("server") as db:
   incident=_incident(db,incident_id,user,write=True);evidence_store.owned(db,"rca_evidence_sources",source_id,incident["userid"])

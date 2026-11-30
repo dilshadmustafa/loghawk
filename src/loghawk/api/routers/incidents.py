@@ -14,16 +14,24 @@ class IncidentCreate(BaseModel):
     incident_id: str = Field(min_length=1, max_length=300)
     summary: str = Field(default="", max_length=10000)
     start_time: str = Field(min_length=1, max_length=100)
-    end_time: str = Field(min_length=1, max_length=100)
+    end_time: str | None = Field(default=None, max_length=100)
     severity: str = Field(default="", max_length=100)
     primary_service: str = Field(default="", max_length=300)
     services: list[str] = Field(default_factory=list, max_length=100)
     details: dict = Field(default_factory=dict)
 
 
+class IncidentResolve(BaseModel):
+    end_time: str = Field(min_length=1, max_length=100)
+
+
 class EvidenceSelection(BaseModel):
     source_id: str
     records: list[int] | None = None
+
+
+class SourceType(BaseModel):
+    evidence_type: Literal["stage-a", "stage-b", "stage-c", "raw-logs", "other"]
 
 
 class S3Object(BaseModel):
@@ -78,6 +86,11 @@ def listing(offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
 def create(body: IncidentCreate, user=Depends(require_authenticated_user)):
     return call(store.create, user, body.incident_id, body.summary, body.start_time, body.end_time,
                 body.severity, body.primary_service, body.services, body.details)
+
+
+@router.post("/{incident_id}/resolve")
+def resolve(incident_id: str, body: IncidentResolve, user=Depends(require_authenticated_user)):
+    return call(store.resolve, incident_id, user, body.end_time)
 
 
 @router.get("/import/sources")
@@ -163,6 +176,12 @@ def remove_source(incident_id: str, source_id: str, user=Depends(require_authent
 @router.post("/{incident_id}/sources/{source_id}/restore")
 def restore_source(incident_id: str, source_id: str, user=Depends(require_authenticated_user)):
     return call(store.restore_source, incident_id, user, source_id)
+
+
+@router.put("/{incident_id}/sources/{source_id}/type")
+def source_type(incident_id: str, source_id: str, body: SourceType,
+                user=Depends(require_authenticated_user)):
+    return call(store.set_source_type, incident_id, user, source_id, body.evidence_type)
 
 
 @router.get("/{incident_id}/sources/{source_id}")

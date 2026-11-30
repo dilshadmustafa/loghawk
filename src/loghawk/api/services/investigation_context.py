@@ -5,7 +5,7 @@ from datetime import datetime
 from uuid import uuid4
 from loghawk.api.services import investigation_store as store, investigation_assessment as assessment
 from loghawk.database.database_layer import connect
-from loghawk.database.timestamps import normalize_incident_evidence_window, utc_now
+from loghawk.database.timestamps import normalize_incident_evidence_window, normalize_utc_interval, utc_now
 from loghawk.prompts.loader import prompt_snapshot
 from loghawk.api.services.collector_evidence import bounded_json, prepare_model_evidence
 
@@ -22,7 +22,19 @@ def capture(key,userid,request_id,question,redact,conversation=None):
                  "raw_correlation_prompt": prompt_snapshot("investigation/raw_log_correlation.txt")}
         links=list(db.execute("SELECT source_id,selection_json FROM rca_investigation_evidence WHERE investigation_id=?",(key,)).fetchall())
         for row in db.execute("SELECT i.* FROM rca_incidents i JOIN rca_investigation_incidents l ON i.id=l.incident_id WHERE l.investigation_id=? AND i.deleted_at IS NULL ORDER BY i.id",(key,)).fetchall():
-            context["incidents"].append(store.decoded(row))
+            incident = store.decoded(row)
+            details = incident.get("primary_details") or {}
+            if details.get("end_time") is None:
+                start, cutoff = normalize_utc_interval(details.get("start_time"), context["captured_at"])
+                if start == cutoff:
+                    raise ValueError("An ongoing incident must start before the RCA request is captured.")
+                incident["provisional_evidence_window"] = {
+                    "evidence_start_time": start,
+                    "evidence_end_time": cutoff,
+                    "evidence_end_exclusive": True,
+                    "cutoff_reason": "RCA request capture time; incident remains ongoing",
+                }
+            context["incidents"].append(incident)
             links.extend(db.execute("SELECT source_id,selection_json FROM rca_incident_evidence WHERE incident_id=?",(row["id"],)).fetchall())
         findings=db.execute("SELECT f.* FROM rca_investigation_findings f WHERE investigation_id=? AND NOT EXISTS (SELECT 1 FROM rca_investigation_findings newer WHERE newer.supersedes_id=f.id) ORDER BY created_at,id",(key,)).fetchall()
         for row in findings:
@@ -76,6 +88,13 @@ def _incident_intervals(context):
     intervals = []
     for incident in context.get("incidents", []):
         details = incident.get("primary_details", {})
+        provisional = incident.get("provisional_evidence_window")
+        if provisional:
+            start = _timestamp(provisional.get("evidence_start_time"))
+            end = _timestamp(provisional.get("evidence_end_time"))
+            if start is not None and end is not None and start.tzinfo is not None and start < end:
+                intervals.append((start, end, True))
+            continue
         try:
             explicit = normalize_incident_evidence_window(details)
         except ValueError:
@@ -225,7 +244,9 @@ def prepared(context, limit, aliases=None):
             "max_severity", "anomaly_count", "correlation_score",
             "evidence_start_time", "evidence_end_time", "evidence_end_exclusive") if key in details}
         item = model({"evidence_ref": "incident:" + incident["id"], "primary_details": useful,
-                      "omitted_fields": len(details) - len(useful)})
+                      "omitted_fields": len(details) - len(useful),
+                      **({"provisional_evidence_window": incident["provisional_evidence_window"]}
+                         if incident.get("provisional_evidence_window") else {})})
         result["incidents"].append(item)
         result["omitted_incidents"] -= 1
         if not fits() or encoded_size(result["incidents"]) > max(400, limit // 3):

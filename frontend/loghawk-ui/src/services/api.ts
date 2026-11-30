@@ -359,11 +359,15 @@ export const importIncidentS3Files = (objects: IncidentImportFile[], recordPath 
   });
 
 export const createIncident = (payload: {
-  incident_id: string; summary: string; start_time: string; end_time: string;
+  incident_id: string; summary: string; start_time: string; end_time: string | null;
   severity: string; primary_service: string; services: string[];
 }) => request<import("../types/api").Incident>("/incidents", {
   method: "POST", body: JSON.stringify(payload),
 });
+export const resolveIncident = (id: string, end_time: string) =>
+  request<import("../types/api").Incident>("/incidents/" + encodeURIComponent(id) + "/resolve", {
+    method: "POST", body: JSON.stringify({end_time}),
+  });
 export const getIncident = (id: string) =>
   request<import("../types/api").Incident>("/incidents/" + encodeURIComponent(id));
 export const incidentAction = <T = import("../types/api").Incident>(id: string, action: string, body: unknown, method = "POST") =>

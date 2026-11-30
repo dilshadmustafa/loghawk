@@ -30,6 +30,8 @@ batch coverage limit conclusions. Same-request linkage alone does not establish
 the underlying root cause. Cite supplied primary raw-record labels.
 Explicit evidence windows use start <= timestamp < end; legacy incident intervals
 retain their recorded bounds. Surrounding-context records are labelled separately.
+An ongoing incident has no actual end_time. Its provisional_evidence_window
+ends at the saved request capture time; do not call that cutoff a recovery.
 For Stage C incidents, distinguish the gap between first and last anomalous
 bucket starts from the half-open evidence coverage. Do not present either as
 the verified duration of a continuous fault or as exact onset and recovery.

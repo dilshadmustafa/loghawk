@@ -10,12 +10,54 @@ import type { IncidentImportPreview, InvestigationRecord } from "../types/api";
 import type { IncidentImportFile, IncidentImportListing, IncidentImportSource } from "../services/api";
 
 const router=useRouter();
-const incidentId=ref(""), summary=ref(""), start=ref(""), end=ref(""), severity=ref(""), service=ref(""), services=ref("");
+const incidentId=ref(""), summary=ref(""), ongoing=ref(false), severity=ref(""), service=ref(""), services=ref("");
+const startDate=ref(""),startTime=ref(""),endDate=ref(""),endTime=ref("");
+const start=computed(()=>startDate.value&&startTime.value?`${startDate.value}T${startTime.value}`:"");
+const end=computed(()=>endDate.value&&endTime.value?`${endDate.value}T${endTime.value}`:"");
+const browserTimezone=Intl.DateTimeFormat().resolvedOptions().timeZone;
+function utcOffset(date:Date){
+  const minutes=-date.getTimezoneOffset(),absolute=Math.abs(minutes);
+  return `UTC${minutes>=0?"+":"-"}${String(Math.floor(absolute/60)).padStart(2,"0")}:${String(absolute%60).padStart(2,"0")}`;
+}
+const browserOffset=utcOffset(new Date());
+function localTimestamp(date:Date){
+  const pad=(value:number)=>String(value).padStart(2,"0");
+  return `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+function selectedInstant(value:string){
+  if(!value)return null;
+  const date=new Date(value);
+  // Reject invalid or nonexistent local times instead of silently shifting them across a DST gap.
+  if(!Number.isFinite(date.getTime())||localTimestamp(date)!==(value.length===16?value+":00":value))return null;
+  return date;
+}
+function setQuickTime(target:"start"|"end",minutesAgo=0){
+  const [date,time]=localTimestamp(new Date(Date.now()-minutesAgo*60000)).split("T");
+  if(target==="start"){startDate.value=date!;startTime.value=time!;}
+  else{endDate.value=date!;endTime.value=time!;}
+}
+function utcPreview(value:string){
+  const date=selectedInstant(value);
+  if(!date)return "";
+  return new Intl.DateTimeFormat("en-GB",{year:"numeric",month:"short",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23",timeZone:"UTC",timeZoneName:"short"}).format(date);
+}
+const startTimeError=computed(()=>start.value&&!selectedInstant(start.value)?"Choose a valid date and time in your browser's timezone.":"");
+const endTimeError=computed(()=>{
+  if(ongoing.value||!end.value)return "";
+  const selectedEnd=selectedInstant(end.value),selectedStart=selectedInstant(start.value);
+  if(!selectedEnd)return "Choose a valid date and time in your browser's timezone.";
+  return selectedStart&&selectedEnd<selectedStart?"End time must be at or after the start time.":"";
+});
 const busy=ref(false), error=ref(""), notice=ref("");
 const mode=ref<"manual"|"import">("manual");
 const sourceMode=ref<"s3"|"local">("s3"),recordPath=ref(""),localFiles=ref<File[]>([]);
 const buckets=ref<string[]>([]),bucket=ref(""),browseUri=ref(""),filesAtLocation=ref<IncidentImportFile[]>([]),folders=ref<{uri:string}[]>([]),nextToken=ref<string|null>(null),selectedUris=ref<string[]>([]),reviewedFiles=ref<IncidentImportFile[]>([]);
 const importedSources=ref<IncidentImportSource[]>([]),selectedSourceId=ref(""),preview=ref<IncidentImportPreview|null>(null),previewOffset=ref(0),selectedRecords=ref<number[]>([]),recordIssues=ref<Record<number,string[]>>({}),createdIncidentIds=ref<string[]>([]);
+const importedFileSearch=ref("");
+const filteredImportSources=computed(()=>{
+  const query=importedFileSearch.value.trim().toLocaleLowerCase();
+  return importedSources.value.filter(source=>!query||[source.name,source.original_uri||""].some(value=>value.toLocaleLowerCase().includes(query)));
+});
 const selectedRows=computed(()=>selectedRecords.value);
 const selectedImportSource=computed(()=>importedSources.value.find(source=>source.id===selectedSourceId.value)||null);
 const invalidSelected=computed(()=>selectedRows.value.filter(number=>!recordIssues.value[number]||recordIssues.value[number].length>0));
@@ -25,11 +67,11 @@ const parentUri=computed(()=>{const root="s3://"+bucket.value,clean=browseUri.va
 async function submit(){
   if(busy.value)return;
   error.value="";notice.value="";
-  if(!incidentId.value.trim()||!start.value||!end.value){error.value="Incident ID, start time, and end time are required.";return;}
-  if(Date.parse(end.value)<Date.parse(start.value)){error.value="Incident end must be at or after its start.";return;}
+  if(!incidentId.value.trim()||!start.value||(!ongoing.value&&!end.value)){error.value="Incident ID and start time are required; provide an end time unless the incident is ongoing.";return;}
+  if(startTimeError.value||endTimeError.value){error.value=startTimeError.value||endTimeError.value;return;}
   busy.value=true;
   try{
-    const item=await createIncident({incident_id:incidentId.value.trim(),summary:summary.value.trim(),start_time:new Date(start.value).toISOString(),end_time:new Date(end.value).toISOString(),severity:severity.value.trim(),primary_service:service.value.trim(),services:services.value.split(",").map(v=>v.trim()).filter(Boolean)});
+    const item=await createIncident({incident_id:incidentId.value.trim(),summary:summary.value.trim(),start_time:new Date(start.value).toISOString(),end_time:ongoing.value?null:new Date(end.value).toISOString(),severity:severity.value.trim(),primary_service:service.value.trim(),services:services.value.split(",").map(v=>v.trim()).filter(Boolean)});
     await router.push("/rca/incidents/"+item.id);
   }catch(e){error.value=String(e);}finally{busy.value=false;}
 }
@@ -43,11 +85,6 @@ async function loadImportSources(preferred=""){
     previewOffset.value=0;selectedRecords.value=[];recordIssues.value={};
     for(const row of preview.value.records)recordIssues.value[row.record_number]=row.missing_incident_fields;
   }else clearPreview();
-}
-async function changeImportedSource(){
-  selectedRecords.value=[];recordIssues.value={};createdIncidentIds.value=[];
-  if(!selectedSourceId.value){clearPreview();return;}
-  await openSource(selectedSourceId.value);
 }
 async function openSource(id:string,offset=0){
   if(!id||busy.value)return;
@@ -113,8 +150,31 @@ watch(sourceMode,async value=>{if(mode.value==="import"&&value==="s3"&&!buckets.
       <div class="grid">
         <label>Incident ID <span class="required">Required</span><input v-model="incidentId" maxlength="300" required placeholder="INC-20261109-001" /></label>
         <label>Summary<input v-model="summary" maxlength="10000" placeholder="Briefly describe the incident" /></label>
-        <label>Start time <span class="required">Required</span><input v-model="start" type="datetime-local" required /></label>
-        <label>End time <span class="required">Required</span><input v-model="end" type="datetime-local" required /></label>
+        <fieldset class="incident-time wide" aria-describedby="incident-timezone-help">
+          <legend>Incident time</legend>
+          <p id="incident-timezone-help" class="timezone-help">All dates and times below use your browser's timezone: <strong>{{browserTimezone}}</strong> <span>({{browserOffset}} now)</span>. LogHawk converts them to UTC when saved.</p>
+          <div class="time-columns">
+            <section class="time-entry" aria-labelledby="incident-start-heading">
+              <h3 id="incident-start-heading">Start date and time <span class="required">Required</span></h3>
+              <div class="date-time-inputs">
+                <label>Start date<input v-model="startDate" type="date" required :aria-invalid="!!startTimeError" aria-describedby="incident-start-feedback" /></label>
+                <label>Start time<input v-model="startTime" type="time" step="1" required :aria-invalid="!!startTimeError" aria-describedby="incident-start-feedback" /></label>
+              </div>
+              <div class="time-shortcuts" role="group" aria-label="Set incident start time"><button type="button" :disabled="busy" @click="setQuickTime('start')">Now</button><button type="button" :disabled="busy" @click="setQuickTime('start',5)">5 minutes ago</button><button type="button" :disabled="busy" @click="setQuickTime('start',15)">15 minutes ago</button><button type="button" :disabled="busy" @click="setQuickTime('start',60)">1 hour ago</button></div>
+              <p id="incident-start-feedback" class="time-feedback" :class="{error:startTimeError}" aria-live="polite">{{startTimeError||(utcPreview(start)?'Will be saved as: '+utcPreview(start):'Choose a date and time, or use a quick button.')}}</p>
+            </section>
+            <section class="time-entry" aria-labelledby="incident-end-heading">
+              <h3 id="incident-end-heading">End date and time <span v-if="!ongoing" class="required">Required</span></h3>
+              <label class="ongoing-choice"><input v-model="ongoing" type="checkbox" /> Incident is ongoing</label>
+              <div class="date-time-inputs">
+                <label>End date<input v-model="endDate" type="date" :required="!ongoing" :disabled="ongoing" :aria-invalid="!!endTimeError" aria-describedby="incident-end-feedback" /></label>
+                <label>End time<input v-model="endTime" type="time" step="1" :required="!ongoing" :disabled="ongoing" :aria-invalid="!!endTimeError" aria-describedby="incident-end-feedback" /></label>
+              </div>
+              <div class="time-shortcuts"><button type="button" :disabled="busy||ongoing" @click="setQuickTime('end')">Now</button></div>
+              <p id="incident-end-feedback" class="time-feedback" :class="{error:endTimeError}" aria-live="polite">{{ongoing?'Record the actual end later using Resolve incident.':endTimeError||(utcPreview(end)?'Will be saved as: '+utcPreview(end):'Choose the observed end date and time.')}}</p>
+            </section>
+          </div>
+        </fieldset>
         <label>Maximum severity<input v-model="severity" maxlength="100" placeholder="critical, high, medium" /></label>
         <label>Primary service<input v-model="service" maxlength="300" placeholder="payment-service" /></label>
         <label class="wide">Related services<input v-model="services" placeholder="payment-service, order-service" /><small>Separate service names with commas.</small></label>
@@ -155,9 +215,21 @@ watch(sourceMode,async value=>{if(mode.value==="import"&&value==="s3"&&!buckets.
 
       <section class="subcard stack">
         <div class="section-heading"><div><h3>Imported Files</h3><p>Select an imported Stage C file to preview its rows and create incidents.</p></div><button :disabled="busy" @click="refreshImported">Refresh Files</button></div>
-        <label>Choose an imported file<select v-model="selectedSourceId" @change="changeImportedSource"><option value="">Select an imported file</option><option v-for="source in importedSources" :key="source.id" :value="source.id">{{source.name}} · {{source.status}} · {{source.record_count}} records</option></select></label>
+        <label v-if="importedSources.length">Search imported files<input v-model="importedFileSearch" type="search" placeholder="Search by filename or path…" aria-controls="imported-file-list" /></label>
+        <p v-if="importedSources.length" class="muted file-count" role="status">Showing {{filteredImportSources.length}} of {{importedSources.length}} loaded files. Select a card to preview its records below.</p>
+        <ul v-if="importedSources.length" id="imported-file-list" class="imported-file-list" aria-label="Imported incident files" :aria-busy="busy">
+          <li v-for="source in filteredImportSources" :key="source.id">
+            <button type="button" class="imported-file-card" :class="{selected:selectedSourceId===source.id,failed:source.status==='FAILED'}" :disabled="busy" :aria-pressed="selectedSourceId===source.id" @click="openSource(source.id)">
+              <span class="file-card-heading"><strong>{{source.name}}</strong><span class="file-status" :class="{ready:source.status==='READY',error:source.status==='FAILED'}">{{source.status}}</span></span>
+              <span class="file-path">{{source.original_uri||'Local upload'}}</span>
+              <span class="file-card-footer"><span class="muted">Stage C · {{source.format?.toUpperCase()||'Unknown format'}} · {{source.record_count.toLocaleString()}} records</span><span class="file-card-action">{{source.status==='FAILED'?'Inspect Error':selectedSourceId===source.id&&preview?.id===source.id&&preview.status==='READY'?'✓ Previewing':'Preview Records'}}</span></span>
+              <span v-if="source.status==='FAILED'" class="file-import-error error">{{source.error||'The file could not be imported.'}}</span>
+            </button>
+          </li>
+        </ul>
         <p v-if="!importedSources.length" class="muted">No imported Stage C files yet.</p>
-        <p v-else-if="selectedSourceId&&preview?.status!=='READY'" class="error">This import is not ready for preview. {{selectedImportSource?.error||'Check its import status or select a ready file.'}}</p>
+        <p v-else-if="!filteredImportSources.length" class="muted">No imported files match your search. Clear or change the search to see other files.</p>
+        <p v-if="selectedSourceId&&!busy&&preview&&preview.status!=='READY'" class="error">This import is not ready for preview. {{selectedImportSource?.error||'Check its import status or select a ready file.'}}</p>
         <template v-if="preview?.status==='READY'">
           <p>Source: <code>{{preview.original_uri||preview.name}}</code> · {{preview.record_count}} records</p>
           <div class="table-wrap"><table><thead><tr><th>Select</th><th>Record</th><th>Incident fields</th><th>Record data</th></tr></thead><tbody>
@@ -195,6 +267,13 @@ table{width:100%;border-collapse:collapse}
 th,td{text-align:left;padding:.6rem;border-bottom:1px solid #30404e;vertical-align:top}
 pre{max-width:520px;max-height:12rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
 label{display:grid;gap:.4rem}
+.incident-time{min-width:0;margin:0;padding:1rem;border:1px solid #405665;border-radius:.55rem}
+.incident-time legend{padding:0 .4rem;font-weight:700}.timezone-help{margin:0 0 1rem;color:#bbc9d2;line-height:1.5}.timezone-help strong{color:#e8edf2}
+.time-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1.25rem}.time-entry{min-width:0}.time-entry h3{margin:0 0 .7rem;font-size:1rem}.time-entry h3 .required{margin-left:.3rem;font-weight:400}
+.date-time-inputs{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:.65rem}.time-shortcuts{display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.65rem}.time-shortcuts button{padding:.4rem .55rem;font-size:.85rem}
+.time-feedback{margin:.65rem 0 0;font-size:.85rem;line-height:1.5;color:#a7bbc8}.time-feedback.error{color:#ffaaa5}
+.grid .ongoing-choice{display:flex;align-items:center;gap:.5rem;margin:0 0 .65rem}
+input:disabled{opacity:.5;cursor:not-allowed}
 input:not([type=checkbox]),select{width:100%;min-width:0;padding:.65rem;color:#e8edf2;background:#17232d;border:1px solid #405665;border-radius:.4rem;font:inherit}
 input[type=checkbox]{width:1rem;height:1rem;accent-color:#6bd7bb}
 button{padding:.55rem .75rem;color:#e8edf2;background:#243442;border:1px solid #405665;border-radius:.45rem;cursor:pointer;font:inherit}
@@ -208,8 +287,21 @@ button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visi
 button.link-button{padding:0;background:none;border:0;border-radius:0;color:#8fe5ce;text-decoration:underline;cursor:pointer}
 button.link-button:hover:not(:disabled){background:transparent;border-color:transparent;color:#b8d9d3}
 .review-box{border-top:1px solid #30404e;padding-top:.7rem}
+.file-count{margin:0;font-size:.9rem}
+.imported-file-list{display:grid;gap:.7rem;list-style:none;margin:0;padding:.25rem;max-height:24rem;overflow:auto;scrollbar-gutter:stable}
+.imported-file-list li{min-width:0}
+button.imported-file-card{display:grid;gap:.6rem;width:100%;padding:1rem;text-align:left;background:#17232d}
+button.imported-file-card.selected{border-color:#6bd7bb;background:#203d3b;box-shadow:inset 3px 0 #6bd7bb}
+.file-card-heading,.file-card-footer{display:flex;justify-content:space-between;align-items:center;gap:.6rem;flex-wrap:wrap}
+.file-card-heading strong{min-width:0;overflow-wrap:anywhere}
+.file-status{flex-shrink:0;padding:.2rem .5rem;border:1px solid #405665;border-radius:1rem;font-size:.75rem;font-weight:700}
+.file-path{color:#b8cbd5;font-family:monospace;font-size:.85rem;overflow-wrap:anywhere;line-height:1.5}
+.file-card-footer{font-size:.85rem}
+.file-card-action{color:#8fe5ce;font-weight:700}
+.file-import-error{overflow-wrap:anywhere;font-size:.85rem;line-height:1.5}
 .created-list{margin:0;padding-left:1.2rem}
 .error{color:#ffaaa5}
 .ready,.notice{color:#8fe5ce}
-@media(max-width:650px){.grid{grid-template-columns:1fr}.wide{grid-column:auto}}
+@media(max-width:650px){.grid,.time-columns{grid-template-columns:1fr}.wide{grid-column:auto}}
+@media(max-width:380px){.date-time-inputs{grid-template-columns:1fr}}
 </style>

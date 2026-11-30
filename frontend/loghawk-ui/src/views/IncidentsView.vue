@@ -10,7 +10,7 @@ let timer:ReturnType<typeof setTimeout>|undefined;
 async function load(next=0){busy.value=true;error.value="";const query=new URLSearchParams({offset:String(next),limit:"50"});if(q.value.trim())query.set("q",q.value.trim());if(severity.value.trim())query.set("severity",severity.value.trim());if(service.value.trim())query.set("service",service.value.trim());if(createdFrom.value)query.set("created_from",createdFrom.value);if(createdTo.value)query.set("created_to",createdTo.value);try{items.value=await listIncidents(query);offset.value=next;}catch(e){error.value=String(e);}finally{busy.value=false;}}
 watch([q,severity,service,createdFrom,createdTo],()=>{if(timer)clearTimeout(timer);timer=setTimeout(()=>void load(0),250);});
 onMounted(()=>void load());
-function details(item:Incident,key:string){return item.primary_details?.[key]??"-"}
+function details(item:Incident,key:string){const value=item.primary_details?.[key];return key==="end_time"&&value==null?"Ongoing":(value??"-")}
 function remove(item:Incident){pendingDelete.value=item;}
 function cancelDelete(){pendingDelete.value=null;}
 async function confirmDelete(){const item=pendingDelete.value;pendingDelete.value=null;if(!item)return;busy.value=true;error.value="";notice.value="";try{await deleteIncident(item.id);notice.value="Incident permanently deleted. Investigation/evidence links were removed; imported evidence and RCA snapshots were retained.";await load(offset.value);}catch(e){error.value=String(e);}finally{busy.value=false;}}
