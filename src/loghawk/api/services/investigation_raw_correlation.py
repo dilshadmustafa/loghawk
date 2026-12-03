@@ -37,16 +37,335 @@ ANALYZE_RAW_LOGS_SCHEMA = {
                 "required": ["start_time", "end_time", "reason"],
                 "additionalProperties": False,
             },
-            "description": "Optional justified windows replacing incident windows. Include explicit timezone offsets; start is inclusive and end exclusive. Only saved selected raw records are accessible.",
+            "description": "Optional justified windows replacing incident windows. Use only to investigate a specific gap in saved raw evidence, not to turn historical attachments into current observations. Prefer a returned continuation for more records in an existing selection. Include explicit timezone offsets; start is inclusive and end exclusive. Only saved selected raw records are accessible.",
         },
         "continuation": {
             "type": "string", "minLength": 1, "maxLength": 200,
-            "description": "Opaque server-issued continuation for an existing raw-log selection. Supply it alone.",
+            "description": "Opaque server-issued continuation for the next batch of an existing saved raw-log selection. Copy the returned continuation_arguments and supply it alone; incident labels and windows cannot be changed in that continuation.",
         },
     },
     "required": [],
     "additionalProperties": False,
 }
+
+
+
+CORRELATION_FORMAT_VERSION = 4
+
+
+def response_schema(format_version=1, allowed_labels=None):
+    """Use the immutable request's correlation format, preserving old requests."""
+    if format_version == 1:
+        schema = json.loads(json.dumps(assessment.ASSESSMENT_SCHEMA))
+        return _constrain_labels(schema, allowed_labels, format_version)
+    if format_version not in {2, 3, CORRELATION_FORMAT_VERSION}:
+        raise ValueError("Unsupported saved raw-log correlation format.")
+    schema = {
+        "type": "object",
+        "properties": {
+            "assessment": json.loads(json.dumps(assessment.ASSESSMENT_SCHEMA)),
+            "correlations": {
+                "type": "array", "maxItems": 3,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "identifier_value": {"type": "string", "minLength": 1, "maxLength": 512},
+                        "events": {
+                            "type": "array", "minItems": 2, "maxItems": 6,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "reference": {"type": "string", "minLength": 2, "maxLength": 200},
+                                    "identifier_path": {"type": "string", "minLength": 1, "maxLength": 512},
+                                },
+                                "required": ["reference", "identifier_path"], "additionalProperties": False,
+                            },
+                        },
+                        "interpretation": {"type": "string", "minLength": 1, "maxLength": 1000},
+                        "uncertainties": {
+                            "type": "array", "maxItems": 5,
+                            "items": {"type": "string", "minLength": 1, "maxLength": 500},
+                        },
+                    },
+                    "required": ["identifier_value", "events", "interpretation", "uncertainties"],
+                    "additionalProperties": False,
+                },
+            },
+            "correlation_limitations": {
+                "type": "array", "maxItems": 10,
+                "items": {"type": "string", "minLength": 1, "maxLength": 1000},
+            },
+        },
+        "required": ["assessment", "correlations", "correlation_limitations"],
+        "additionalProperties": False,
+    }
+
+    if format_version in {3, 4}:
+        # New raw-stage output contains only links and limitations. The reasoning
+        # stage writes the assessment from chains and their primary records.
+        schema["properties"].pop("assessment")
+        schema["required"].remove("assessment")
+    if format_version == 4:
+        chains = schema["properties"]["correlations"]
+        chains["maxItems"] = 1
+        chains["items"]["properties"]["events"]["maxItems"] = 3
+    return _constrain_labels(schema, allowed_labels, format_version)
+
+
+def event_index(rows):
+    """Project scalar fields without assigning identifier roles or matching IDs."""
+    result = []
+    for row in rows:
+        original = row.get("original_record")
+        if not isinstance(original, dict):
+            continue
+        fields = []
+        eligible = 0
+        for name, value in original.items():
+            if not isinstance(name, str):
+                continue
+            if isinstance(value, bool) or not isinstance(value, (str, int)):
+                continue
+            eligible += 1
+            pointer = "/" + name.replace("~", "~0").replace("/", "~1")
+            if len(fields) >= 32 or len(pointer) > 512 or len(str(value)) > 512:
+                continue
+            fields.append({
+                "path": pointer,
+                "type": "string" if isinstance(value, str) else "integer",
+                "value": value,
+            })
+        result.append({
+            "reference": row["evidence_ref"],
+            "timestamp_utc": row["timestamp_utc"],
+            "fields": fields,
+            "eligible_scalar_fields_omitted": eligible - len(fields),
+        })
+    return result
+
+
+def _constrain_labels(schema, allowed_labels, format_version):
+    """Constrain generation to primary records actually present in this call."""
+    if allowed_labels is None:
+        return schema
+    labels = list(dict.fromkeys(allowed_labels))
+    decision = schema if format_version == 1 else schema["properties"].get("assessment")
+    if decision is not None:
+        for field in ("observations", "hypotheses", "contradictions", "conclusion"):
+            claim = decision["properties"][field]
+            if field != "conclusion":
+                claim = claim["items"]
+            references = claim["properties"]["references"]
+            if labels:
+                references["items"]["enum"] = labels
+            else:
+                references["maxItems"] = 0
+    if format_version != 1:
+        chains = schema["properties"]["correlations"]
+        if labels:
+            chains["items"]["properties"]["events"]["items"]["properties"]["reference"]["enum"] = labels
+        else:
+            chains["maxItems"] = 0
+    return schema
+
+
+def _identifier_at(original, pointer):
+    """Resolve an exact JSON Pointer selected by AI, without searching for IDs."""
+    if not pointer.startswith("/"):
+        raise ValueError("Correlation identifier_path must be a JSON Pointer into original_record.")
+    value = original
+    for encoded in pointer[1:].split("/"):
+        for index, char in enumerate(encoded):
+            if char == "~" and (index + 1 == len(encoded) or encoded[index + 1] not in "01"):
+                raise ValueError("Invalid escape in correlation identifier_path.")
+        part = encoded.replace("~1", "/").replace("~0", "~")
+        if isinstance(value, dict) and part in value:
+            value = value[part]
+        elif isinstance(value, list) and part.isascii() and part.isdigit() and (
+            part == "0" or not part.startswith("0")
+        ) and int(part) < len(value):
+            value = value[int(part)]
+        else:
+            raise ValueError("Correlation identifier_path is absent from its cited original record.")
+    if isinstance(value, bool) or not isinstance(value, (str, int)) or str(value) == "":
+        raise ValueError("Correlation identifiers must be nonempty strings or integers in the cited records.")
+    return value
+
+
+def correction_context(value, aliases, rows):
+    """Project AI-cited records and their identifier fields; never find matches."""
+    chains = value.get("correlations") if isinstance(value, dict) else None
+    if not isinstance(chains, list) or len(chains) != 1:
+        return None
+    try:
+        chain = validate_arguments(
+            response_schema(4)["properties"]["correlations"]["items"], chains[0])
+    except (ValueError, TypeError):
+        return None
+    lookup = {aliases[row["evidence_ref"]]: row for row in rows
+              if row["evidence_ref"] in aliases}
+    selected = {}
+    feedback = []
+    for event in chain["events"]:
+        label = event["reference"]
+        item = {"reference": label, "identifier_path": event["identifier_path"]}
+        row = lookup.get(label)
+        if row is None:
+            item["error"] = "This reference was not supplied in the original model input."
+        else:
+            selected[row["evidence_ref"]] = row
+            try:
+                identifier = _identifier_at(row["original_record"], event["identifier_path"])
+                item.update(actual_value=identifier,
+                            actual_type="string" if isinstance(identifier, str) else "integer",
+                            matches_proposed_identifier=str(identifier) == chain["identifier_value"])
+            except (ValueError, TypeError) as exc:
+                item["error"] = str(exc)[:600]
+        feedback.append(item)
+    if len(selected) < 2:
+        return None
+    return {
+        "rejected_chain": {"identifier_value": chain["identifier_value"],
+                           "events": chain["events"]},
+        "validation_feedback": feedback,
+        "records": sorted(selected.values(), key=lambda row: (row["timestamp_utc"], row["evidence_ref"])),
+    }
+
+
+def validate_response(value, aliases, rows, format_version=1):
+    """Check AI-selected links, not discover links or certify causal meaning."""
+    if format_version == 1:
+        return {"assessment": validate_report(value, aliases, rows),
+                "correlations": [], "correlation_limitations": []}
+    result = validate_arguments(response_schema(format_version), value)
+    result["assessment"] = validate_report(result["assessment"], aliases, rows) if format_version == 2 else None
+    lookup = {aliases[row["evidence_ref"]]: row for row in rows if row["evidence_ref"] in aliases}
+    if not result["correlations"] and not result["correlation_limitations"]:
+        raise ValueError("Explain why no correlation examples can be supported by the supplied raw records.")
+    for chain in result["correlations"]:
+        seen = set()
+        previous_time = None
+        identifier_type = None
+        for event in chain["events"]:
+            label = event["reference"]
+            if label not in lookup:
+                raise ValueError("Correlation event must cite a raw record supplied in this model call.")
+            if label in seen:
+                raise ValueError("A correlation example cannot repeat the same raw record.")
+            seen.add(label)
+            row = lookup[label]
+            identifier = _identifier_at(row["original_record"], event["identifier_path"])
+            if str(identifier) != chain["identifier_value"] or (
+                identifier_type is not None and type(identifier) is not identifier_type
+            ):
+                raise ValueError("Correlation identifier does not match the cited original fields with a consistent type.")
+            identifier_type = type(identifier)
+            point, error = _timestamp(row.get("timestamp_utc"))
+            if error or (previous_time is not None and point < previous_time):
+                raise ValueError("Correlation events must follow supplied UTC timestamp order; discuss clock uncertainty separately.")
+            previous_time = point
+            event["reference"] = row["evidence_ref"]
+    return result
+
+
+def validate_response_parts(value, aliases, rows, format_version=1):
+    """Retain independently valid components; never repair unsupported citations."""
+    # Bound the entire output before attempting component-level validation.
+    encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
+    if len(encoded.encode("utf-8")) > 32000:
+        raise ValueError("Raw-log correlation response exceeds its JSON size limit.")
+    schema = response_schema(format_version)
+    expected = set(schema["required"])
+    if not isinstance(value, dict) or set(value) != expected:
+        raise ValueError("Raw-log response must contain exactly the declared fields.")
+    candidate = value if format_version == 1 else value.get("assessment")
+    if format_version not in {3, 4} and (not isinstance(candidate, dict) or
+            set(candidate) != set(assessment.ASSESSMENT_SCHEMA["required"])):
+        raise ValueError("Raw-log assessment must contain exactly the declared fields.")
+    issues = []
+    available = {aliases[row["evidence_ref"]] for row in rows if row["evidence_ref"] in aliases}
+
+    def reject(location, exc, component):
+        labels = []
+        def collect(item):
+            if isinstance(item, dict):
+                for key, child in item.items():
+                    if key == "reference" and isinstance(child, str):
+                        labels.append(child)
+                    elif key == "references" and isinstance(child, list):
+                        labels.extend(label for label in child if isinstance(label, str))
+                    else:
+                        collect(child)
+            elif isinstance(item, list):
+                for child in item:
+                    collect(child)
+        collect(component)
+        issues.append({"location": location, "error": str(exc)[:600],
+                       "rejected_labels": sorted(set(labels) - available)[:20]})
+
+    def empty():
+        return {"observations": [], "hypotheses": [], "contradictions": [],
+                "missing_evidence": [], "next_steps": [],
+                "conclusion": {"text": "Correlation validation is incomplete; a verified root cause is not established.", "references": []}}
+
+    decision = None
+    if format_version not in {3, 4}:
+        decision = empty()
+        for field in ("observations", "hypotheses", "contradictions", "conclusion"):
+            items = [candidate[field]] if field == "conclusion" else candidate[field]
+            if not isinstance(items, list) or len(items) > 10:
+                reject("assessment." + field, ValueError("Expected at most ten claims."), items)
+                continue
+            for index, claim in enumerate(items):
+                probe = empty()
+                probe[field] = claim if field == "conclusion" else [claim]
+                try:
+                    checked = validate_report(probe, aliases, rows)[field]
+                    if field == "conclusion":
+                        decision[field] = checked
+                    else:
+                        decision[field].extend(checked)
+                except (ValueError, TypeError, KeyError) as exc:
+                    reject(f"assessment.{field}[{index}]", exc, claim)
+        for field in ("missing_evidence", "next_steps"):
+            try:
+                decision[field] = validate_arguments({"type": "object", "properties": {
+                    field: assessment.ASSESSMENT_SCHEMA["properties"][field]},
+                    "required": [field], "additionalProperties": False}, {field: candidate[field]})[field]
+            except (ValueError, TypeError, KeyError) as exc:
+                reject("assessment." + field, exc, candidate[field])
+    chains, limitations = [], []
+    if format_version != 1:
+        for field in ("correlations", "correlation_limitations"):
+            items = value[field]
+            spec = schema["properties"][field]
+            if not isinstance(items, list) or len(items) > spec["maxItems"]:
+                reject(field, ValueError("Invalid component list or too many items."), items)
+                continue
+            for index, item in enumerate(items):
+                try:
+                    if field == "correlations":
+                        probe = {"correlations": [item], "correlation_limitations": []}
+                        if format_version == 2:
+                            probe["assessment"] = empty()
+                        chains.extend(validate_response(probe, aliases, rows, format_version)[field])
+                    else:
+                        checked = validate_arguments({"type": "object", "properties": {
+                            "item": spec["items"]}, "required": ["item"],
+                            "additionalProperties": False}, {"item": item})
+                        limitations.append(checked["item"])
+                except (ValueError, TypeError, KeyError) as exc:
+                    reject(f"{field}[{index}]", exc, item)
+        if not chains and not limitations:
+            reject("correlations", ValueError("No supported examples or explanation supplied."), [])
+    if issues:
+        caveat = "Some model components failed validation and were excluded; valid components are retained. Review validation issues and coverage before drawing conclusions."
+        if decision is not None and len(decision["missing_evidence"]) < 10:
+            decision["missing_evidence"].append(caveat)
+        if len(limitations) < 10:
+            limitations.append(caveat)
+    return {"assessment": decision, "correlations": chains,
+            "correlation_limitations": limitations, "validation_issues": issues}
 
 
 def _timestamp(value):
@@ -188,6 +507,18 @@ def scope_fingerprint(snapshot, scope):
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
         allow_nan=False, default=str,
     ).encode("utf-8")).hexdigest()
+
+
+def semantic_selection_key(snapshot, scope, cursor):
+    """Ignore explanatory annotations, retaining exact snapshot, bounds and membership."""
+    def bounds(items, membership=False):
+        return sorted({(_iso(_timestamp(item["start_time"])[0]),
+                        _iso(_timestamp(item["end_time"])[0]), bool(item["end_exclusive"]),
+                        item.get("incident_label", "") if membership else "") for item in items})
+    payload = {"snapshot": snapshot, "windows": bounds(scope["windows"]),
+               "incident_windows": bounds(scope["incident_windows"], True), "cursor": cursor}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False, allow_nan=False, default=str).encode("utf-8")).hexdigest()
 
 
 def _parsed_windows(windows):
@@ -358,6 +689,24 @@ def validate_report(value, aliases, rows):
     """Accept citations only to the raw records actually supplied to this model."""
     references = {row["evidence_ref"]: "saved raw log record" for row in rows}
     return assessment.validate_model_assessment(value, aliases, references)
+
+
+
+def correlation_packets(report):
+    """Keep every AI-selected chain indivisible from its complete raw events.
+
+    No records are searched or correlated here. Saved examples already passed
+    validation; this only retrieves their supporting rows for bounded projection.
+    Older reports without structured examples naturally yield no chain packets.
+    """
+    lookup = {row["evidence_ref"]: row for row in report.get("supporting_records", [])}
+    packets = []
+    for chain in report.get("correlations", []):
+        references = list(dict.fromkeys(event["reference"] for event in chain["events"]))
+        if any(reference not in lookup for reference in references):
+            raise ValueError("Saved correlation example has supporting raw records absent from its report.")
+        packets.append({"chain": chain, "records": [lookup[reference] for reference in references]})
+    return packets
 
 
 def claim_packets(report, rows):

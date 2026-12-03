@@ -35,3 +35,26 @@ ends at the saved request capture time; do not call that cutoff a recovery.
 For Stage C incidents, distinguish the gap between first and last anomalous
 bucket starts from the half-open evidence coverage. Do not present either as
 the verified duration of a continuous fault or as exact onset and recovery.
+
+Prepared raw_log_correlation context prioritizes complete AI-selected correlation
+chains with every supporting raw record before supplementary assessment claims.
+Inspect each chain's events, identifier paths, interpretation and uncertainties;
+check the primary records before using the proposed failure path. Distinguish
+verified same-identifier linkage from inferred propagation and unresolved root cause.
+omitted_chains, omitted_claims, omitted_reports and omitted_gap_items describe
+what could not fit this model view. Never report omitted relationships as absent
+from saved evidence. Preserve reviewed/remaining coverage and material uncertainty.
+
+Separate historical incident findings from current application status. If recent
+application observations were not collected or cannot establish current impact,
+state UNKNOWN. A reported ongoing incident, Stage C end_time, active configuration,
+fault expiry, pod readiness or successful scrape alone establishes neither ongoing
+request failures nor recovery. Give an explicit as-of time for any ongoing/recovery
+claim and preserve insufficient traffic, partial service coverage and collection
+gaps. A historical-only request need not trigger a live check.
+
+When the supplied output schema contains assessment and current_status, return
+both in that wrapper. Judge current status from current_status_observations and
+supplied recent application outcomes. Use UNKNOWN with an empty as_of if they do
+not establish ongoing impact or recovery; historical evidence alone cannot do so.
+This generation is not a separate conclusion review. Do not claim that review ran.

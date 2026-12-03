@@ -77,9 +77,9 @@
     },
     {
       "name": "prometheus-discover",
-      "version": "1",
+      "version": "3",
       "display_name": "Prometheus metric and label discovery",
-      "description": "Inspect Prometheus metric names, types and label sets (including Kubernetes pods) before building PromQL. metric_names requires metric_prefix and omits metric_name/label_filters; metric_details requires exact metric_name, omits metric_prefix and accepts exact label_filters. For historical incidents provide start_time/end_time (max 24h); default is the last hour. Current type metadata and approximate series matches do not prove historical sample coverage or health. An empty historical name result is a scoped coverage gap; do not guess metric names or treat RAG as a live metric inventory. Read-only; counts as a collector execution.",
+      "description": "Read-only Prometheus discovery Version 3. metric_names requires a literal metric_prefix; scoped_metric_names finds names using exact observed label_filters without guessing a prefix. Repeated values of the same label use OR; different labels use AND. Values are literals, not user regex; identical pairs are deduplicated. At most six input pairs; at least one label group must contain only nonempty values. metric_details inspects an exact discovered metric_name and its label sets. Omit incompatible fields. Supply start_time/end_time for explicit recent or historical scopes (max 24h); otherwise default is last hour. Discovery is metadata, not application health or proof of retained samples or coverage for every requested service. Limits may omit names. Counts as a collector execution.",
       "arguments_schema": {
         "type": "object",
         "properties": {
@@ -87,15 +87,16 @@
             "type": "string",
             "enum": [
               "metric_names",
+              "scoped_metric_names",
               "metric_details"
             ],
-            "description": "Find names by prefix, or inspect one metric type and its actual label sets."
+            "description": "Find names by prefix, find names by observed exact labels, or inspect one exact metric."
           },
           "metric_prefix": {
             "type": "string",
             "minLength": 1,
             "maxLength": 128,
-            "description": "Required only for metric_names; omit for metric_details. Literal nonempty metric-name prefix, not a regex. Example: kube_pod_."
+            "description": "metric_names only. Literal nonempty metric prefix, not regex. Omit for scoped_metric_names and metric_details."
           },
           "metric_name": {
             "type": "string",
@@ -106,7 +107,7 @@
           "label_filters": {
             "type": "array",
             "maxItems": 6,
-            "description": "metric_details only. Exact observed label/value filters; no regex or __name__. Omit when labels are unknown.",
+            "description": "scoped_metric_names or metric_details only. Version 3: multiple exact values for the same label use OR; different label groups use AND. Identical pairs are deduplicated. At most six input pairs; values are literals, not regex; no __name__. scoped_metric_names needs at least one label group whose values are all nonempty. metric_details may omit filters when labels are unknown.",
             "items": {
               "type": "object",
               "properties": {
@@ -131,13 +132,13 @@
             "type": "string",
             "minLength": 20,
             "maxLength": 40,
-            "description": "Supply with end_time for historical discovery: RFC3339 with Z/offset; max 24h. Both omitted defaults to the last hour."
+            "description": "Supply with end_time: RFC3339 with Z/offset; max 24h. A pending current-application check requires explicit recent bounds using server UTC time, not historical incident dates. Both omitted otherwise defaults to the last hour."
           },
           "end_time": {
             "type": "string",
             "minLength": 20,
             "maxLength": 40,
-            "description": "RFC3339 with Z/offset, after start_time; approximate metadata scope, not proof of samples."
+            "description": "RFC3339 with Z/offset, after start_time; approximate metadata scope, not proof of samples. During a pending current-application check, do not use a future time or the historical incident end; follow server bounds/example if rejected."
           },
           "limit": {
             "type": "integer",
@@ -154,7 +155,7 @@
       },
       "task_kind": "collector",
       "artifact_type": "python",
-      "source_file": "collector_tasks/prometheus_discovery.py",
+      "source_file": "collector_tasks/prometheus_discovery3.py",
       "execution_policy": "ai-assisted",
       "approved": true,
       "enabled": true
@@ -186,6 +187,48 @@
       "task_kind": "collector",
       "artifact_type": "python",
       "source_file": "collector_tasks/kubernetes.py",
+      "execution_policy": "ai-assisted",
+      "approved": true,
+      "enabled": true
+    },
+    {
+      "name": "kubernetes-deployment-config",
+      "version": "1",
+      "display_name": "Kubernetes deployment configuration",
+      "description": "Read current deployment identity, images, replica status and explicitly requested environment variables. Useful for configuration or deployment hypotheses. Does not establish historical configuration. Does not resolve Secret or ConfigMap contents.",
+      "arguments_schema": {
+        "type": "object",
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          },
+          "deployment": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253
+          },
+          "environment_names": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253
+            },
+            "maxItems": 20
+          }
+        },
+        "required": [
+          "namespace",
+          "deployment",
+          "environment_names"
+        ],
+        "additionalProperties": false
+      },
+      "task_kind": "collector",
+      "artifact_type": "python",
+      "source_file": "collector_tasks/kubernetes_deployment.py",
       "execution_policy": "ai-assisted",
       "approved": true,
       "enabled": true

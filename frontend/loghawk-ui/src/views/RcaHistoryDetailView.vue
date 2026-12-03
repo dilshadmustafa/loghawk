@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { useRoute } from "vue-router";
-import { getRcaHistoryDetail, getRcaProfiles, retryRcaExplanation, regenerateRcaExplanation } from "../services/api";
-import { groupRawCorrelationInvocations, isRawCorrelationEvent } from "../utils/rcaTimeline";
-import type { RcaInvocation, RcaHistoryDetail, RcaLimits, RcaRawCorrelationReport } from "../types/api";
+import RcaRawCorrelationValidation from "../components/RcaRawCorrelationValidation.vue";
+import { getRcaHistoryDetail, getRcaProfiles, retryRcaExplanation, regenerateRcaExplanation, reviewRcaExplanation } from "../services/api";
+import { groupRawCorrelationInvocations, isRawCorrelationEvent, currentCheckPresentation } from "../utils/rcaTimeline";
+import type { RcaInvocation, RcaHistoryEvent, RcaHistoryDetail, RcaLimits, RcaRawCorrelationReport } from "../types/api";
 const route = useRoute();
 const record = ref<RcaHistoryDetail | null>(null);
 const busy = ref(false), error = ref(""), notice = ref("");
 const explaining = ref(false);
+const reviewing = ref(false);
 const reasoningModels = ref<string[]>([]);
 const defaultReasoningModel = ref("");
 const retryReasoningModel = ref("");
@@ -24,10 +26,14 @@ const stageLabel = (stage: string) =>
     empty_response_recovery: "Empty-response recovery",
     investigation_evaluation: "Investigation evaluation / next action",
     raw_log_correlation: "Raw-log correlation",
+    conclusion_review: "Conclusion review",
     initial_explanation: "Initial explanation",
     explanation_retry: "Explanation retry",
     explanation_regeneration: "Explanation regeneration",
   } as Record<string, string>)[stage] ?? stage;
+const conclusionReviews = (event: RcaHistoryEvent) => event.arguments?.attempt_id
+  ? record.value?.invocations.filter(i => i.stage === "conclusion_review" &&
+      i.explanation_attempt_id === event.arguments?.attempt_id) ?? [] : [];
 const pretty = (value: unknown) => value == null ? "Not recorded" : JSON.stringify(value, null, 2);
 const assessmentCitations = (references: string[]) =>
   references.map(reference => record.value?.execution.assessment_citations?.[reference] ?? "Evidence citation unavailable").join("; ");
@@ -62,7 +68,7 @@ const hasRawCorrelation = computed(() => !!(record.value?.investigation ||
   (record.value?.execution.loop_progress?.raw_correlation_calls ?? 0) > 0));
 const explanations = computed(() => record.value?.events.filter(e => e.status.startsWith("EXPLANATION_")) ?? []);
 const collectors = computed(() => record.value?.events.filter(e =>
-  !e.status.startsWith("EXPLANATION_") && (e.tool_type ? ["collector", "knowledge_search", "raw_correlation"].includes(e.tool_type) : !["list_collectors", "request_settings", "stop_without_execution"].includes(e.collector_name))) ?? []);
+  !e.status.startsWith("EXPLANATION_") && (e.tool_type ? ["collector", "knowledge_search", "raw_correlation", "current_check"].includes(e.tool_type) : !["list_collectors", "request_settings", "stop_without_execution"].includes(e.collector_name))) ?? []);
 const timeline = computed(() => {
   const r = record.value;
   if (!r) return [];
@@ -71,13 +77,15 @@ const timeline = computed(() => {
     { id: r.id, at: r.created_at, label: "Request created", detail: `${r.userid} · ${r.origin_software}`, models: [] as RcaInvocation[] },
     ...r.events.map(e => ({
       id: e.id, at: e.started_at,
-      label: `${isRawCorrelationEvent(e) ? "Raw-log correlation" : e.tool_type === "knowledge_search" ? "RAG search" : e.collector_name} · ${e.status}`,
-      detail: e.status === "REJECTED" && e.tool_type === "collector" &&
+      label: `${isRawCorrelationEvent(e) ? "Raw-log correlation" : e.tool_type === "knowledge_search" ? "RAG search" : e.collector_name === "record_current_check" ? "Current application check" : e.collector_name} · ${currentCheckPresentation(e)?.status ?? e.status}`,
+      detail: currentCheckPresentation(e)
+        ? `${currentCheckPresentation(e)!.summary} ${currentCheckPresentation(e)!.auditNote}`
+        : e.status === "REJECTED" && e.tool_type === "collector" &&
         e.result_text === "Duplicate collector/version/arguments request; no collector ran again. Use saved evidence or finish."
         ? e.result_text : e.run_id ? `Run: ${e.run_id}` : isRawCorrelationEvent(e) ? "Saved request evidence" : e.id,
       models: grouped.byEvent.get(e.id) ?? [],
     })),
-    ...grouped.standalone.map(i => ({ id: i.id, at: i.started_at, label: `${stageLabel(i.stage)} · ${i.status}`, detail: `${i.configured_model ?? 'Not recorded'} · Invocation ${i.invocation_number}`, models: [] as RcaInvocation[] }))
+    ...grouped.standalone.map(i => ({ id: i.id, at: i.started_at, label: `${stageLabel(i.stage)} · ${i.status}`, detail: `${i.configured_model ?? 'Not recorded'} · Invocation ${i.invocation_number}${i.stage === "time_budget_finish" && i.settings?.context_preparation ? " · " + String((i.settings.context_preparation as Record<string, unknown>).finalization_summary ?? "") : ""}`, models: [] as RcaInvocation[] }))
   ].sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
 });
 let generation = 0;
@@ -103,26 +111,27 @@ async function load() {
   finally { if (current === generation) busy.value = false; }
 }
 watch(() => route.params.id, () => { tab.value = "Overview"; notice.value = ""; void load(); }, { immediate: true });
-async function explainAgain() {
+async function explainAgain(review = false) {
   const current = record.value;
   const explanation = current?.explanation;
-  if (!current || busy.value || explaining.value ||
-      (!explanation?.can_retry && !explanation?.can_regenerate)) return;
+  if (!current || !explanation || busy.value || explaining.value ||
+      (review ? !explanation?.can_review : !explanation?.can_retry && !explanation?.can_regenerate)) return;
 
   const requestId = current.id;
   const pageGeneration = generation;
   explaining.value = true;
+  reviewing.value = review;
   error.value = "";
   notice.value = "";
   try {
-    const action = explanation.can_regenerate
+    const action = review ? reviewRcaExplanation : explanation.can_regenerate
       ? regenerateRcaExplanation : retryRcaExplanation;
     await action(requestId, retryReasoningModel.value || defaultReasoningModel.value);
     if (pageGeneration !== generation) return;
     const refreshed = await getRcaHistoryDetail(requestId);
     if (pageGeneration === generation) {
       record.value = refreshed;
-      notice.value = "Explanation attempt saved. Saved evidence and correlation reports were reused; collectors, RAG searches, and raw-log correlations were not rerun.";
+      notice.value = (review ? "Conclusion review saved. " : "Explanation attempt saved. ") + " Saved evidence and correlation reports were reused; collectors, RAG searches, and raw-log correlations were not rerun.";
     }
   } catch (e) {
     if (pageGeneration === generation) {
@@ -132,10 +141,12 @@ async function explainAgain() {
       if (record.value?.explanation) {
         record.value.explanation.can_retry = false;
         record.value.explanation.can_regenerate = false;
+        record.value.explanation.can_review = false;
       }
     }
   } finally {
     explaining.value = false;
+    reviewing.value = false;
   }
 }
 async function copy(text: string) {
@@ -218,9 +229,13 @@ function download() {
         <p v-if="record.settings?.redact_evidence !== false">Sensitive-value redaction was enabled. Saved collector results, arguments, failure diagnostics, and rejected tool arguments are redacted; redacted collector evidence is sent to the model. Evidence may also be compacted for model input or limited by its source/runner. While awaiting confirmation, the API temporarily retains exact arguments for up to 10 minutes so execution can resume; that pending state is not controlled by this setting. Character counts are not token counts.</p>
         <p v-else>Sensitive-value redaction was disabled. Collector results, arguments, failure diagnostics, and rejected tool arguments may contain sensitive values in RCA History; collector evidence is also sent to the configured model unredacted. Evidence may still be compacted for model input or limited by its source/runner. While awaiting confirmation, the API temporarily retains exact arguments for up to 10 minutes so execution can resume. Character counts are not token counts.</p>
         <article v-for="event in collectors" :key="event.id">
-          <h2>{{ event.tool_type === "raw_correlation" || event.collector_name === "analyze_raw_logs" ? "Raw-log correlation" : event.tool_type === "knowledge_search" ? "RAG search" : event.collector_name }} · Version {{ event.collector_version }} · {{ event.status }}</h2>
+          <h2>{{ event.tool_type === "raw_correlation" || event.collector_name === "analyze_raw_logs" ? "Raw-log correlation" : event.tool_type === "knowledge_search" ? "RAG search" : event.collector_name === "record_current_check" ? "Current application check" : event.collector_name }}<template v-if="!currentCheckPresentation(event)"> · Version {{ event.collector_version }}</template> · {{ currentCheckPresentation(event)?.status ?? event.status }}</h2>
           <p v-if="event.status === 'FAILED' && (event.tool_type === 'collector' || !event.tool_type) && firstSavedErrorLine(event.result_text)" class="alert failure">Failure: {{ firstSavedErrorLine(event.result_text) }}</p>
           <p v-if="event.tool_type === 'knowledge_search'">Saved document excerpts are background guidance, not live observations. Source, content hash and excerpt truncation are recorded below.</p>
+          <template v-if="currentCheckPresentation(event)">
+            <p>{{ currentCheckPresentation(event)!.summary }}</p>
+            <p>{{ currentCheckPresentation(event)!.auditNote }}</p>
+          </template>
           <p v-if="event.tool_type !== 'raw_correlation'">Event: {{ event.id }} · Run: {{ event.run_id ?? 'No run recorded' }}</p>
           <p>{{ time(event.started_at) }} — {{ time(event.completed_at) }}</p>
           <h3>{{ event.status === 'AWAITING_CONFIRMATION' ? 'Proposed arguments' : event.status === 'CONFIRMED' ? 'Confirmed arguments' : 'Recorded arguments' }}</h3>
@@ -231,6 +246,10 @@ function download() {
             <p v-if="event.raw_correlation.status">Report status: {{ event.raw_correlation.status.replaceAll('_', ' ') }}</p>
             <p v-if="event.raw_correlation.error">{{ event.raw_correlation.error }}</p>
             <p v-if="event.raw_correlation.notice">{{ event.raw_correlation.notice }}</p>
+            <RcaRawCorrelationValidation
+              :report="event.raw_correlation"
+              :citation-labels="record.execution.assessment_citations"
+            />
             <dl class="raw-coverage"><div v-for="item in rawCoverage(event.raw_correlation)" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ item.value }}</dd></div></dl>
             <p v-if="event.raw_correlation.next_cursor">More selected records remain available for a later correlation call.</p>
             <template v-if="event.raw_correlation.assessment">
@@ -259,10 +278,13 @@ function download() {
       </section>
       <section v-if="tab === 'AI Explanations'" class="card history-panel">
         <p>Every recorded explanation attempt is retained. A failed explanation does not mean collection failed.</p>
-        <div v-if="record.explanation?.can_retry || record.explanation?.can_regenerate" class="explanation-actions">
-          <button class="btn primary" :disabled="busy || explaining" @click="explainAgain">
+        <div v-if="record.explanation?.can_retry || record.explanation?.can_regenerate || record.explanation?.can_review" class="explanation-actions">
+          <button v-if="record.explanation?.can_retry || record.explanation?.can_regenerate" class="btn primary" :disabled="busy || explaining" @click="explainAgain(false)">
             {{ record.explanation?.can_regenerate
               ? "Regenerate AI Explanation" : "Retry AI Explanation" }}
+          </button>
+          <button v-if="record.explanation?.can_review" class="btn" :disabled="busy || explaining" @click="explainAgain(true)">
+            Review conclusion &amp; evidence
           </button>
           <label v-if="retryReasoningChoices.length" class="explanation-model-control" for="history-retry-reasoning-model">
             Reasoning model
@@ -271,13 +293,21 @@ function download() {
             </select>
           </label>
         </div>
-        <p v-if="explaining" role="status">Generating explanation from saved evidence…</p>
-        <p>Uses the selected reasoning model. The API server's current reasoning timeout applies.
+        <p v-if="explaining" role="status">{{ reviewing ? "Reviewing the saved conclusion and exact evidence input…" : "Generating explanation from saved evidence…" }}</p>
+        <p v-if="record.explanation?.review_unavailable_reason">{{ record.explanation.review_unavailable_reason }}</p>
+        <p v-if="record.explanation?.review_status">Latest on-demand review: {{ record.explanation.review_status }}</p>
+        <p>Uses the selected reasoning model. Generation uses LH_LLM_REASONING_TIMEOUT_SECONDS; optional review uses LH_LLM_REASONING_REVIEW_TIMEOUT_SECONDS.
           After changing server settings in .env, restart the API server. Retries reuse saved evidence and correlation reports. Collectors, RAG searches, and raw-log correlations do not run again.</p>
         <article v-for="event in explanations" :key="event.id">
           <h2>{{ event.status }}</h2><p>{{ time(event.started_at) }} — {{ time(event.completed_at) }}</p>
           <h3>Attempt and model metadata</h3><pre>{{ pretty(event.arguments) }}</pre>
           <h3>Saved explanation or error</h3><p class="text">{{ event.result_text ?? 'Not recorded' }}</p>
+          <details v-for="review in conclusionReviews(event)" :key="review.id">
+            <summary>Conclusion review · {{ review.status }}</summary>
+            <p>AI review is provisional and does not approve remediation execution.</p>
+            <pre>{{ pretty(review.settings?.conclusion_review) }}</pre>
+            <p v-if="review.error_text">{{ review.error_text }}</p>
+          </details>
           <button @click="copy(event.result_text ?? '')">Copy explanation</button>
         </article><p v-if="!explanations.length">No explanation attempts recorded.</p>
       </section>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from "vue";
-import { groupRawCorrelationInvocations, isRawCorrelationEvent } from "../utils/rcaTimeline";
+import { groupRawCorrelationInvocations, isRawCorrelationEvent, currentCheckPresentation } from "../utils/rcaTimeline";
 import type { RcaProgressInvocation, RcaLiveProgress, RcaLimits } from "../types/api";
 const props = defineProps<{
   requestId: string;
@@ -44,6 +44,9 @@ const phaseLabels: Record<string, string> = {
   raw_correlation_completed: "Raw-log correlation saved",
   preparing_explanation: "Preparing explanation",
   waiting_for_explanation: "Waiting for explanation from the model",
+  reviewing_conclusion: "Reviewing the conclusion against saved evidence",
+  stopping: "Stopping RCA…",
+  stopped: "Stopped by user",
   completed: "Investigation completed",
   failed: "Investigation ended with an error",
 };
@@ -51,7 +54,7 @@ const finalResponseLabel = computed(() => {
   const refresh = props.connectionMessage ? "timeline refresh interrupted" : "refreshing recorded activity";
   if (props.finalResponse?.status === "COMPLETED") return `Request completed; ${refresh}`;
   if (props.finalResponse?.status === "FAILED") return `Request failed; ${refresh}`;
-  if (props.finalResponse?.status === "CANCELLED") return `Request cancelled; ${refresh}`;
+  if (props.finalResponse?.status === "CANCELLED") return `Stopped by user; ${refresh}`;
   return `Server response received; ${refresh}`;
 });
 const label = computed(() => props.finalResponse && props.waitingForAction
@@ -80,12 +83,13 @@ const lastActivity = computed(() => {
     ...p.invocations.flatMap(i => [i.started_at, i.completed_at || i.started_at])].sort().at(-1);
 });
 const modelWaiting = computed(() => !props.waitingForAction &&
-  ["waiting_for_model", "waiting_for_explanation", "waiting_for_raw_correlation"].includes(String(live.value.phase)));
+  ["waiting_for_model", "waiting_for_explanation", "waiting_for_raw_correlation", "reviewing_conclusion"].includes(String(live.value.phase)));
 const slowModel = computed(() => modelWaiting.value && typeof phaseStarted.value === "string" &&
   serverNow.value - Date.parse(phaseStarted.value) >= 30000);
 const stageLabel = (stage: string) => ({
   investigation_evaluation: "Assessing evidence and selecting the next action",
   raw_log_correlation: "Raw-log correlation",
+  conclusion_review: "Reviewing conclusion and evidence",
   initial_explanation: "Generating explanation",
   explanation_retry: "Retrying explanation",
   explanation_regeneration: "Regenerating explanation",
@@ -100,15 +104,20 @@ const timeline = computed(() => {
   const grouped = groupRawCorrelationInvocations(p.events, p.invocations);
   return [
     ...p.events.filter(e => e.collector_name !== "request_settings").map(e => ({
-      id: e.id, at: e.started_at, status: e.status,
-      label: isRawCorrelationEvent(e) ? "Raw-log correlation" : e.tool_type === "knowledge_search" ? "Runbook search" : e.collector_name === "list_collectors" ? "Collector discovery" : e.collector_name,
-      summary: e.summary, arguments: e.arguments, runId: e.run_id,
+      id: e.id, at: e.started_at, status: currentCheckPresentation(e)?.status ?? e.status,
+      auditNote: currentCheckPresentation(e)?.auditNote ?? null,
+      label: isRawCorrelationEvent(e) ? "Raw-log correlation" : e.tool_type === "knowledge_search" ? "Runbook search" : e.collector_name === "list_collectors" ? "Collector discovery" : e.collector_name === "record_current_check" ? "Current application check" : e.collector_name,
+      summary: currentCheckPresentation(e)?.summary ?? e.summary,
+      arguments: e.arguments, runId: e.run_id,
       context: null as Record<string, unknown> | null, timeout: undefined as number | undefined,
       completed: e.completed_at, models: grouped.byEvent.get(e.id) ?? [],
     })),
     ...grouped.standalone.map(i => ({
       id: i.id, at: i.started_at, status: i.status, label: stageLabel(i.stage),
-      summary: i.error_text || (i.status === "RUNNING" ? "Waiting for model response" : ""),
+      auditNote: null as string | null,
+      summary: [i.stage === "time_budget_finish"
+        ? String(i.settings?.context_preparation?.finalization_summary ?? "") : "", i.error_text ||
+        (i.status === "RUNNING" ? "Waiting for model response" : "")].filter(Boolean).join(" "),
       arguments: null as Record<string, unknown> | null, runId: null as string | null,
       context: i.settings?.context_preparation ?? null, timeout: i.settings?.effective_timeout_seconds,
       completed: i.completed_at, models: [] as RcaProgressInvocation[],
@@ -124,6 +133,7 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2);
       <h2>Live investigation</h2>
       <span class="mode">{{ mode }}</span>
       <RouterLink :to="`/rca/history/${requestId}`">View RCA History</RouterLink>
+      <slot name="actions" />
     </header>
     <p class="request-id">Request: <code>{{ requestId }}</code></p>
     <p v-if="investigationId" class="request-id">Request investigation:
@@ -164,6 +174,7 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2);
           <details>
             <summary><strong>{{ entry.label }}</strong> · {{ entry.status.replaceAll('_', ' ') }}</summary>
             <p>{{ new Date(entry.at).toLocaleTimeString() }}<template v-if="entry.completed"> — {{ new Date(entry.completed).toLocaleTimeString() }}</template></p>
+            <p v-if="entry.auditNote">{{ entry.auditNote }}</p>
             <p v-if="entry.runId">Run: <code>{{ entry.runId }}</code></p>
             <p v-if="entry.timeout">Model call timeout: {{ entry.timeout }} seconds</p>
             <div v-if="entry.arguments"><strong>Recorded arguments</strong><pre>{{ pretty(entry.arguments) }}</pre></div>

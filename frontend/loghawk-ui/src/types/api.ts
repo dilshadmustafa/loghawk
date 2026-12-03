@@ -239,7 +239,35 @@ export interface RcaAssessment {
   conclusion: { text: string; references: string[] };
   next_steps: string[];
 }
+export interface RcaRawCorrelationIssue {
+  location: string;
+  error: string;
+  rejected_labels?: string[];
+}
+
 export interface RcaRawCorrelationReport {
+  validation_scope?: {
+    identifier_checks: "PASSED" | "NO_VALID_CHAIN" | "NOT_EVALUATED";
+    validated_chain_count: number;
+    causal_interpretation_verified: boolean;
+    limitation_claims_verified: boolean;
+  };
+  correlations?: {
+    identifier_value: string;
+    events: { reference: string; identifier_path: string }[];
+    interpretation: string;
+    uncertainties: string[];
+  }[];
+  correlation_limitations?: string[];
+  validation_issues?: RcaRawCorrelationIssue[];
+  correction?: {
+    status: string;
+    attempts: number;
+    reason?: string;
+    initial_validation_issues?: RcaRawCorrelationIssue[];
+    validation_issues?: RcaRawCorrelationIssue[];
+    validated_chain_count?: number;
+  };
   notice?: string;
   coverage?: Record<string, unknown>;
   assessment?: RcaAssessment | null;
@@ -281,9 +309,12 @@ export interface RcaAnswer {
   duplicate?: boolean;
   investigation_id?: string;
   explanation?: {
-    status: "RUNNING" | "COMPLETED" | "FAILED";
+    status: "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
     can_retry: boolean;
     can_regenerate: boolean;
+    can_review?: boolean;
+    review_status?: string | null;
+    review_unavailable_reason?: string | null;
     attempts: number;
   };
   execution?: RcaExecutionSummary;
@@ -297,6 +328,11 @@ export interface RcaAnswer {
     review_arguments?: boolean;
     confirmation_id: string;
   };
+}
+
+export interface RcaStopAnswer extends RcaAnswer {
+  request_id: string;
+  status: string;
 }
 
 export interface BuiltinTask {

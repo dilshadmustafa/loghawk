@@ -233,6 +233,8 @@ export const sendRcaMessage = (
 export const getRcaProfiles = () => request<import("../types/api").RcaProfiles>("/rca/profiles");
 export const getRcaProgress = (requestId: string, signal?: AbortSignal) =>
   request<import("../types/api").RcaLiveProgress>(`/rca/chat/${encodeURIComponent(requestId)}/progress`, { signal });
+export const stopRcaRequest = (requestId: string) =>
+  request<import("../types/api").RcaStopAnswer>(`/rca/chat/${encodeURIComponent(requestId)}/stop`, { method: "POST" });
 export const confirmRcaCollector = (requestId: string, confirmationId: string, approved: boolean, reviewedArguments?: Record<string, unknown>) =>
   request<import("../types/api").RcaAnswer>(`/rca/chat/${encodeURIComponent(requestId)}/confirm`, {
     method: "POST", body: JSON.stringify({ confirmation_id: confirmationId, approved, arguments: reviewedArguments }),
@@ -243,6 +245,11 @@ export const regenerateRcaExplanation = (requestId: string, reasoningModel?: str
     `/rca/chat/${encodeURIComponent(requestId)}/explanation/regenerate`,
     { method: "POST", body: JSON.stringify({ reasoning_model: reasoningModel }) },
   );
+
+export const reviewRcaExplanation = (requestId: string, reasoningModel?: string) =>
+  request<import("../types/api").RcaAnswer>(`/rca/chat/${encodeURIComponent(requestId)}/explanation/review`, {
+    method: "POST", body: JSON.stringify({ reasoning_model: reasoningModel }),
+  });
 
 export const retryRcaExplanation = (requestId: string, reasoningModel?: string) =>
   request<import("../types/api").RcaAnswer>(`/rca/chat/${encodeURIComponent(requestId)}/explanation/retry`, {

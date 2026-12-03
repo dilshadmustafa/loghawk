@@ -115,13 +115,21 @@ def main():
             raise ValueError(f"Expected exactly one current {service} pod. Wait for rollout to complete.")
         pod = pods[0]
         name = pod["metadata"]["name"]
-        restarts = sum(c.get("restartCount",0) for c in pod.get("status",{}).get("containerStatuses",[]))
-        if restarts or timestamp(pod["metadata"]["creationTimestamp"]) > start:
-            raise ValueError(f"{name} restarted or was created after the window began; choose a window fully covered by current logs")
+        container = next((c for c in pod.get("status",{}).get("containerStatuses",[]) if c["name"] == "app"), {})
+        running_since = container.get("state", {}).get("running", {}).get("startedAt")
+        if not container.get("ready") or not running_since or timestamp(running_since) > start:
+            raise ValueError(f"{name} current container does not cover this window; choose a window after {running_since or 'it becomes ready'}")
         raw = kubectl(args.context, "logs", name, "-c", "app", "--since-time="+start.isoformat(),
                       "--limit-bytes="+str(BYTE_LIMIT), "--timestamps=false")
         if len(raw) >= BYTE_LIMIT:
             raise ValueError(f"{service} reached the export byte limit; choose a smaller time window")
+        after = json.loads(kubectl(args.context, "get", "pod", name, "-o", "json"))
+        after_container = next((c for c in after.get("status",{}).get("containerStatuses",[]) if c["name"] == "app"), {})
+        if (after["metadata"]["uid"] != pod["metadata"]["uid"]
+                or after_container.get("containerID") != container.get("containerID")
+                or after_container.get("restartCount") != container.get("restartCount")
+                or not after_container.get("ready")):
+            raise ValueError(f"{name} changed during export; retry a fully covered window")
         rows = []
         for line in raw.decode("utf-8").splitlines():
             if not line.strip():
@@ -141,6 +149,7 @@ def main():
                 stream.write(json.dumps(row,separators=(",",":"))+"\n")
         paths.append(path)
         manifest["sources"].append({"service":service,"pod":name,"records":len(rows),
+                                    "container_started_at":running_since,"restart_count":container.get("restartCount",0),
                                     "first_record":rows[0]["timestamp"],"last_record":rows[-1]["timestamp"],
                                     "sha256":hashlib.sha256(path.read_bytes()).hexdigest()})
     manifest_path = output/"export_manifest.json"

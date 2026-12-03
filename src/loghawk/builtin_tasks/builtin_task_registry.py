@@ -28,7 +28,21 @@ def ensure_registered() -> None:
                    (name, version, display_name, description, arguments_schema_json, approved,
                     enabled, execution_policy, created_at, updated_at, task_kind, artifact_type)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT (name) DO NOTHING""",
+                   ON CONFLICT (name) DO UPDATE SET
+                     version = excluded.version,
+                     display_name = excluded.display_name,
+                     description = excluded.description,
+                     arguments_schema_json = excluded.arguments_schema_json,
+                     updated_at = excluded.updated_at
+                   WHERE builtin_task_registry.task_kind = excluded.task_kind
+                     AND builtin_task_registry.artifact_type = excluded.artifact_type
+                     AND (
+                       builtin_task_registry.version <> excluded.version
+                       OR builtin_task_registry.display_name <> excluded.display_name
+                       OR builtin_task_registry.description <> excluded.description
+                       OR builtin_task_registry.arguments_schema_json
+                          <> excluded.arguments_schema_json
+                     )""",
                 (
                     name, definition["version"], definition["display_name"],
                     definition["description"],

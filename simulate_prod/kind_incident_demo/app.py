@@ -24,6 +24,27 @@ FAULT = {"mode": "normal", "until": 0.0, "scenario": "normal", "delay": 1.0}
 PRINT_LOCK = threading.Lock()
 
 
+def persistent_fault():
+    """A deployment setting survives restarts, but never extends its UTC deadline."""
+    mode = os.environ.get("DEMO_PERSISTENT_FAULT_MODE", "normal")
+    if mode == "normal":
+        return None
+    if mode != "error":
+        raise ValueError("Persistent demo fault mode must be normal or error")
+    until = dt.datetime.fromisoformat(os.environ["DEMO_PERSISTENT_FAULT_UNTIL_UTC"].replace("Z", "+00:00"))
+    if until.tzinfo is None:
+        raise ValueError("Persistent demo expiry must include a timezone")
+    if until - dt.datetime.now(dt.timezone.utc) > dt.timedelta(hours=96):
+        raise ValueError("Persistent demo faults are limited to 96 hours")
+    scenario = os.environ.get("DEMO_PERSISTENT_FAULT_SCENARIO", "payment-errors-sustained")
+    if len(scenario) > 100:
+        raise ValueError("Persistent demo scenario is too long")
+    return {"mode": mode, "until_utc": until, "scenario": scenario, "delay": 0.0}
+
+
+PERSISTENT_FAULT = persistent_fault()
+
+
 def emit(**fields):
     record = {"timestamp": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
               "service": SERVICE, "pod_name": os.environ.get("POD_NAME", "unknown"),
@@ -33,6 +54,8 @@ def emit(**fields):
 
 
 def get_fault():
+    if PERSISTENT_FAULT and dt.datetime.now(dt.timezone.utc) < PERSISTENT_FAULT["until_utc"]:
+        return dict(PERSISTENT_FAULT)
     with LOCK:
         if FAULT["until"] <= time.monotonic():
             return {"mode": "normal", "scenario": "normal", "delay": 0.0}

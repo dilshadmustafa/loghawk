@@ -2220,7 +2220,71 @@ Ordinary RCA requests without an investigation retain their existing collection 
 
 **RAG:** index relevant runbooks, troubleshooting guides or architecture documents through RAG Operations first. The model can use **search_knowledge** to retrieve up to five excerpts from the shared server RAG index. Retrieval uses embeddings but does not ask a second answering LLM. Document guidance is distinguished from live collector observations. Excerpts are always redacted, saved with source names, content hashes, original character counts and omitted-character counts. Each saved excerpt is limited to 4,000 characters; the model input is additionally bounded by `LH_LLM_TOOL_MAX_RESULT_CHARS` and available context. Full RAG documents are not copied into the RCA audit record.
 
+New raw-log correlation requests include a bounded field index alongside
+full original records. The index preserves actual top-level string/integer
+field names, JSON Pointer paths, values and types; it does not group records,
+assign identifier roles or match IDs. AI performs correlation.
+
+The raw-stage schema permits at most one chain containing two or three
+events. Exact identifier validation remains automatic. Index overhead counts
+toward the input budget and can reduce records admitted per batch. Original
+records remain available for nested fields and index omissions. Earlier
+saved requests retain their captured output format and prompt.
+
 **AI correlation of raw logs:** a new RCA request starts raw-log correlation only when its saved evidence snapshot contains a source classified `raw-logs` (**Raw logs** in the UI). Sources attached directly to the investigation, attached to a linked incident, or referenced by a finding count. Without one, LogHawk skips correlation and does not offer **analyze_raw_logs** to the Investigation model. The mode's raw-log correlation count is a maximum, not a required number of calls. If a raw-log source exists but no records are eligible, LogHawk saves a coverage report and skips the correlation model call.
+
+**Chain-only raw-log output:** new RCA requests use raw correlation Format 4. The Raw-log correlation model returns only `correlations` and `correlation_limitations`; it no longer generates a separate free-form assessment that later stages might repeat. Python validates supplied labels, exact identifier field paths and values, distinct records and UTC ordering. Complete supporting original records accompany each admitted chain. The Investigation and Reasoning models inspect those primary records and the interpretations before writing their assessments; valid identifiers alone do not certify service attribution, causal direction or root cause. Coverage counts and omission information remain server-supplied and travel with the prepared reports. No automatic identifier grouping is performed. The bounded correction policy below can consume one additional raw-log call. Older saved requests retain Formats 1/2/3 and their snapshotted prompts.
+
+**Raw-log continuation and time scope:** new requests return analyzed windows
+and exact continuation_arguments for additional batches. A continuation keeps
+its original incident selection and time bounds. Historical attachments do
+not become current observations when a current application check is pending.
+Use an eligible collector or attach recent evidence for current outcomes.
+
+For new requests, a selection admitting no raw records is PARTIAL and records
+model_invoked=false, with coverage explaining whether no records matched or
+eligible records could not fit. No correlation model call is made for that
+selection. Alternative windows remain available for justified evidence gaps;
+the server does not silently substitute dates or continue batches automatically.
+
+**Bounded raw-log correction:** new Format 4 requests capture a correction
+prompt and policy permitting at most one correction per analyzed batch. It is
+eligible only when component validation rejected a chain and retained no valid
+chain. Correction receives only original records cited by the rejected chain,
+their field index and specific identifier validation feedback. LogHawk does not
+search other records for matching identifiers or substitute references.
+
+Correction consumes an additional raw-log correlation model call. Its timeout
+is the minimum of `LH_LLM_TOOL_MODEL_CALL_TIMEOUT_SECONDS`, the remaining shared
+raw-log correlation budget, and remaining investigation time after preserving
+the finalization reserve. There is no separate 300-second cap or new environment
+variable. Preparation and both calls consume the same shared time budget.
+
+The correction must fit the selected raw-log model's input budget and pass the
+same schema and exact identifier validation. It does not retry timeouts,
+malformed JSON or a valid no-chain response. If no correction is possible or it
+fails, the initial partial result remains. Stop RCA cancels the correction wait.
+Both invocations are separately audited under one raw-log timeline event; the
+second has purpose `correction`. The saved report retains correction status,
+initial validation issues, bounded original-output diagnostics and the correction
+outcome. Continuation remains at the original batch boundary. A corrected chain
+establishes identifier linkage, not verified causality or complete log coverage.
+Older saved requests retain their captured policy and do not acquire this call.
+
+**What raw-log validation establishes:** identifier checks validate cited
+records, identifier paths, exact values/types and timestamp ordering.
+They do not independently verify causal interpretations or model-written
+limitation claims. New reports record this distinction in validation_scope.
+
+RCA Chat and RCA History display identifier validation separately from AI
+interpretations, reported limitations and correction diagnostics. No accepted
+chain does not prove that matching records are absent. Server coverage counts
+describe examined, omitted and excluded records; model prose does not replace
+those counts. Older reports without validation-scope metadata are labelled
+accordingly.
+
+**Correlation reliability and diagnostics:** each batch's response schema permits only the raw-record labels supplied in that call, including carried supporting records. Its schema also counts toward the input budget. LogHawk independently validates claims and correlation examples: unsupported components are excluded, valid components remain in a **PARTIAL** report, and an invalid conclusion becomes inconclusive. Malformed JSON still fails the call. RCA History's saved correlation report includes rejected component locations and unavailable labels. Rejected-output diagnostics retain at most 8,000 characters, with truncation counts and a SHA-256 of the protected output; these follow **Redact sensitive values in collector evidence** and are never fed back to the model. Validation does not retry by itself; new requests can use the bounded correction policy described above. Within one request, equivalent normalized time bounds, incident membership and cursor reuse the saved analysis even if their reason/origin wording differs; continuation tokens retain their original exact-scope validation.
+
 
 To use correlation, attach the relevant files with evidence type **Raw logs** and select the records to include before starting a new investigation request. When records are eligible, LogHawk prepares a timestamp-filtered batch from the saved request snapshot and asks the selected **Raw-log correlation model** to correlate them. The Investigation model can then request more batches with **analyze_raw_logs**, focus on selected linked incidents, or recommend explicit UTC windows with a reason. A recommended window can only select records already saved in this request; it cannot fetch unselected or newly attached logs.
 
@@ -2230,13 +2294,273 @@ LogHawk filters by evidence type and timestamps, orders events chronologically, 
 
 Multiple linked incident windows are supported. Overlapping windows do not duplicate a saved raw record, and time membership alone does not imply causality. Oversized records that cannot fit a complete model input are skipped with explicit counts; their identifier fields are not shortened. Reports show eligible, included, remaining, excluded and oversized counts. A continuation token permits the model to request the next chronological batch. A bounded earlier finding is carried forward only together with all its cited raw records; omitted findings and coverage gaps remain explicit. Cross-batch correlation can therefore remain incomplete when records or findings do not fit, or when a call/time limit is reached.
 
-**Raw-log budgets and history:** `LH_LLM_TOOL_MAX_RAW_CORRELATION_CALLS=4` is the administrator ceiling across all raw-log model calls in one request; mode defaults are Quality 4, Balanced 2 and Performance 1. These calls do not consume collector discovery/execution allowances or investigation model turns. `LH_LLM_RAWLOG_CORRELATION_TIMEOUT_SECONDS=1800` in the example below is one shared active-time budget for raw-log preparation and analysis across all batches, not 1800 seconds per batch (code default: 600). Each model call is also capped by the remaining investigation budget and `LH_LLM_TOOL_MODEL_CALL_TIMEOUT_SECONDS`. Human confirmation waits do not replenish or consume the separate raw-log budget. Raw-log input/output sizes use `LH_LLM_RAWLOG_CORRELATION_CONTEXT_LENGTH` and `LH_LLM_RAWLOG_CORRELATION_MAX_TOKENS`. The final explanation retains its separate reasoning model, context/output settings and `LH_LLM_REASONING_TIMEOUT_SECONDS`. The former `LH_LLM_RAW_CORRELATION_TIMEOUT_SECONDS` environment variable is no longer read; rename it to the new spelling.
+**Structured correlation examples:** new RCA requests save correlation format version 2.
+The raw-log model returns the usual assessment plus up to three representative
+request/trace/span identifier chains, with two to six events each, exact identifier
+field paths, interpretations and uncertainties. LogHawk checks that every cited
+record was supplied, each JSON Pointer resolves to the stated string/integer
+identifier with a consistent type, and the chosen events follow UTC timestamp
+order. AI chooses the relationships; these checks do not establish causation or
+verify the interpretation. An empty chain list requires an explicit limitation.
+The report retains all chain-supporting records and reviewed/remaining coverage;
+only the bounded supplied batch was analyzed. The assessment must distinguish
+HTTP errors from timeouts and retain incomplete-coverage caveats. Structured
+examples are retained in the saved correlation event JSON; the existing assessment
+panels continue to display its observations and conclusion. Older request snapshots
+without the version marker keep their original response format, including pending
+continuations. Explanation retries reuse saved reports and do not upgrade them.
+
+**Correlation evidence retention:** prepared model input gives complete structured
+correlation chains priority over supplementary assessment summaries. Each admitted
+chain includes its identifier field paths, interpretation, uncertainties and every
+supporting original raw record; records are not shortened to make a chain fit.
+Chains are considered across analyses in rounds before general claims. Each admitted
+analysis retains its windows, coverage, status and continuation marker. Material
+missing-evidence/limitation items are considered next, then supplementary claims,
+then next steps. Shared supporting records are included once per analysis.
+When a packet cannot fit, it is omitted as a whole. `omitted_chains`,
+`omitted_claims`, `omitted_reports` and `omitted_gap_items` explicitly describe
+omissions in that prepared view, not missing saved evidence. Prepared evidence in
+RCA History records the exact projection used for investigation turns, correlation
+continuations and final explanations. Tight budgets can still omit every chain.
+Older reports without structured chains retain their supported claim packets.
+This preparation does not run a model or collector, discover new links, establish
+causation, or change the saved reports. It uses the existing context budgets.
+
+**Conclusion review is on demand:** after a successful structured explanation,
+click **Review conclusion & evidence** in RCA Chat or RCA History's **AI Explanations**
+tab. Select the Reasoning model beside the button. Review checks the saved draft
+against its exact explanation evidence input for correlation, duration, root-cause,
+HTTP-error/timeout and coverage claims. It returns `ACCEPTED`, `CORRECTED` or
+`INCONCLUSIVE`, with cited issues and an assessment. AI review is provisional;
+it does not establish truth or approve remediation execution.
+
+Review never runs automatically. Main explanation generation still performs
+schema/citation validation automatically and includes current application status
+for new request snapshots. Invalid current-status output becomes `UNKNOWN` without
+discarding a separately valid assessment. Configuration, readiness and historical
+evidence alone cannot establish ongoing impact or recovery.
+
+`LH_LLM_REASONING_TIMEOUT_SECONDS` bounds generation and each retry/regeneration.
+`LH_LLM_REASONING_REVIEW_TIMEOUT_SECONDS=300` gives each explicitly requested review
+its own budget, independent of generation. Review uses the API's current reasoning
+context/output settings. Its draft plus complete supplied evidence must fit;
+otherwise it is `SKIPPED`, with no silent evidence removal. Failed/skipped/stopped
+review retains the completed explanation. No collectors, RAG searches or raw-log
+correlation calls run, and review consumes no investigation model turns.
+
+Each review is retained as a separate **Conclusion review** invocation in Timeline
+and LLM Usage. Expand its details under the original explanation attempt to inspect
+the draft, outcome, issues, coverage, usage and errors. Reviews do not increment the
+explanation generation attempt count. Original generation results remain in history.
+Older explanations lacking an exact saved review basis must be regenerated once;
+old requests without a saved review prompt require a new RCA request. Concurrent
+review/regeneration is blocked. **Stop RCA** can stop an active review from RCA Chat.
+Restart the API after changing timeout settings.
+
+**Stop RCA:** while a request is active in RCA Chat, click **Stop RCA** beside its live investigation header to stop that request on the server. This also works after reconnecting in the same browser tab and while a collector awaits confirmation. Saved evidence, completed collector results and audit history remain available. The server records **Stopped by user**, prevents further workflow steps and cancels its wait for RCA model calls, including correlation, explanation and conclusion review. Late responses cannot reopen the request or overwrite the stopped response. An already-started collector may finish and save its result; Stop does not undo that execution. Provider-side inference may briefly continue after network cancellation, so immediate GPU release is not guaranteed. Stop is owner-scoped and idempotent; stopping an already-completed request preserves its existing result. Start a new request to investigate again.
+
+**Current application check enforcement:** new investigation requests snapshot an enforcement version and first ask the Investigation model to record whether the latest question requires current application outcomes. Current-status and remediation requests require the check; historical-only questions can be declared `not_required` with a reason. This is an AI interpretation of the request, recorded for audit, not keyword-based intent detection. The initial checkpoint uses an existing model turn and can add latency; it does not run a collector or increase mode limits.
+
+A required checkpoint starts `pending`. The model discovers an eligible collector, runs a recent application-outcome query and records `attempted` with exact collector call IDs from the saved outcome ledger. The server checks that these identify actual completed/failed runs in this request, excludes known metadata/infrastructure queries, and rejects historical query bounds and offset/@ modifiers for this separate current check. AI still judges whether the queried measurements represent application outcomes and relevant services. A failed run counts as an attempt, never proof of ongoing impact or recovery. Readiness, scrape success, configuration and discovery alone do not satisfy the checkpoint.
+
+While a required current application check is pending, new RCA requests
+include saved workflow guidance for metric discovery, metric inspection,
+application-outcome collection and checkpoint recording. Each model input
+includes a server-calculated recent UTC window and a bounded summary of
+successful discovery results and qualifying collector call IDs.
+
+The model still chooses collectors and metrics, composes queries and
+interprets outcomes. This guidance does not execute collectors or update
+the checkpoint automatically. A failed application-outcome run can count
+as an attempt, but cannot establish ongoing impact or recovery. Discovery
+and infrastructure metadata alone do not satisfy the check.
+
+RCA History's LLM Usage context-preparation details record
+current_outcome_workflow, including the suggested next step and recent
+window. Older request snapshots retain their original guidance.
+
+**Prometheus argument recovery:** new RCA requests save focused recovery
+guidance for rejected built-in Prometheus requests. Rejection feedback
+identifies the operation, error category, required/forbidden fields and,
+when applicable, a suggested recent UTC window. Repeated errors are counted
+by collector, operation and category; changing timestamps does not reset them.
+
+The model receives focused guidance on subsequent turns. The server does
+not rewrite arguments or grant extra calls. Guidance for the affected
+collector clears after successful execution. Original rejection details
+remain in RCA History; LLM Usage context-preparation details also expose
+prometheus_argument_recovery when active.
+
+**Rejected-request history compaction:** when an investigation prompt exceeds
+its input budget, LogHawk can replace older complete batches of rejected
+collector requests with a bounded count by collector and rejection category.
+The newest fully rejected batch remains intact. Mixed-outcome batches,
+successful collector evidence and discovery contracts are preserved by this
+compaction step.
+
+Only the prepared model input changes. Original request messages, rejected
+arguments, audit events and duplicate-execution fingerprints remain saved.
+Requests without the recorded model-call-to-audit mapping are not compacted.
+LLM Usage records rejected_history_compaction; prepared-input details retain
+the exact summary supplied to the model.
+
+**Current-query focus.** New requests temporarily withhold additional model-selected raw-log analysis after successful current metric discovery while the required application checkpoint remains pending. The initial automatic historical correlation is retained. The model should inspect an application metric, discover an eligible query-collector contract, collect recent outcomes and record the actual execution's call ID. A recent application-outcome query does not require current raw-log attachments. A supported skip or partial finalization remains available when genuinely blocked; query execution, approvals and validation are unchanged. Raw-log actions become available again when the checkpoint is attempted or validly skipped, subject to the remaining budgets. LLM Usage context-preparation metadata records `current_query_focus` with the focus state, suggested workflow step and supporting metric-discovery call IDs. Older snapshots without this policy retain their original scheduling.
+
+**Raw-log continuation recovery.** New requests return structured feedback when a known continuation is combined with extra fields. For example, `required_arguments: {"continuation":"C2"}` means send only that object; the saved continuation already specifies the selection and window. The rejection lists the forbidden extra fields, `same_error_count` and whether the mistake repeats. Stronger feedback is returned on repetition. Unknown continuations are not suggested as valid, and the server does not repair or execute rejected arguments. RCA History retains the rejected arguments and recovery feedback; the model receives that same feedback. This recovery is used when raw-log actions are available, not to bypass an active current-query focus.
+
+**Query handoff after metric inspection.** Once a suitable application metric's type and labels have been inspected, investigation guidance directs the model to discover the exact query-collector contract and collect recent outcomes. It should repeat metric discovery only to resolve a specific missing detail. Raw-log correlation reads attached saved records; selecting today's window cannot fetch current logs from historical attachments. Independent historical correlation remains available and does not complete the current application check.
+
+**Older tool reasoning under context pressure.** When a loop prompt exceeds its input budget, LogHawk can remove older assistant `reasoning_content` from the prepared input copy before reducing evidence detail. This applies only to complete tool-call batches with unique call IDs, matching tool replies and recorded terminal audit events. Batches without the required audit mapping are retained. The newest tool-call batch, visible assistant text, exact tool requests, tool replies and active argument-recovery feedback are preserved by this step. Existing rejection and discovery compaction may independently reduce their respective history views. Original request messages and audit records remain unchanged. RCA History's LLM Usage context-preparation metadata records `reasoning_history_compaction`, including `compacted_batches` and `removed_reasoning_chars`. This reduces repeated reasoning; it does not guarantee that every investigation fits its context budget.
+
+**Current-check skip validation.** New investigation requests validate a `no_eligible_collector` checkpoint against saved collector-discovery audit results. Discovering metric names alone does not show that query collectors are unavailable. A returned eligible `prometheus-query` or `prometheus-query-range` contract contradicts that skip reason. An incomplete, paginated or oversized-schema lookup cannot establish absence.
+
+For the built-in Prometheus path, both exact query-collector lookups must explicitly report `UNAVAILABLE` with recorded reasons. This establishes only that checked path; availability of other collectors remains unestablished. Alternatively, a complete unfiltered catalog lookup returning no eligible collectors supports catalog-wide absence. The server records the supporting discovery IDs and bounded availability reasons in `skip_evidence`, visible in RCA History's checkpoint arguments. Rejected checkpoints leave the current check pending; they do not run a collector or grant extra calls. The model must explain the actual blocker rather than repeat the skip category. Missing input must name what is genuinely missing; if capacity runs out first, current impact stays `UNKNOWN` with the unfinished step recorded. Older saved request snapshots retain their original skip-validation behaviour.
+
+When collection is blocked, the model must record a specific `skipped` reason: no eligible collector after discovery, missing input, execution denied after recorded cancellation, or exhausted request capacity. An unfinished checkpoint receives at most one focused finish correction when useful budget remains. Normal, time-budget and error finalization preserve unfinished/skipped checks as an explicit partial-investigation gap; they cannot silently mark the check completed. Valid assessment content is retained. A required check cannot be downgraded to historical-only within that request. Older saved requests retain their original behaviour.
+
+RCA Chat's live timeline and RCA History label these audit events **Current application check**.
+Their headings show the checkpoint state instead of treating a successful audit
+write as successful evidence collection:
+
+| Saved checkpoint | Display | Meaning |
+| --- | --- | --- |
+| `pending` | Awaiting collection | The requirement was saved; application-outcome collection has not yet been confirmed. |
+| `attempted` | Collection attempted | A qualifying collector attempt was recorded, including possible failure; interpret its actual outcome. |
+| `skipped` | Collection skipped | Collection was skipped with a supported reason; current impact remains unverified. |
+| `not_required` | Not required | The request was classified as not requiring a current application check. |
+| Unfinished/skipped at finalization (`PARTIAL` audit event) | Current impact unverified | Finalization retained the checkpoint gap. |
+
+Details retain **Audit event: COMPLETED — checkpoint saved.** when the checkpoint
+write succeeded. This is separate from collection state and does not establish
+application health or recovery. Rejected updates remain **REJECTED** and do not
+adopt the proposed checkpoint state. Older records without a recognized state
+show **Checkpoint recorded**. This presentation does not change saved audit
+statuses, collector scheduling, model turns or time budgets.
+
+ In History's **Evidence & Inputs** tab, expand the event to inspect the requirement, reason, recorded collector IDs or skip details. These checkpoint events do not count as collector executions, and current application status is interpreted in the main explanation and validated independently of its assessment. Optional review can reassess the same saved observations.
+
+**Independent historical raw-log analysis and current-impact checks:** new requests
+capture `raw_correlation_scheduling_version=2`. Eligible attached raw-log analysis
+can run automatically before the first investigation planning call, independently
+of whether the current checkpoint is unclassified, pending, attempted or skipped.
+A pending live check no longer blocks historical analysis of saved raw records.
+After checkpoint classification, the model can request further eligible raw-log
+analysis or continuations while the current check remains pending. These calls
+run sequentially and retain the existing source/window eligibility, duplicate
+protection, correlation allowances, shared correlation time budget, overall
+investigation budget and finalization reserve. No new allowance or parallel model
+execution is introduced.
+
+The current-impact requirement remains separate. Discovery, recent application
+outcome collection and checkpoint updates remain available; RAG and historical
+infrastructure collection stay deferred while a required current check is pending.
+Pre-execution validation still rejects historical or clearly infrastructure-only
+queries for that live objective. Historical log correlation cannot mark a live
+check attempted or establish ongoing impact/recovery. A qualifying current
+collector run must still be recorded as attempted, or a genuinely blocked check
+explicitly skipped with a supported reason. Finalization retains unresolved
+current impact as an explicit gap.
+
+If raw-log sources exist but finalization prevents initial analysis from starting,
+RCA History retains a **SKIPPED** raw-log report with the scheduling reason. This
+report does not consume a raw-log model call or pretend that records were selected
+or examined. If an analysis already produced a report, its own coverage/failure
+information is retained rather than adding a duplicate skip report. No raw-log
+step is added when the snapshot has no `raw-logs` sources. Older saved requests
+without the new scheduling version retain their captured ordering and prompts.
+Restart the API and start a New Chat to use the independent scheduling policy.
+
+**Prometheus discovery Version 3:** `scoped_metric_names` discovers names using exact observed `label_filters`, without requiring a guessed metric-name prefix. Repeated values for one label are OR alternatives; different label groups use AND. Values are literals, not user-written regex, and identical pairs are deduplicated. At most six input pairs remain allowed. At least one label group must contain only nonempty values; filters cannot override `__name__`. Use returned names and `metric_details` before building application queries. Empty or truncated results establish only a scoped discovery gap, not zero errors, recovery or coverage for every requested service. The Version 1/2 sources remain; the active manifest and registry use Version 3. The registry preserves administrator approval, enablement and execution policy during synchronization. After restarting the API, start a new request and verify Version 3 under Tasks & Collectors. Saved Version 2 results remain available; pending Version 2 requests must rediscover the installed version. Discovery retains bounded responses, coverage counts, HTTP diagnostics and execution-request accounting.
+
+**RCA-to-remediation basis:** new remediation snapshots freeze a structured
+`remediation_basis` containing the selected request/attempt, that exact attempt's
+review outcome, incident-reported services and time windows, reviewed assessment
+when available, representative correlation chains, coverage and unresolved questions.
+Selecting no explanation does not silently select the latest review. A missing,
+failed or skipped review remains explicit. Existing snapshots can be projected
+conservatively without changing their stored contents or hashes.
+
+The planner receives complete chain/supporting-record packets before supplementary
+individual evidence previews. Packets that do not fit are omitted as a whole and
+counted in `omitted_correlation_chains`; header omissions are separately counted.
+The full frozen inventory remains accessible through saved-evidence reads. These
+packets are AI interpretations, not independent observations or proof of causation.
+
+Plans retain partial/inconclusive/unreviewed RCA limitations and required current
+checks. Current impact stays UNKNOWN unless separately established by an appropriate
+observation; planning performs no live checks. Server validation requires primary
+saved observations for an action, records previous-state capture gaps, and preserves
+existing precondition, rollback and verification requirements. Source uncertainty and
+unknown current-state checks appear as missing evidence/blockers; the plan remains
+NEEDS_INPUT where these gaps remain. Human edits pass through the same validation.
+AI review, READY_FOR_REVIEW, or a proposed collector verification does not authorize
+or prove execution/recovery. No extra model call, collector run, database migration
+or remediation execution capability is added by this handoff.
+
+**Historical findings versus current impact:** when a user asks whether an issue
+is still happening or requests remediation, the investigation model is guided to
+collect recent application logs or request/error metrics within its normal tool
+budgets. Current server UTC time is supplied for each investigation turn. Historical
+incident dates/evidence windows stay unchanged; historical-only work does not
+require live collection. Collector discovery alone supplies no current observation.
+
+New request snapshots store a current-status policy (format 1, five-minute lookback
+before capture). The existing conclusion-review call additionally returns:
+
+- `ONGOING`: recent application failures, explicitly dated `as_of`.
+- `RECOVERY_OBSERVED`: recent successful request processing with sufficient traffic
+  and coverage for affected services, explicitly dated `as_of`.
+- `UNKNOWN`: no usable current observations, inconclusive outcomes, failed
+  collection, exhausted budgets, or skipped/failed conclusion review.
+
+Validation checks supplied citations and candidate observation timestamps from the
+exact model view. Collector completion time is not an application-event timestamp.
+Known pod/configuration/discovery collectors and infrastructure-health PromQL are
+excluded as sole application-outcome candidates. AI still judges outcome meaning,
+traffic sufficiency and service scope; validation does not certify that judgment.
+A conclusive `as_of` must equal the latest shown observation among cited candidates.
+No traffic, empty query results, readiness, `up`, fault expiry, configuration and
+Stage C's last anomaly timestamp alone establish neither recovery nor ongoing
+impact. Results are dated observations, not continuous monitoring; conditions may
+change during a long investigation. Old snapshots without the policy retain their
+review format and current impact remains UNKNOWN. Start a new request to use it.
+
+The rendered explanation and selected remediation basis retain current status,
+as-of time and citations. A saved status is not fresh execution verification:
+current configuration/impact preconditions must still be checked before changes.
+Existing Prometheus query collectors can retrieve application metrics when those
+metrics are scraped and accessible. If no eligible collector can retrieve outcomes,
+report UNKNOWN and recommend attaching recent evidence classified as Raw logs.
+This change adds no new collector, model call or execution capability.
+
+**Raw-log budgets and history:** `LH_LLM_TOOL_MAX_RAW_CORRELATION_CALLS=4` is the administrator ceiling across all raw-log model calls in one request; mode defaults are Quality 4, Balanced 2 and Performance 1. These calls do not consume collector discovery/execution allowances or investigation model turns. `LH_LLM_RAWLOG_CORRELATION_TIMEOUT_SECONDS=1800` in the example below is one shared active-time budget for raw-log preparation and analysis across all batches, not 1800 seconds per batch (code default: 600). Each model call is also capped by the remaining investigation working time after protecting the finalization reserve, and by `LH_LLM_TOOL_MODEL_CALL_TIMEOUT_SECONDS`. Human confirmation waits do not replenish or consume the separate raw-log budget. Raw-log input/output sizes use `LH_LLM_RAWLOG_CORRELATION_CONTEXT_LENGTH` and `LH_LLM_RAWLOG_CORRELATION_MAX_TOKENS`. The final explanation retains its separate reasoning model, context/output settings and `LH_LLM_REASONING_TIMEOUT_SECONDS`. The former `LH_LLM_RAW_CORRELATION_TIMEOUT_SECONDS` environment variable is no longer read; rename it to the new spelling.
 
 **Model routing:** below Investigation mode, RCA Chat places **Investigation model**, **Reasoning model**, and **Raw-log correlation model** side by side; they stack on small screens. A non-empty `LH_LLM_RAWLOG_CORRELATION_MODEL_LIST` supplies the correlation choices and defaults to its first entry. An empty list uses `LH_LLM_RAWLOG_CORRELATION_MODEL`. The chosen model and correlation budgets are saved with each request and retained across confirmation and reconnection. Existing pending requests keep their saved settings and remaining budget. Changing the correlation model affects new requests; explanation regeneration reuses the saved correlation reports.
 
 Live progress shows the raw-log phase and call counter. Live activity and RCA History Timeline group a correlation operation and its explicitly linked model invocation into one expandable entry. Expand it for the model, timing, timeout, prepared-input coverage and any error. Older runs use their recorded evidence-view links; unmatched invocations remain visible. LLM Usage continues to show every individual invocation. RCA History retains the model invocation, exact prepared input, coverage, validated citations, supporting events and errors. A validated citation establishes that a supplied saved record exists, not that the AI's interpretation is correct. Failure or incomplete coverage is retained for the broader assessment. **Retry / Regenerate AI Explanation reuses saved correlation reports; it does not rerun raw-log analysis.** Start a new RCA request to analyze a changed evidence selection or obtain new correlation results. Restart the API and Temporal worker after deploying these changes; rerun the pipeline with the new versions and import its output to obtain explicit evidence windows. Existing saved requests and source files are unchanged.
 
 **Limits and confirmations:** server configuration sets administrator ceilings. `LH_LLM_TOOL_MAX_MODEL_TURNS` defaults to 15. Discovery and execution-request defaults remain 5; the configuration example below uses 10 for each. `LH_LLM_TOOL_MAX_RAG_SEARCHES` defaults to 5 and separately limits RAG searches. Rejected discovery requests consume their allowance. A collector execution request consumes its allowance after its ID, version and arguments are validated and it passes duplicate detection. Failed or cancelled accepted requests count once; confirmation does not count again. Pre-execution validation and duplicate rejections remain in RCA History without consuming the execution allowance. There is no separate collector-execution setting. RAG searches permit at most one search per model turn and do not consume collector discovery or execution allowances. An identical RAG query and limit is not repeated within the request.
+
+**Discovery recovery:** searching an exact installed built-in collector name returns
+that collector or explicit availability reasons, such as disabled/unapproved state,
+an ineligible execution policy, or registration mismatch. It does not substitute
+loosely related collectors. Availability is separate from pagination and oversized
+contracts: an eligible collector may still need a different page or more context.
+
+If the model repeats the same validated discovery query, limit and offset, LogHawk
+restores its complete saved contracts instead of returning only a cache pointer.
+Discovery is then temporarily removed from offered actions until an accepted
+collector execution, valid new RAG/raw-analysis work or checkpoint status changes. Valid
+execution and supported checkpoint/finalization actions remain subject to existing
+policy, current-check requirements and budgets. The model must not perform extra
+work merely to unlock discovery. Repeated discovery still consumes its existing
+request allowance; no extra model turns or automatic executions are granted.
+Older pending requests with an incomplete cached reply refresh that lookup before
+recovery. Prepared-input details in RCA History record
+`discovery_recovery_active` and the prior tool-call ID when recovery applies.
+The recovery instructions live in
+`src/loghawk/prompts/collector_tools/discovery_recovery.txt`.
 
 **Investigation modes:** select a mode above RCA Chat before submitting. The default is controlled by `LH_RCA_DEFAULT_MODE` and is Balanced if unset. The server resolves and saves its effective limits with the request, and RCA History shows the saved mode and limits.
 
@@ -2260,7 +2584,40 @@ Pending confirmation saves the conversation, evidence references, remaining proc
 
 **Final assessment:** the Investigation model's validated **finish_investigation** result is retained as a provisional assessment. The selected Reasoning model then reviews the saved evidence and produces the final validated assessment. This adds one model call after the investigation loop; if it fails, the provisional assessment remains saved and can be retried without rerunning collectors or RAG searches. Prompts target a concise assessment of roughly 500-700 tokens with primary evidence references, while retaining uncertainty, stop reasons and coverage caveats. Response shape and all evidence labels are validated before exact duplicate labels are removed. The limit of ten references per claim applies to distinct labels; an assessment with too many distinct references is rejected without discarding them.
 
-**Timeout and turn limits:** `LH_LLM_TOOL_MODEL_CALL_TIMEOUT_SECONDS` limits one model call in the investigation loop. Its effective limit is the smaller of that value and the time remaining in `LH_LLM_TOOL_TIMEOUT_SECONDS`. The overall setting bounds active server-side investigation processing across model and tool work; it excludes time spent waiting for human confirmation. `LH_LLM_REASONING_TIMEOUT_SECONDS` is a separate budget for the Reasoning model final assessment and each retry. Explanation retries use saved evidence and do not rerun collectors or RAG searches. `LH_LLM_TOOL_MAX_MODEL_TURNS=15` is a count limit, including narration-correction turns; it is not a timeout. The investigation may stop earlier, and the first applicable time or turn limit reached ends the loop. Timeouts and exhausted limits retain collected evidence and report a partial investigation; longer limits allow longer waits but do not make model generation faster.
+**Finalization reserve:** `LH_LLM_TOOL_FINALIZATION_RESERVE_SECONDS=300` requests
+five minutes from the existing investigation budget for a final assessment. The
+effective reserve is `min(configured reserve, overall investigation budget × 0.25)`.
+The 25% cap keeps short requests from reserving their entire budget. A 5,400-second
+investigation therefore reserves 300 seconds; a 300-second investigation reserves
+75 seconds. The effective value is saved with new requests and retained across
+confirmation pauses. This is reserved active processing time, not extra time or
+another model-turn allowance.
+
+Ordinary investigation model calls use:
+
+```text
+min(model-call timeout, remaining investigation time − effective reserve)
+```
+
+For example, with 3,516 seconds remaining, a 300-second reserve and a 3,600-second
+model-call limit, another ordinary call can receive up to 3,216 seconds. The loop
+no longer switches to finalization merely because a long model-call timeout made
+the previous proportional threshold large. Raw-log model calls also protect the
+reserve and retain their own shared correlation budget. Finish-only and structured
+final-assessment calls may use the reserve; the final Reasoning explanation still
+has its separate timeout.
+
+When working time reaches the reserve, including during model-input preparation,
+the server finalizes from saved evidence within remaining time and turn limits.
+If an ordinary call fails at that boundary, it can use a remaining turn to finalize
+rather than immediately abandoning assessment. Stop RCA remains effective. The
+Timeline and saved invocation input show the finalization reason, remaining time
+and reserved seconds. This does not make inference faster or guarantee valid tool
+calls or a completed final assessment. Collection, preparation or provider overruns
+can reduce the time actually available for finalization. Restart the API and use
+a new chat after changing this setting.
+
+**Timeout and turn limits:** `LH_LLM_TOOL_MODEL_CALL_TIMEOUT_SECONDS` limits one model call in the investigation loop. For ordinary investigation model calls, its effective limit is the smaller of that value and the working time remaining after subtracting the saved finalization reserve from `LH_LLM_TOOL_TIMEOUT_SECONDS`. Finish-only and structured final-assessment calls may use the reserve, while still respecting the overall deadline and model-call cap. The overall setting bounds active server-side investigation processing across model and tool work; it excludes time spent waiting for human confirmation. `LH_LLM_REASONING_TIMEOUT_SECONDS` is a separate budget for the Reasoning model final assessment and each retry. Explanation retries use saved evidence and do not rerun collectors or RAG searches. `LH_LLM_TOOL_MAX_MODEL_TURNS=15` is a count limit, including narration-correction turns; it is not a timeout. The investigation may stop earlier, and the first applicable time or turn limit reached ends the loop. Timeouts and exhausted limits retain collected evidence and report a partial investigation; longer limits allow longer waits but do not make model generation faster.
 
 **Why an RCA input may show 1,500 characters:** there is no environment variable set to 1,500. `LH_LLM_TOOL_MAX_RESULT_CHARS=6000` is the starting character ceiling per model tool result. Prompt preparation estimates the complete input and fits it within the available token budget, bounded by `LH_LLM_TOOL_CONTEXT_LENGTH - LH_LLM_TOOL_MAX_TOKENS` and the current request budget. It drops older chat turns first, then reduces model-facing evidence limits. The investigation snapshot builder also allocates at most `min(1500, remaining character space / included sources)` characters to each attached collector-evidence source. That 1,500-character value is an internal per-source allocation cap, not an environment setting; the actual allocation can be smaller. RCA History records the effective model-input limits.
 
@@ -2418,12 +2775,48 @@ the server validates the request and executes it through deterministic code.
 | `prometheus-query-range` | Historical PromQL query for an explicit incident interval |
 | `prometheus-discover` | Bounded metric-name, type and label discovery before constructing PromQL |
 | `kubernetes-pods` | Pod names and status within a namespace |
+| `kubernetes-deployment-config` | Current deployment identity, images, replica counts and explicitly requested environment variables |
 | `jira-issue-search` | Read-only Jira issue search using JQL |
 
+`kubernetes-deployment-config` reads one deployment using the existing Kubernetes
+credentials (`LH_TOOLS_KUBERNETES_KUBECONFIG`, in-cluster configuration, or the
+default kubeconfig). Its identity needs `get` permission on deployments in the
+requested namespace. It makes no cluster changes and defaults to AI-assisted
+execution confirmation. No additional dependency or environment variable is required.
+
+Supply `namespace`, `deployment`, and `environment_names` (at most 20 explicit
+names; an empty list requests deployment metadata only). For the sustained demo:
+
+```json
+{"namespace":"loghawk-demo","deployment":"payment-service","environment_names":["DEMO_PERSISTENT_FAULT_MODE","DEMO_PERSISTENT_FAULT_UNTIL_UTC","DEMO_PERSISTENT_FAULT_SCENARIO"]}
+```
+
+The output records UTC collection time, deployment UID/resource version/generation,
+replica counts, regular-container images, and requested literal environment values.
+Secret/ConfigMap references are reported without fetching their contents. A name
+absent from explicit `env` entries may still be supplied through `envFrom` or image
+defaults. Values describe the deployment template, not verified process state.
+Output includes at most 20 regular containers, 20 `envFrom` references per container,
+and 4,096 characters per literal value, with explicit omission counts. The Kubernetes
+API request timeout is 20 seconds. Saved results follow the request's existing
+redaction and audit settings; literal values can contain sensitive information.
+Current configuration does not establish historical configuration or recovery,
+and replica counts do not establish successful application requests.
+
 Built-in collectors appear in **Built-in Collectors**, separately from
-user-created Collector Tasks. Their initial registration is approved and
-enabled with Manual policy. An Administrator or Power User must select an
-AI-eligible policy before AI can discover them.
+user-created Collector Tasks. Initial approval, enablement and execution policy
+come from the packaged manifest; existing saved policy choices are preserved.
+When built-in tasks are listed or resolved, registration synchronizes the installed
+manifest's version, argument schema, display name and description with existing
+entries of the same task kind and artifact type. Saved approval, enablement and
+execution policy are preserved, including disabled settings. Unchanged entries
+are not rewritten. A task-kind or artifact-type mismatch remains blocked rather
+than being automatically converted. This prevents an older registered version
+from hiding an updated built-in collector from AI discovery. Restart the API after
+installing updated built-in definitions; synchronization occurs on the next
+built-in task listing or lookup and does not run a collector.
+An Administrator or Power User can manage these settings. AI discovery requires
+an approved, enabled collector with an AI-eligible execution policy.
 
 For custom collectors, save an argument schema and approve and enable the
 latest saved version. If the latest version is ineligible, AI discovery does
@@ -2467,6 +2860,43 @@ credentials from `.env_tools`, with no model-supplied URL or arbitrary
 PromQL. The default window is the preceding hour; historical discovery
 requires both timezone-aware timestamps and permits up to 24 hours.
 The result limit defaults to 5 and permits up to 20.
+
+**Discovery label filters (Version 3):** `scoped_metric_names` and `metric_details`
+use **OR within one label** and **AND between different labels**. For example:
+
+```json
+{"label_filters":[{"label":"namespace","value":"loghawk-demo"},{"label":"service","value":"order-service"},{"label":"service","value":"payment-service"}]}
+```
+
+This selects the observed namespace AND either service. The collector builds
+`{namespace="loghawk-demo",service=~"(order-service|payment-service)"}` and
+escapes each supplied value as a literal. Do not place regex in a value field.
+Multiple alternative groups are independent; they do not describe paired tuples.
+The original six-pair limit remains, and identical pairs are deduplicated before
+execution fingerprinting. Reordered or repeated identical pairs cannot request
+the same normalized scope again. Version 2 still rejects repeated label names.
+
+Audit evidence includes the generated selector, normalized label groups and
+matching semantics. Returned metric names describe the union and do not prove
+that every requested service has retained samples. Normal response limits,
+coverage counts and omissions still apply. A scope that passes validation can
+return no matching metrics; application log fields are only candidate labels.
+The API rejects invalid arguments before execution; standalone validation does
+so before sending a Prometheus request.
+
+**Recent versus historical discovery:** while a required current-application
+checkpoint is pending, supply explicit recent UTC bounds. Do not reuse the
+historical incident dates or round the end time into the future. A rejected time
+scope identifies the invalid/missing field, the server's allowed UTC interval,
+and a suggested recent start/end pair. The interval follows the existing policy:
+its lower bound is request capture time minus the saved lookback (normally five
+minutes), and its upper bound is the server's validation time. The suggested
+window uses up to the most recent five minutes within those bounds. These are
+validation-time examples, not saved incident dates or proof of current impact.
+Correct the arguments within existing budgets, or record a supported skip when
+genuinely blocked. Historical collection resumes after the current checkpoint
+is attempted or explicitly skipped. Argument correction does not automatically
+retry a collector or change the incident's time range.
 
 **Discovery metadata does not prove historical sample coverage.** Prometheus
 series/label endpoints may include series without samples inside the requested
@@ -2627,11 +3057,13 @@ Configure these values in `.env` on the API server:
 | `LH_LLM_RAWLOG_CORRELATION_TIMEOUT_SECONDS` | Shared active-time budget across raw-log preparation and model calls; also bounded by the investigation deadline and per-call cap | `600` |
 | `LH_LLM_TOOL_MODEL_CALL_TIMEOUT_SECONDS` | Maximum time for one investigation model call; the effective cap can be shorter if less overall time remains | `180` |
 | `LH_LLM_TOOL_TIMEOUT_SECONDS` | Overall active investigation processing budget across model and tool work; excludes human confirmation wait | `300` |
+| `LH_LLM_TOOL_FINALIZATION_RESERVE_SECONDS` | Requested time reserved for the structured final assessment; effective reserve is capped at 25% of the overall budget | `300` |
 | `LH_LLM_REASONING_MODEL` | Default Reasoning model; falls back to `LH_LLM_TOOL_MODEL` when unset and the list is empty | `LH_LLM_TOOL_MODEL` |
 | `LH_LLM_REASONING_MODEL_LIST` | Optional comma-separated Reasoning model choices; RCA Chat defaults to the first listed model | Empty (uses `LH_LLM_REASONING_MODEL`) |
 | `LH_LLM_REASONING_CONTEXT_LENGTH` | Combined input and reserved output token capacity per final assessment or explanation call; subtract `LH_LLM_REASONING_MAX_TOKENS` for the maximum input budget | `LH_LLM_TOOL_CONTEXT_LENGTH` |
 | `LH_LLM_REASONING_MAX_TOKENS` | Maximum answer tokens per final assessment or explanation call; this space is reserved from its context before input preparation | `LH_LLM_TOOL_MAX_TOKENS` |
 | `LH_LLM_REASONING_TIMEOUT_SECONDS` | Separate budget for the final assessment or explanation attempt and each retry; retries use saved evidence | `300` |
+| `LH_LLM_REASONING_REVIEW_TIMEOUT_SECONDS` | Independent budget for one explicitly requested conclusion/evidence review; no collection | `300` |
 | `LH_LLM_TOOL_MAX_RESULT_CHARS` | Starting character ceiling per model tool result; prompt preparation may lower the effective limit | `6000` |
 
 Example slow local Ollama overrides (these are not the code defaults):
@@ -2656,11 +3088,13 @@ LH_LLM_RAWLOG_CORRELATION_MAX_TOKENS=4096
 LH_LLM_RAWLOG_CORRELATION_TIMEOUT_SECONDS=1800
 LH_LLM_TOOL_MODEL_CALL_TIMEOUT_SECONDS=600
 LH_LLM_TOOL_TIMEOUT_SECONDS=3000
+LH_LLM_TOOL_FINALIZATION_RESERVE_SECONDS=300
 LH_LLM_REASONING_MODEL=qwen3:4b-instruct
 LH_LLM_REASONING_MODEL_LIST=qwen3:4b-instruct,bonsai-2:9b
 LH_LLM_REASONING_CONTEXT_LENGTH=10240
 LH_LLM_REASONING_MAX_TOKENS=2048
 LH_LLM_REASONING_TIMEOUT_SECONDS=3000
+LH_LLM_REASONING_REVIEW_TIMEOUT_SECONDS=300
 LH_LLM_TOOL_MAX_RESULT_CHARS=6000
 ```
 

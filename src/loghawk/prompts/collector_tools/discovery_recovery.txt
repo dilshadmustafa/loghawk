@@ -1,0 +1,13 @@
+This discovery request repeats a saved lookup. Its contracts and
+availability information have been restored.
+
+Use an eligible returned contract to resolve a specific evidence gap.
+Discovery is temporarily unavailable until another useful action occurs.
+Available actions and remaining request budgets still apply. Do not repeat
+execution or analysis merely to unlock discovery. A checkpoint reason edit
+without a status change does not release this restriction.
+
+If collection is blocked, record the supported checkpoint limitation
+when applicable, then finish with the available evidence and clear gaps.
+Do not invent collector IDs, arguments or execution outcomes. An unavailable
+collector does not establish that metrics or application data are absent.

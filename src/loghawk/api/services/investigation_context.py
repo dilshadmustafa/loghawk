@@ -4,6 +4,7 @@ import re
 from datetime import datetime
 from uuid import uuid4
 from loghawk.api.services import investigation_store as store, investigation_assessment as assessment
+from loghawk.api.services import investigation_current_status as current_status
 from loghawk.database.database_layer import connect
 from loghawk.database.timestamps import normalize_incident_evidence_window, normalize_utc_interval, utc_now
 from loghawk.prompts.loader import prompt_snapshot
@@ -19,7 +20,28 @@ def capture(key,userid,request_id,question,redact,conversation=None):
                      prompt_snapshot("investigation/evidence_explanation.txt"),
                      prompt_snapshot("investigation/evidence_driven_loop.txt"),
                      prompt_snapshot("investigation/explanation_guardrails.txt")],
-                 "raw_correlation_prompt": prompt_snapshot("investigation/raw_log_correlation.txt")}
+                 "raw_correlation_prompt": prompt_snapshot("investigation/raw_log_correlation.txt"),
+                 "current_outcome_workflow_prompt": prompt_snapshot(
+                     "collector_tools/current_outcome_workflow.txt"),
+                 "prometheus_argument_recovery_prompt": prompt_snapshot(
+                     "collector_tools/prometheus_argument_recovery.txt"),
+                 "raw_correlation_format_version": 4,
+                 "raw_correlation_continuation_policy_version": 1,
+                 "raw_correlation_interpretation_policy_version": 1,
+                 "raw_correlation_correction_prompt": prompt_snapshot(
+                     "investigation/raw_log_correction.txt"),
+                 "raw_correlation_correction_policy": {
+                     "version": 1, "max_calls_per_batch": 1},
+                 "raw_correlation_scheduling_version": 2,
+                 "explanation_format_version": 2,
+                 "conclusion_review_prompt": prompt_snapshot("investigation/conclusion_review.txt"),
+                 "current_status_policy": current_status.policy(),
+                 "current_check_enforcement_version": 2,
+                 "current_check_skip_validation_version": 1,
+                 "raw_continuation_recovery_version": 1,
+                 "current_query_focus_version": 1,
+                 "current_query_focus_prompt": prompt_snapshot(
+                     "collector_tools/current_query_focus.txt")}
         links=list(db.execute("SELECT source_id,selection_json FROM rca_investigation_evidence WHERE investigation_id=?",(key,)).fetchall())
         for row in db.execute("SELECT i.* FROM rca_incidents i JOIN rca_investigation_incidents l ON i.id=l.incident_id WHERE l.investigation_id=? AND i.deleted_at IS NULL ORDER BY i.id",(key,)).fetchall():
             incident = store.decoded(row)

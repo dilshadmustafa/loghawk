@@ -1,1 +1,16 @@
 Cite only E-labels present in the evidence supplied for this attempt. A prior assessment is provisional; correct it against the evidence. Distinguish omitted saved records from genuinely unavailable data. Do not use a record outside the incident interval as evidence about that interval. Normal observations and missing information are not automatically contradictions.
+
+Raw-log identifier validation checks references, selected identifier paths,
+exact values/types and timestamp ordering. It does not verify the model's
+service interpretation, causal explanation or free-text limitation claims.
+
+Treat correlation_limitations as reported statements, not automatically
+established missing evidence. In particular, do not repeat "no shared IDs
+exist" as a fact without checking the supplied original records.
+No validated chain means the stage produced no accepted chain; it does not
+prove that matching records are absent.
+
+Use server coverage counts for selection and omission limits. Distinguish
+unexamined records, rejected model output and genuinely unavailable evidence.
+When original records support a correction to an earlier interpretation,
+cite those records and explain the correction.

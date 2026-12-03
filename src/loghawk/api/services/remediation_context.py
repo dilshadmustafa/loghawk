@@ -10,6 +10,7 @@ import json
 import re
 
 from loghawk.api.services import collector_tool_store, investigation_store
+from loghawk.api.services import remediation_basis
 from loghawk.api.services.collector_evidence import bounded_json
 from loghawk.database.database_layer import connect
 from loghawk.database.timestamps import utc_now
@@ -237,6 +238,22 @@ def capture(investigation_id, request_id, attempt_id, user, redact_evidence=True
         },
         "redact_evidence": bool(redact_evidence),
     }
+    # Bind review only to the explicitly selected explanation attempt, never to
+    # the latest attempt or a review from another request.
+    reviews = [invocation for invocation in detail.get("invocations", [])
+               if attempt_id and invocation.get("stage") == "conclusion_review"
+               and invocation.get("explanation_attempt_id") == attempt_id]
+    selected_review = None
+    if reviews:
+        invocation = reviews[-1]
+        review = (invocation.get("settings") or {}).get("conclusion_review")
+        if isinstance(review, dict):
+            selected_review = {**deepcopy(review), "invocation_id": invocation["id"]}
+            if invocation.get("status") != "COMPLETED":
+                selected_review["status"] = "FAILED"
+    snapshot["selected_conclusion_review"] = selected_review
+    snapshot["remediation_basis"] = remediation_basis.build(snapshot, selected_review)
+    snapshot["schema_version"] = 2
     if redact_evidence:
         from loghawk.api.services.collector_tool_service import redact
         snapshot = redact(snapshot)
@@ -438,7 +455,39 @@ def prepare(snapshot, limit=6000):
     if len(_json(result)) > limit - 100:
         raise ValueError("Context budget cannot retain the source identity and evidence inventory.")
     remaining = limit - len(_json(result))
-    result["basis"] = _basis(snapshot, max(200, remaining // 2))
+    handoff = snapshot.get("remediation_basis") or remediation_basis.build(snapshot)
+    result["remediation_basis"] = remediation_basis.header(
+        handoff, max(300, min(1600, remaining // 2)), aliases)
+    remaining = limit - len(_json(result))
+    result["basis"] = _basis(snapshot, max(200, min(1000, remaining // 3)))
+    packets = remediation_basis.chain_packets(snapshot, handoff)
+    result["correlation_chains"] = []
+    result["omitted_correlation_chains"] = len(packets)
+    for packet in packets:
+        if not packet["complete"]:
+            continue
+        # Include the whole chain and original supporting payloads atomically.
+        candidate = {"report_reference": aliases.get(packet["report_reference"], "[unavailable]"),
+                     **_model_value(packet["chain"], aliases)}
+        seen = set(result["visible_evidence_labels"])
+        rows = [{"evidence_ref": aliases[item["evidence_ref"]], "label": item["label"],
+                 "kind": item["kind"], "provenance": deepcopy(item["provenance"]),
+                 "payload": deepcopy(item["payload"])}
+                for item in packet["records"] if aliases[item["evidence_ref"]] not in seen]
+        result["correlation_chains"].append(candidate)
+        result["evidence"].extend(rows)
+        result["visible_evidence_labels"].extend(row["evidence_ref"] for row in rows)
+        result["included_evidence_count"] += len(rows)
+        result["omitted_evidence_count"] -= len(rows)
+        result["omitted_correlation_chains"] -= 1
+        if len(_json(result)) > limit:
+            result["correlation_chains"].pop()
+            if rows:
+                del result["evidence"][-len(rows):]
+                del result["visible_evidence_labels"][-len(rows):]
+            result["included_evidence_count"] -= len(rows)
+            result["omitted_evidence_count"] += len(rows)
+            result["omitted_correlation_chains"] += 1
     # Prioritize cited records and correlation reports. Interleave the remaining
     # source groups so one large imported raw file cannot fill the whole view.
     cited = []
@@ -452,6 +501,7 @@ def prepare(snapshot, limit=6000):
         elif isinstance(value, list):
             for item in value:
                 collect(item)
+    collect(handoff.get("assessment"))
     collect(snapshot.get("provisional_assessment"))
     if selected:
         cited.extend(re.findall(r"\bE[1-9][0-9]*\b", selected.get("text", "")))
@@ -464,6 +514,8 @@ def prepare(snapshot, limit=6000):
     for index in range(max(map(len, groups.values()), default=0)):
         ordered.extend(group[index] for group in groups.values() if index < len(group))
     for alias in dict.fromkeys(ordered):
+        if alias in result["visible_evidence_labels"]:
+            continue
         remaining = limit - len(_json(result)) - len(alias) - 12
         allowance = min(1600, remaining)
         if allowance < 200:

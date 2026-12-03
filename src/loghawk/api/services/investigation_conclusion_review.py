@@ -1,0 +1,102 @@
+"""Pure preparation and validation for one evidence-bounded RCA draft review."""
+
+import json
+
+from loghawk.api.services import investigation_assessment as assessment
+from loghawk.api.services import investigation_current_status as current_status
+from loghawk.builtin_tasks.contracts import validate_arguments
+
+
+REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "outcome": {"type": "string", "enum": ["ACCEPTED", "CORRECTED", "INCONCLUSIVE"]},
+        "issues": {
+            "type": "array", "maxItems": 10,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string", "enum": [
+                        "correlation", "duration", "overgeneralization", "http_error_vs_timeout",
+                        "root_cause", "coverage", "citation", "other"]},
+                    "text": {"type": "string", "minLength": 1, "maxLength": 1000},
+                    "references": {"type": "array", "maxItems": 10,
+                                   "items": {"type": "string", "minLength": 2, "maxLength": 200}},
+                },
+                "required": ["category", "text", "references"], "additionalProperties": False,
+            },
+        },
+        "assessment": json.loads(json.dumps(assessment.ASSESSMENT_SCHEMA)),
+    },
+    "required": ["outcome", "issues", "assessment"], "additionalProperties": False,
+}
+
+
+def response_schema(status_version=0):
+    schema = json.loads(json.dumps(REVIEW_SCHEMA))
+    if status_version == 1:
+        schema["properties"]["current_status"] = current_status.CURRENT_STATUS_SCHEMA
+        schema["required"].append("current_status")
+    elif status_version != 0:
+        raise ValueError("Unsupported saved current-status format.")
+    return schema
+
+
+def prepare_messages(prompt, draft, aliases, evidence_messages, *, status_version=0, observations=None):
+    """Reuse the exact supplied evidence; never collect or silently drop records."""
+    if not isinstance(prompt, dict) or not isinstance(prompt.get("text"), str) or not prompt["text"].strip():
+        raise ValueError("This saved request has no conclusion-review prompt. Start a new RCA request to enable review.")
+    user_messages = [message for message in evidence_messages if message.get("role") == "user"]
+    if len(user_messages) != 1:
+        raise ValueError("The explanation's exact evidence payload is unavailable for review.")
+    payload = json.loads(user_messages[0]["content"])
+    # The generated draft replaces the earlier provisional assessment as the
+    # object under review; primary evidence and coverage remain unchanged.
+    payload.pop("prior_assessment", None)
+    data = {"draft": assessment.model_assessment(draft, aliases), "evidence_context": payload}
+    if status_version:
+        data["current_status_observations"] = observations
+    serialize = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return [{"role": "system", "content": prompt["text"] + "\nOutput JSON schema:\n" + serialize(response_schema(status_version))},
+            {"role": "user", "content": serialize(data)}]
+
+
+def validate_response(value, draft, aliases, references, *, status_version=0, observations=None):
+    """Validate shape and supplied citations; AI's semantic judgment is provisional."""
+    schema = response_schema(status_version)
+    status_value = None
+    if status_version and isinstance(value, dict):
+        status_value = value.get("current_status")
+        value = {key: item for key, item in value.items()
+                 if key != "current_status"}
+        schema["properties"].pop("current_status")
+        schema["required"].remove("current_status")
+    result = validate_arguments(schema, value)
+    result["assessment"] = assessment.validate_model_assessment(result["assessment"], aliases, references)
+    supplied = {label: ref for ref, label in aliases.items() if ref in references}
+    for issue in result["issues"]:
+        if any(label not in supplied for label in issue["references"]):
+            raise ValueError("Review issue cites evidence not supplied to this attempt.")
+        issue["references"] = [supplied[label] for label in dict.fromkeys(issue["references"])]
+    if result["outcome"] == "ACCEPTED" and (result["issues"] or result["assessment"] != draft):
+        raise ValueError("An accepted review must preserve the draft unchanged and report no corrections.")
+    if result["outcome"] == "CORRECTED" and not result["issues"]:
+        raise ValueError("A corrected review must explain the issues corrected.")
+    if status_version:
+        warnings = []
+        try:
+            candidate = validate_arguments(
+                current_status.CURRENT_STATUS_SCHEMA, status_value)
+            if candidate["status"] == "UNKNOWN" and candidate["as_of"]:
+                candidate["as_of"] = ""
+                warnings.append("Cleared as_of for UNKNOWN current status.")
+            result["current_status"] = current_status.validate_status(
+                candidate, aliases, references, observations or {})
+        except ValueError:
+            result["current_status"] = current_status.unknown(
+                "The current-status response failed validation; "
+                "the separately validated assessment was retained.")
+            warnings.append(
+                "Invalid current-status response replaced with UNKNOWN.")
+        result["validation_warnings"] = warnings
+    return result

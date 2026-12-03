@@ -15,6 +15,7 @@ from uuid import uuid4
 from loghawk import config
 from loghawk.api.services import remediation_catalog as catalog_service
 from loghawk.api.services import remediation_context as context
+from loghawk.api.services import remediation_basis
 from loghawk.api.services import remediation_plan as contracts
 from loghawk.api.services import remediation_store as store
 from loghawk.api.services.collector_evidence import bounded_json
@@ -73,7 +74,7 @@ def _validate(value, source, catalog, inspected, seen, max_steps):
     cited = {ref for item in [*result["steps"], *result["alternatives"]]
              for ref in item["evidence_references"]}
     result["citation_labels"] = {ref: source["references"][ref] for ref in cited}
-    return result
+    return remediation_basis.apply_plan_requirements(result, source)
 
 
 def create(body, user):

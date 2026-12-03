@@ -1,10 +1,53 @@
 """Provider-neutral chat and embedding calls backed by the LiteLLM SDK."""
 
 from collections.abc import Iterator, Sequence
+import asyncio
+from concurrent.futures import TimeoutError as FutureTimeout
+from threading import Lock, Thread
 import os
 from typing import Any
 
 import loghawk.config as config
+
+
+_rca_loop = None
+_rca_loop_lock = Lock()
+
+
+def _rca_event_loop():
+    """Keep LiteLLM's cached async HTTP clients on one persistent event loop."""
+    global _rca_loop
+    with _rca_loop_lock:
+        if _rca_loop is None or _rca_loop.is_closed():
+            loop = asyncio.new_event_loop()
+            def serve():
+                asyncio.set_event_loop(loop)
+                loop.run_forever()
+            Thread(target=serve, name="loghawk-rca-model-io", daemon=True).start()
+            _rca_loop = loop
+        return _rca_loop
+
+
+def _cancellable_completion(kwargs, cancel_check):
+    """Cancel the async provider wait when this RCA's persisted stop flag is set."""
+    from litellm import acompletion
+    cancel_check()
+    future = asyncio.run_coroutine_threadsafe(acompletion(**kwargs), _rca_event_loop())
+    try:
+        while True:
+            cancel_check()
+            try:
+                response = future.result(timeout=0.5)
+            except FutureTimeout:
+                if future.done():
+                    # A provider TimeoutError is not a polling timeout.
+                    return future.result()
+                continue
+            cancel_check()  # Discard a response racing with Stop.
+            return response
+    finally:
+        if not future.done():
+            future.cancel()
 
 
 def _chat_model(model: str | None = None) -> str:
@@ -116,6 +159,7 @@ class LiteLLMClient:
         require_tool: bool = False, audit_callback=None,
         response_schema: dict[str, Any] | None = None, model: str | None = None,
         context_length: int | None = None, max_tokens: int | None = None,
+        cancel_check=None,
     ) -> dict:
         """Native tool responses may legitimately contain no assistant text."""
         from litellm import completion
@@ -140,7 +184,7 @@ class LiteLLMClient:
                 tools=tools,
                 tool_choice="required" if require_tool else "auto",
             )
-        response = completion(**kwargs)
+        response = completion(**kwargs) if cancel_check is None else _cancellable_completion(kwargs, cancel_check)
         choices = getattr(response, "choices", None) or []
         choice = choices[0] if choices else None
         message = choice.message.model_dump(exclude_none=True) if choice is not None else {}
@@ -182,12 +226,13 @@ class LiteLLMClient:
         self, messages: list[dict], *, timeout: float, audit_callback=None,
         response_schema: dict[str, Any] | None = None, model: str | None = None,
         context_length: int | None = None, max_tokens: int | None = None,
+        cancel_check=None,
     ) -> str:
         """Generate text or a structured assessment without tools or automatic retries."""
         message = self.complete_tool_turn(
             messages, [], timeout=timeout, audit_callback=audit_callback,
             response_schema=response_schema, model=model,
-            context_length=context_length, max_tokens=max_tokens,
+            context_length=context_length, max_tokens=max_tokens, cancel_check=cancel_check,
         )
         if message.get("tool_calls"):
             raise RuntimeError("Explanation model returned tool calls; none were executed.")

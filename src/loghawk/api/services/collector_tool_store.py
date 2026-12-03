@@ -14,6 +14,74 @@ def now() -> str:
     return utc_now()
 
 
+class RequestStopped(ValueError):
+    """The owner stopped this request; no subsequent workflow step may start."""
+
+
+STOP_MESSAGE = "RCA stopped by user. Saved evidence and completed results remain in RCA History. An already-started collector may finish; no further RCA steps will start."
+
+
+def is_stopped(request_id: str) -> bool:
+    with connect("server") as db:
+        row = db.execute("SELECT status, settings_json FROM llm_tool_requests WHERE id = ?", (request_id,)).fetchone()
+    return bool(row and row["status"] == "CANCELLED" and
+                json.loads(row["settings_json"] or "{}").get("stop_requested"))
+
+
+def raise_if_stopped(request_id: str) -> None:
+    if is_stopped(request_id):
+        raise RequestStopped("RCA stopped by user.")
+
+
+def request_stop(request_id: str, userid: str, *, origin_software="web") -> None:
+    """Atomically stop an owned request without deleting saved execution evidence."""
+    for _ in range(5):
+        with connect("server") as db:
+            row = db.execute("SELECT * FROM llm_tool_requests WHERE id = ? AND userid = ? AND origin_software = ?",
+                             (request_id, userid, origin_software)).fetchone()
+            if row is None:
+                raise PermissionError("RCA request not found or not owned by this user.")
+            if row["status"] not in {"PROCESSING", "EXPLAINING", "PENDING"}:
+                return  # Idempotent stop; never change a completed result.
+            timestamp = now()
+            settings = json.loads(row["settings_json"] or "{}")
+            settings.update(stop_requested=True, stop_requested_at=timestamp)
+            settings["live_progress"] = {**settings.get("live_progress", {}),
+                "phase": "stopped", "phase_started_at": timestamp, "updated_at": timestamp,
+                "detail": "Stopped by user", "processing_deadline_at": None,
+                "model_call_deadline_at": None, "explanation_deadline_at": None,
+                "raw_correlation_deadline_at": None}
+            state = json.loads(row["state_json"] or "{}")
+            state.pop("pending", None)
+            state.pop("queue", None)
+            if isinstance(state.get("explanation"), dict) and state["explanation"].get("status") == "RUNNING":
+                state["explanation"].update(status="CANCELLED", error="Stopped by user.")
+            review = state.get("explanation", {}).get("review", {})
+            if review.get("status") == "RUNNING":
+                review.update(status="CANCELLED", reason="Stopped by user; completed explanation retained.")
+            result = db.execute(
+                "UPDATE llm_tool_requests SET status = 'CANCELLED', state_json = ?, settings_json = ?, "
+                "response_text = ?, updated_at = ? WHERE id = ? AND userid = ? AND status = ? "
+                "AND state_json = ? AND COALESCE(settings_json, '{}') = ?",
+                (json.dumps(state), json.dumps(settings), STOP_MESSAGE, timestamp, request_id,
+                 userid, row["status"], row["state_json"], row["settings_json"] or "{}"))
+            if result.rowcount != 1:
+                continue
+            db.execute("UPDATE rca_llm_invocations SET status = 'CANCELLED', completed_at = ?, error_text = ? "
+                       "WHERE request_id = ? AND status IN ('PREPARING', 'RUNNING')",
+                       (timestamp, "Stopped by user.", request_id))
+            db.execute("UPDATE llm_tool_calls SET status = CASE WHEN tool_type = 'explanation' THEN 'EXPLANATION_CANCELLED' ELSE 'CANCELLED' END, completed_at = ?, result_text = ? "
+                       "WHERE request_id = ? AND tool_type <> 'collector' AND status IN ('RUNNING', 'EXPLANATION_RUNNING')",
+                       (timestamp, "Stopped by user.", request_id))
+            db.execute("""INSERT INTO llm_tool_calls
+                (id, request_id, origin, origin_userid, origin_software, collector_name, collector_version,
+                 status, arguments_json, result_text, started_at, completed_at, created_at, tool_type)
+                VALUES (?, ?, 'Human', ?, ?, 'stop_rca', '', 'CANCELLED', '{}', ?, ?, ?, ?, 'control')""",
+                (uuid4().hex, request_id, userid, origin_software, STOP_MESSAGE, timestamp, timestamp, timestamp))
+            return
+    raise ValueError("RCA changed while stopping; refresh its recorded status and retry.")
+
+
 class ExistingRequest(Exception):
     """The same authenticated submission already owns this tracking ID."""
 
@@ -66,7 +134,7 @@ def save(request_id: str, state: dict, status: str) -> None:
     expiry = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()
     with connect("server") as db:
         db.execute("""UPDATE llm_tool_requests SET state_json = ?, status = ?, response_text = NULL,
-                   expires_at = ?, updated_at = ? WHERE id = ?""",
+                   expires_at = ?, updated_at = ? WHERE id = ? AND status <> 'CANCELLED'""",
                    (json.dumps(state) if status == "PENDING" else "{}", status,
                     expiry, timestamp, request_id))
 
@@ -119,7 +187,7 @@ def record(request_id: str, target: dict, arguments: dict, status: str,
     with connect("server") as db:
         if call_id:
             db.execute("""UPDATE llm_tool_calls SET status = ?, result_text = ?,
-                       run_id = ?, completed_at = ? WHERE id = ?""",
+                       run_id = ?, completed_at = ? WHERE id = ? AND status NOT IN ('CANCELLED', 'EXPLANATION_CANCELLED')""",
                        (status, evidence, run_id, timestamp, call_id))
             return call_id
         request = db.execute(
@@ -150,6 +218,32 @@ def _raw_correlation_report(event: dict) -> dict | None:
     if not isinstance(value, dict) or not isinstance(value.get("coverage"), dict):
         return None
     return value
+
+
+def current_check_discoveries(request_id):
+    """Read completed collector-discovery audit events for this request."""
+    with connect("server") as db:
+        rows = db.execute(
+            """SELECT id, arguments_json, result_text
+               FROM llm_tool_calls
+               WHERE request_id = ?
+                 AND collector_name = 'list_collectors'
+                 AND tool_type = 'discovery'
+                 AND status = 'COMPLETED'
+               ORDER BY started_at, id""",
+            (request_id,),
+        ).fetchall()
+    result = []
+    for row in rows:
+        try:
+            arguments = json.loads(row["arguments_json"])
+            payload = json.loads(row["result_text"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(arguments, dict) and isinstance(payload, dict):
+            result.append({"discovery_call_id": row["id"],
+                           "arguments": arguments, "result": payload})
+    return result
 
 
 def execution_summary(request_id: str) -> dict:
@@ -225,6 +319,7 @@ def begin_explanation(request_id: str, userid: str, origin_software: str,
                       *, regenerate: bool = False,
                       reasoning_model: str | None = None) -> dict:
     """Atomically claim a text-only explanation; retain evidence and progress, never runnable state."""
+    raise_if_stopped(request_id)
     timestamp = now()
     with connect("server") as db:
         row = db.execute("SELECT * FROM llm_tool_requests WHERE id = ? AND userid = ?",
@@ -232,6 +327,8 @@ def begin_explanation(request_id: str, userid: str, origin_software: str,
         if not row or row["origin_software"] != origin_software:
             raise PermissionError("Explanation request not found or not owned by this user.")
         previous = json.loads(row["state_json"]).get("explanation")
+        if (previous or {}).get("review", {}).get("status") == "RUNNING" and row["expires_at"] > timestamp:
+            raise ValueError("A conclusion review is running. Wait or use Stop RCA.")
         if context is None:
             expired = (previous and previous.get("status") == "RUNNING"
                        and row["expires_at"] <= timestamp)
@@ -273,7 +370,8 @@ def begin_explanation(request_id: str, userid: str, origin_software: str,
     return explanation
 
 
-def finish_explanation(request_id: str, attempt_id: str, response: str, error: str | None) -> None:
+def finish_explanation(request_id: str, attempt_id: str, response: str, error: str | None, *,
+                       conclusion_review: dict | None = None, review_basis: dict | None = None) -> None:
     with connect("server") as db:
         row = db.execute("SELECT state_json FROM llm_tool_requests WHERE id = ?",
                          (request_id,)).fetchone()
@@ -282,9 +380,13 @@ def finish_explanation(request_id: str, attempt_id: str, response: str, error: s
         if explanation.get("attempt_id") != attempt_id or explanation.get("status") != "RUNNING":
             raise ValueError("This explanation attempt was superseded; no collector was rerun.")
         explanation.update(status="FAILED" if error else "COMPLETED", response=response, error=error)
+        if conclusion_review is not None:
+            explanation["conclusion_review"] = conclusion_review
+        if review_basis is not None and not error:
+            explanation["review_basis"] = review_basis
         result = db.execute(
             "UPDATE llm_tool_requests SET state_json = ?, status = ?, response_text = ?, updated_at = ? "
-            "WHERE id = ? AND state_json = ?",
+            "WHERE id = ? AND state_json = ? AND status = 'EXPLAINING'",
             (json.dumps(state), "FAILED" if error else "COMPLETED", response, now(), request_id, row["state_json"]),
         )
         if result.rowcount != 1:
@@ -301,9 +403,79 @@ def explanation_info(request_id: str) -> dict | None:
     retryable = explanation["status"] == "FAILED" or (
         explanation["status"] == "RUNNING" and row["expires_at"] <= now()
     )
-    return {"status": explanation["status"], "can_retry": retryable,
-            "can_regenerate": explanation["status"] == "COMPLETED",
+    review = explanation.get("review", {})
+    reviewing = review.get("status") == "RUNNING" and row["expires_at"] > now()
+    completed = explanation["status"] == "COMPLETED"
+    basis = bool(explanation.get("review_basis"))
+    stopped = is_stopped(request_id)
+    prompt = explanation.get("context", {}).get("investigation_context", {}).get("conclusion_review_prompt") or {}
+    supported = bool(prompt.get("text"))
+    return {"status": "RUNNING" if reviewing else explanation["status"],
+            "can_retry": retryable and not reviewing and not stopped,
+            "can_regenerate": completed and not reviewing and not stopped,
+            "can_review": completed and basis and supported and not reviewing and not stopped,
+            "review_status": "EXPIRED" if review.get("status") == "RUNNING" and not reviewing else review.get("status"),
+            "review_unavailable_reason": (
+                "Start a new RCA request to capture the conclusion-review prompt." if completed and not supported else
+                "Regenerate AI Explanation once to save its exact review input." if completed and not basis else None),
             "attempts": explanation["attempts"]}
+
+
+def begin_review(request_id: str, userid: str, origin: str, timeout: int,
+                 reasoning_model: str | None = None) -> dict:
+    """Claim only a saved draft and its exact evidence; never regenerate or collect."""
+    from loghawk import config
+    raise_if_stopped(request_id)
+    timestamp = now()
+    with connect("server") as db:
+        row = db.execute("SELECT * FROM llm_tool_requests WHERE id = ? AND userid = ? AND origin_software = ?",
+                         (request_id, userid, origin)).fetchone()
+        if not row:
+            raise PermissionError("Review request not found or not owned by this user.")
+        state = json.loads(row["state_json"])
+        explanation = state.get("explanation", {})
+        prior = explanation.get("review", {})
+        prompt = explanation.get("context", {}).get("investigation_context", {}).get("conclusion_review_prompt") or {}
+        if not prompt.get("text"):
+            raise ValueError("Start a new RCA request to capture the conclusion-review prompt.")
+        if (explanation.get("status") != "COMPLETED" or not explanation.get("review_basis")
+                or (row["status"] == "EXPLAINING" and row["expires_at"] > timestamp)):
+            raise ValueError("Review needs a completed explanation with exact saved input and no active operation. Regenerate older explanations once.")
+        review = {"id": uuid4().hex, "status": "RUNNING", "started_at": timestamp}
+        if prior:
+            explanation.setdefault("review_history", []).append(prior)
+        explanation["review"] = review
+        context = dict(explanation["review_basis"]["context"])
+        context.update(reasoning_model=reasoning_model or config.LH_LLM_REASONING_MODEL,
+                       reasoning_context_length=config.LH_LLM_REASONING_CONTEXT_LENGTH,
+                       reasoning_max_tokens=config.LH_LLM_REASONING_MAX_TOKENS)
+        lease = (datetime.now(UTC) + timedelta(seconds=timeout + 60)).isoformat()
+        result = db.execute("UPDATE llm_tool_requests SET state_json = ?, status = 'EXPLAINING', expires_at = ?, updated_at = ? "
+                            "WHERE id = ? AND state_json = ? AND status = ?",
+                            (json.dumps(state), lease, timestamp, request_id, row["state_json"], row["status"]))
+        if result.rowcount != 1:
+            raise ValueError("Another operation claimed this request.")
+        return {"attempt_id": explanation["attempt_id"], "review_id": review["id"],
+                "context": context, "basis": explanation["review_basis"]}
+
+
+def finish_review(request_id: str, review_id: str, review: dict, response: str) -> None:
+    """A review failure preserves the completed explanation and all prior reviews."""
+    with connect("server") as db:
+        row = db.execute("SELECT state_json FROM llm_tool_requests WHERE id = ?", (request_id,)).fetchone()
+        state = json.loads(row["state_json"]) if row else {}
+        explanation = state.get("explanation", {})
+        active = explanation.get("review", {})
+        if active.get("id") != review_id or active.get("status") != "RUNNING":
+            raise ValueError("Review was stopped or superseded; completed explanation retained.")
+        active.update(review, completed_at=now())
+        if review.get("status") == "COMPLETED":
+            explanation["conclusion_review"] = review
+        result = db.execute("UPDATE llm_tool_requests SET state_json = ?, status = 'COMPLETED', response_text = ?, updated_at = ? "
+                            "WHERE id = ? AND state_json = ? AND status = 'EXPLAINING'",
+                            (json.dumps(state), response, now(), request_id, row["state_json"]))
+        if result.rowcount != 1:
+            raise ValueError("Review state changed; completed explanation retained.")
 
 
 # History reads never expose runnable confirmation state or secret-bearing context.
@@ -312,13 +484,14 @@ def settings_snapshot() -> dict:
     names = ("MODEL", "CONTEXT_LENGTH", "MAX_TOKENS", "MAX_DISCOVERY_CALLS",
              "MAX_EXECUTION_REQUESTS", "MAX_MODEL_TURNS", "MAX_RAG_SEARCHES",
              "MAX_RAW_CORRELATION_CALLS", "TIMEOUT_SECONDS",
-             "MODEL_CALL_TIMEOUT_SECONDS", "MAX_RESULT_CHARS")
+             "MODEL_CALL_TIMEOUT_SECONDS", "FINALIZATION_RESERVE_SECONDS", "MAX_RESULT_CHARS")
     settings = {"LH_LLM_TOOL_" + name: getattr(config, "LH_LLM_TOOL_" + name) for name in names}
     settings.update({
         "LH_LLM_REASONING_MODEL": config.LH_LLM_REASONING_MODEL,
         "LH_LLM_REASONING_CONTEXT_LENGTH": config.LH_LLM_REASONING_CONTEXT_LENGTH,
         "LH_LLM_REASONING_MAX_TOKENS": config.LH_LLM_REASONING_MAX_TOKENS,
         "LH_LLM_REASONING_TIMEOUT_SECONDS": config.LH_LLM_REASONING_TIMEOUT_SECONDS,
+        "LH_LLM_REASONING_REVIEW_TIMEOUT_SECONDS": config.LH_LLM_REASONING_REVIEW_TIMEOUT_SECONDS,
         "LH_LLM_RAWLOG_CORRELATION_MODEL": config.LH_LLM_RAWLOG_CORRELATION_MODEL,
         "LH_LLM_RAWLOG_CORRELATION_MODEL_LIST": list(config.LH_LLM_RAWLOG_CORRELATION_MODEL_LIST),
         "LH_LLM_RAWLOG_CORRELATION_CONTEXT_LENGTH": config.LH_LLM_RAWLOG_CORRELATION_CONTEXT_LENGTH,
@@ -335,7 +508,7 @@ def initialize_history(request_id: str, question: str, settings: dict) -> None:
         merged = {**previous, **settings}
         if "submission_hash" in previous:
             merged["submission_hash"] = previous["submission_hash"]
-        db.execute("UPDATE llm_tool_requests SET question_text = ?, settings_json = ? WHERE id = ?",
+        db.execute("UPDATE llm_tool_requests SET question_text = ?, settings_json = ? WHERE id = ? AND status <> 'CANCELLED'",
                    (question, json.dumps(merged), request_id))
 
 
@@ -347,6 +520,8 @@ def update_progress(request_id: str, progress: dict) -> None:
             if row is None:
                 raise ValueError("Tool request not found.")
             settings = json.loads(row["settings_json"] or "{}")
+            if settings.get("stop_requested"):
+                return  # Late progress must not overwrite the terminal stopped phase.
             timestamp = now()
             settings["live_progress"] = {**settings.get("live_progress", {}), **progress,
                                          "updated_at": timestamp}
@@ -362,23 +537,27 @@ def update_progress(request_id: str, progress: dict) -> None:
 
 def save_response(request_id: str, response: str) -> None:
     with connect("server") as db:
-        db.execute("UPDATE llm_tool_requests SET response_text = ?, updated_at = ? WHERE id = ?",
+        db.execute("UPDATE llm_tool_requests SET response_text = ?, updated_at = ? WHERE id = ? AND status <> 'CANCELLED'",
                    (response, now(), request_id))
 
 
 def begin_invocation(request_id: str, stage: str, settings: dict, provider: str,
                      attempt_id: str | None = None) -> str:
+    raise_if_stopped(request_id)
     invocation_id = uuid4().hex
     created_at = utc_now()
     with connect("server") as db:
         number = db.execute("SELECT COUNT(*) AS n FROM rca_llm_invocations WHERE request_id = ?",
                             (request_id,)).fetchone()["n"] + 1
-        db.execute("""INSERT INTO rca_llm_invocations
+        result = db.execute("""INSERT INTO rca_llm_invocations
             (id, request_id, explanation_attempt_id, stage, invocation_number, configured_model,
              provider, settings_json, started_at, created_at, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PREPARING')""",
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PREPARING'
+            FROM llm_tool_requests WHERE id = ? AND status <> 'CANCELLED'""",
             (invocation_id, request_id, attempt_id, stage, number, settings.get("model") or settings.get("LH_LLM_TOOL_MODEL"),
-             provider, json.dumps(settings), created_at, created_at))
+             provider, json.dumps(settings), created_at, created_at, request_id))
+        if result.rowcount != 1:
+            raise RequestStopped("RCA stopped before model invocation.")
     return invocation_id
 
 
@@ -387,20 +566,24 @@ def invocation_dispatch(invocation_id: str, timeout: float) -> None:
         row = db.execute("SELECT settings_json FROM rca_llm_invocations WHERE id = ?", (invocation_id,)).fetchone()
         settings = json.loads(row["settings_json"])
         settings["effective_timeout_seconds"] = timeout
-        db.execute("UPDATE rca_llm_invocations SET settings_json = ?, status = 'RUNNING' WHERE id = ?",
+        db.execute("UPDATE rca_llm_invocations SET settings_json = ?, status = 'RUNNING' WHERE id = ? AND status = 'PREPARING'",
                    (json.dumps(settings), invocation_id))
 
 
 def finish_invocation(invocation_id: str, duration_ms: float, error: str | None, metadata: dict) -> None:
     with connect("server") as db:
-        row = db.execute("SELECT settings_json FROM rca_llm_invocations WHERE id = ?", (invocation_id,)).fetchone()
-        settings = json.loads(row["settings_json"] or "{}") if row else {}
-        for key in ("response_diagnostics", "context_preparation"):
+        row = db.execute("SELECT settings_json, status, request_id FROM rca_llm_invocations WHERE id = ?", (invocation_id,)).fetchone()
+        if row is None:
+            return
+        request = db.execute("SELECT settings_json FROM llm_tool_requests WHERE id = ?", (row["request_id"],)).fetchone()
+        stopped = row["status"] == "CANCELLED" or bool(request and json.loads(request["settings_json"] or "{}").get("stop_requested"))
+        settings = json.loads(row["settings_json"] or "{}")
+        for key in ("response_diagnostics", "context_preparation", "conclusion_review"):
             if isinstance(metadata.get(key), dict):
                 settings[key] = metadata[key]
         db.execute("""UPDATE rca_llm_invocations SET completed_at = ?, duration_ms = ?, status = ?,
             error_text = ?, returned_model = ?, usage_json = ?, settings_json = ? WHERE id = ?""",
-            (now(), duration_ms, "FAILED" if error else "COMPLETED", error,
+            (now(), duration_ms, "CANCELLED" if stopped else "FAILED" if error else "COMPLETED", "Stopped by user." if stopped else error,
              metadata.get("returned_model"), json.dumps(metadata["usage"]) if metadata.get("usage") is not None else None,
              json.dumps(settings), invocation_id))
 
@@ -518,7 +701,7 @@ def progress_detail(request_id: str, userid: str, *, origin_software: str = "web
     with connect("server") as db:
         row = db.execute(
             "SELECT id, status, created_at, updated_at, expires_at, response_text, settings_json, "
-            "CASE WHEN status IN ('PENDING', 'COMPLETED', 'FAILED') THEN state_json ELSE '{}' END AS state_json "
+            "CASE WHEN status IN ('PENDING', 'COMPLETED', 'FAILED', 'CANCELLED') THEN state_json ELSE '{}' END AS state_json "
             "FROM llm_tool_requests WHERE id = ? AND userid = ? AND origin_software = ?",
             (request_id, userid, origin_software),
         ).fetchone()
@@ -702,6 +885,7 @@ def history_detail(request_id, user):
         )
         detail["explanation"]["can_retry"] &= own_web_request
         detail["explanation"]["can_regenerate"] &= own_web_request
+        detail["explanation"]["can_review"] &= own_web_request
     return detail
 
 

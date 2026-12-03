@@ -1,0 +1,457 @@
+"""Current-impact claims bounded to recent observations actually shown to AI."""
+
+from datetime import UTC, datetime, timedelta
+import json
+import re
+
+from loghawk.builtin_tasks.contracts import validate_arguments
+
+
+CURRENT_STATUS_SCHEMA = {
+    "type": "object", "properties": {
+        "status": {"type": "string", "enum": ["ONGOING", "RECOVERY_OBSERVED", "UNKNOWN"]},
+        "as_of": {"type": "string", "maxLength": 80},
+        "references": {"type": "array", "maxItems": 10,
+                       "items": {"type": "string", "minLength": 2, "maxLength": 200}},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "limitations": {"type": "array", "maxItems": 8,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 500}},
+    }, "required": ["status", "as_of", "references", "reason", "limitations"],
+    "additionalProperties": False,
+}
+
+
+CHECK_SCHEMA = {
+    "type": "object", "properties": {
+        "required": {"type": "boolean"},
+        "status": {"type": "string", "enum": ["pending", "not_required", "attempted", "skipped"]},
+        "reason": {"type": "string", "minLength": 20, "maxLength": 1000},
+        "collector_call_ids": {"type": "array", "maxItems": 20,
+                               "items": {"type": "string", "minLength": 1, "maxLength": 200}},
+        "skip_reason": {"type": "string", "enum": ["none", "no_eligible_collector",
+                         "missing_input", "execution_denied", "budget_exhausted"]},
+    }, "required": ["required", "status", "reason", "collector_call_ids", "skip_reason"],
+    "additionalProperties": False,
+}
+
+
+def _application_candidate(event):
+    """Exclude known metadata/infra queries; AI must still judge application meaning."""
+    if event.get("collector") in {"kubernetes-pods", "kubernetes-deployment-config", "prometheus-discover", "jira-issue-search"}:
+        return False
+    query = (event.get("arguments") or {}).get("query", "")
+    if isinstance(query, str):
+        unquoted = re.sub(r'"(?:\\.|[^"\\])*"', '""', query)
+        if re.search(r"\b(?:up|(?:kube_|node_|process_|prometheus_|scrape_)[a-zA-Z0-9_:]*)\b", unquoted):
+            return False
+    return True
+
+
+def workflow_context(snapshot, checkpoint, events, now):
+    """Describe current-check progress without executing or updating it."""
+    if not checkpoint or not checkpoint.get("required") or checkpoint.get("status") != "pending":
+        return None
+    captured, upper = _instant(snapshot.get("captured_at")), _instant(now)
+    if captured is None or upper is None or upper < captured:
+        return None
+    lower = captured - timedelta(
+        seconds=snapshot.get("current_status_policy", {}).get("lookback_seconds", 300))
+    stamp = lambda value: value.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    window = {
+        "start_time": stamp(max(lower, upper - timedelta(seconds=300))),
+        "end_time": stamp(upper),
+    }
+    discoveries = []
+    qualifying = []
+    for event in events:
+        if event.get("tool_type") != "collector":
+            continue
+        if event.get("collector") == "prometheus-discover":
+            if event.get("status") != "COMPLETED":
+                continue
+            try:
+                _recent_collection_scope(
+                    event.get("arguments") or {}, snapshot, now, require_bounds=True)
+                saved = json.loads(event.get("evidence") or "null")
+            except (ValueError, TypeError):
+                continue
+            result = saved.get("result") if isinstance(saved, dict) else None
+            data = result.get("data") if isinstance(result, dict) else None
+            if not isinstance(data, dict) or data.get("kind") != "prometheus_discovery":
+                continue
+            operation = data.get("operation")
+            if operation not in {"metric_names", "scoped_metric_names", "metric_details"}:
+                continue
+            names = data.get("metric_names")
+            names = names if isinstance(names, list) else []
+            discoveries.append({
+                "call_id": event["call_id"],
+                "operation": operation,
+                "metric_name": (event.get("arguments") or {}).get("metric_name"),
+                "metric_names": names[:12],
+                "summary_names_omitted": max(0, len(names) - 12),
+                "truncated": data.get("truncated"),
+            })
+            continue
+        if event.get("status") not in {"COMPLETED", "FAILED"}:
+            continue
+        candidate = {
+            "required": True, "status": "attempted",
+            "reason": "A recorded collector run is available for checkpoint validation.",
+            "collector_call_ids": [event["call_id"]], "skip_reason": "none",
+        }
+        try:
+            validate_check(candidate, checkpoint, snapshot, events,
+                           limits={}, counts={}, remaining_seconds=0, now=now)
+        except (ValueError, TypeError):
+            continue
+        qualifying.append(event["call_id"])
+    latest = discoveries[-1] if discoveries else None
+    step = (
+        "record_attempt" if qualifying else
+        "query_outcomes" if latest and latest["operation"] == "metric_details" else
+        "inspect_metric" if latest else "discover_metrics"
+    )
+    return {
+        "suggested_next_step": step,
+        "suggested_recent_window": window,
+        "recent_discoveries": discoveries[-3:],
+        "older_discoveries_omitted": max(0, len(discoveries) - 3),
+        "qualifying_collector_call_ids": qualifying[-6:],
+        "older_qualifying_calls_omitted": max(0, len(qualifying) - 6),
+    }
+
+
+def _recent_collection_scope(arguments, snapshot, now, *, require_bounds=False):
+    """Validate collection scope, separately from event values or health meaning."""
+    captured, upper = _instant(snapshot.get("captured_at")), _instant(now)
+    if captured is None or upper is None:
+        raise ValueError("Current-check timestamps are unavailable.")
+    lower = captured - timedelta(seconds=snapshot.get("current_status_policy", {}).get("lookback_seconds", 300))
+    example_start = max(lower, upper - timedelta(seconds=300))
+    stamp = lambda point: point.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    scope_hint = (
+        "Allowed UTC bounds: " + stamp(lower) + " through " + stamp(upper) + ". "
+        "Suggested recent window: start_time=" + stamp(example_start)
+        + ", end_time=" + stamp(upper) + ". "
+        "Do not reuse historical incident dates or choose a future end time. "
+        "Historical collection can resume after the current checkpoint is attempted "
+        "or explicitly skipped with a supported reason. This validation did not start a collector."
+    )
+    if require_bounds and not {"start_time", "end_time"} <= set(arguments):
+        missing = sorted({"start_time", "end_time"} - set(arguments))
+        raise ValueError("Current-check discovery is missing " + ", ".join(missing)
+                         + "; explicit recent bounds are required. " + scope_hint)
+    for field in ("start_time", "end_time", "time"):
+        if field in arguments:
+            point = _instant(arguments[field])
+            if point is None or not lower <= point <= upper:
+                raise ValueError("Current-check " + field
+                                 + " is invalid or outside the allowed UTC bounds. " + scope_hint)
+    query = arguments.get("query", "")
+    if isinstance(query, str):
+        unquoted = re.sub(r'"(?:\\.|[^"\\])*"', '""', query)
+        if re.search(r"\boffset\b|@", unquoted):
+            raise ValueError("Use a separate current application query without historical offset/@ modifiers for the current check.")
+
+
+def validate_collection(target, arguments, snapshot, now):
+    """Reject wrong-scope collection before it runs during the pending phase."""
+    if target.get("name") == "prometheus-discover":
+        _recent_collection_scope(arguments, snapshot, now, require_bounds=True)
+        operation = arguments.get("operation")
+        name = arguments.get("metric_name", arguments.get("metric_prefix", ""))
+        if operation != "scoped_metric_names" and not _application_candidate({
+                "arguments": {"query": name}}):
+            raise ValueError("Current application outcomes are pending. Discover application metric names using scoped_metric_names with observed labels; kube_/up/readiness metrics cannot answer this objective. Historical infrastructure discovery can resume afterward.")
+        return
+    if not _application_candidate({"collector": target.get("name"), "arguments": arguments}):
+        raise ValueError("Current application outcomes are pending. This collector/query supplies configuration, readiness or infrastructure metrics. Discover and query recent application outcomes first, or record a supported skip reason. No collector ran.")
+    _recent_collection_scope(arguments, snapshot, now)
+
+
+def validate_skip_discovery(discoveries):
+    """Require saved availability evidence, not a model's assertion of absence."""
+    names = ("prometheus-query", "prometheus-query-range")
+    latest = {}
+    empty_catalog = None
+    for discovery in discoveries:
+        arguments, payload = discovery.get("arguments"), discovery.get("result")
+        call_id = discovery.get("discovery_call_id")
+        if not isinstance(arguments, dict) or not isinstance(payload, dict) or not call_id:
+            continue
+        query = str(arguments.get("query", "")).strip().lower()
+        collectors = payload.get("collectors")
+        if not isinstance(collectors, list):
+            continue
+        complete = (arguments.get("offset", 0) == 0
+                    and payload.get("next_offset") is None
+                    and payload.get("skipped_oversized") == 0
+                    and not payload.get("argument_schemas_omitted"))
+        if collectors:
+            empty_catalog = None
+        if not query:
+            empty_catalog = ({"scope": "eligible_collector_catalog",
+                              "discovery_call_id": call_id,
+                              "eligible_collector_count": 0}
+                             if complete and not collectors
+                             and payload.get("total_matches") == 0 else None)
+            if empty_catalog is not None:
+                # A newer complete empty catalog supersedes earlier availability.
+                latest.clear()
+        if query in names:
+            # A newer incomplete lookup cannot inherit an older absence finding.
+            latest[query] = None
+            availability = payload.get("availability")
+            reasons = availability.get("reasons") if isinstance(availability, dict) else None
+            if (complete and not collectors and payload.get("total_matches") == 0
+                    and payload.get("requested_collector") == query
+                    and isinstance(availability, dict)
+                    and availability.get("status") == "UNAVAILABLE"
+                    and isinstance(reasons, list) and reasons
+                    and all(isinstance(reason, str) and reason.strip() for reason in reasons)):
+                check = {"collector": query, "availability": "UNAVAILABLE",
+                         "discovery_call_id": call_id,
+                         "reasons": [reason[:500] for reason in reasons[:8]]}
+                if len(reasons) > 8 or any(len(reason) > 500 for reason in reasons[:8]):
+                    check["reasons_bounded"] = True
+                latest[query] = check
+        for collector in collectors:
+            if isinstance(collector, dict) and collector.get("name") in names:
+                latest[collector["name"]] = {
+                    "collector": collector["name"], "availability": "ELIGIBLE",
+                    "discovery_call_id": call_id}
+    if any(check and check["availability"] == "ELIGIBLE" for check in latest.values()):
+        raise ValueError("Saved discovery returned an eligible application-query collector. "
+                         "Use its contract or explain the actual collection blocker; "
+                         "no_eligible_collector is not supported. No collector was executed "
+                         "and the current check remains pending.")
+    if empty_catalog is not None:
+        return empty_catalog
+    if all(latest.get(name) and latest[name]["availability"] == "UNAVAILABLE" for name in names):
+        return {"scope": "builtin_prometheus_query_collectors",
+                "checks": [latest[name] for name in names],
+                "other_collector_availability": "not_established"}
+    raise ValueError("Metric-name discovery does not establish that application-query "
+                     "collectors are unavailable. Discover the exact prometheus-query and "
+                     "prometheus-query-range contracts. Use an eligible contract, or report "
+                     "a supported blocker. No collector was executed and the current check "
+                     "remains pending.")
+
+
+def validate_check(value, previous, snapshot, events, *, limits, counts, remaining_seconds, now,
+                   discoveries=None):
+    """Check a model-declared obligation against actual request audit events."""
+    result = validate_arguments(CHECK_SCHEMA, value)
+    if previous and previous.get("required") and not result["required"]:
+        raise ValueError("A required current check cannot be downgraded within this request.")
+    status = result["status"]
+    ids = list(dict.fromkeys(result["collector_call_ids"]))
+    if not result["required"]:
+        if status != "not_required" or ids or result["skip_reason"] != "none":
+            raise ValueError("A historical-only declaration needs not_required, no call IDs and skip_reason=none.")
+        return result
+    if status == "not_required":
+        raise ValueError("A required current check cannot be marked not_required.")
+    if status == "pending":
+        if ids or result["skip_reason"] != "none":
+            raise ValueError("A pending check has no execution IDs or skip reason yet.")
+    elif status == "attempted":
+        if not ids or result["skip_reason"] != "none":
+            raise ValueError("An attempted check needs recorded collector call IDs and skip_reason=none.")
+        by_id = {event["call_id"]: event for event in events}
+        captured, upper = _instant(snapshot.get("captured_at")), _instant(now)
+        if captured is None or upper is None:
+            raise ValueError("Current-check timestamps are unavailable.")
+        for call_id in ids:
+            event = by_id.get(call_id)
+            if (not event or event.get("tool_type") != "collector"
+                    or event.get("status") not in {"COMPLETED", "FAILED"}
+                    or not event.get("run_id") or not _application_candidate(event)):
+                raise ValueError("Each current-check call must identify an actual application-outcome collector run in this request; discovery, rejection and configuration/readiness do not qualify.")
+            # execution_summary exposes the saved evidence envelope, not audit timestamps.
+            try:
+                saved = json.loads(event.get("evidence") or "null")
+            except (TypeError, ValueError):
+                saved = None
+            recorded = _instant(saved.get("recorded_at")) if isinstance(saved, dict) else None
+            if recorded is None or not captured <= recorded <= upper:
+                raise ValueError("The current-check collector must have a collection record from this request.")
+            _recent_collection_scope(event.get("arguments") or {}, snapshot, now)
+    elif status == "skipped":
+        if ids or result["skip_reason"] == "none":
+            raise ValueError("A skipped check needs a specific skip reason and no executed call IDs.")
+        reason = result["skip_reason"]
+        strict_skip = snapshot.get("current_check_skip_validation_version") == 1
+        if strict_skip:
+            explanation = result["reason"].strip().casefold().replace("_", " ")
+            if explanation == reason.replace("_", " "):
+                raise ValueError("Explain the actual collection blocker; repeating the "
+                                 "skip_reason category is not sufficient.")
+        if reason == "no_eligible_collector" and strict_skip:
+            result["skip_evidence"] = validate_skip_discovery(discoveries or [])
+        elif reason == "no_eligible_collector" and not counts.get("discovery_calls"):
+            raise ValueError("Discover eligible collectors before reporting that none is available.")
+        if reason == "execution_denied" and not any(
+                event.get("tool_type") == "collector" and event.get("status") == "CANCELLED" for event in events):
+            raise ValueError("An execution-denied skip needs a recorded cancelled collector request.")
+        if reason == "budget_exhausted" and not (
+                counts.get("model_turns", 0) >= limits.get("MAX_MODEL_TURNS", 0) - 1
+                or counts.get("execution_requests", 0) >= limits.get("MAX_EXECUTION_REQUESTS", 0)
+                or remaining_seconds <= 0):
+            raise ValueError("Useful request capacity remains; attempt the current check or give the actual blocking reason.")
+    result["collector_call_ids"] = ids
+    return result
+
+
+def policy():
+    return {"format_version": 1, "lookback_seconds": 300}
+
+
+def unknown(reason):
+    return {"status": "UNKNOWN", "as_of": "", "references": [], "reason": reason, "limitations": []}
+
+
+def _instant(value):
+    try:
+        if isinstance(value, bool):
+            return None
+        point = datetime.fromtimestamp(value, UTC) if isinstance(value, (int, float)) else datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return point.astimezone(UTC) if point.utcoffset() is not None else None
+    except (AttributeError, ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+def observation_context(snapshot, execution, aliases, messages, reviewed_at):
+    """Describe candidate observations in the supplied view, not hidden records.
+
+    This checks provenance/timestamps and excludes known metadata sources. AI
+    must still judge actual failures, traffic sufficiency, service scope and
+    recovery. Collector completion time is never used as an event timestamp.
+    """
+    captured = _instant(snapshot.get("captured_at"))
+    upper = _instant(reviewed_at)
+    settings = snapshot.get("current_status_policy", {})
+    if captured is None or upper is None or settings.get("format_version") != 1:
+        raise ValueError("The saved request has no valid current-status policy/capture time.")
+    seconds = settings.get("lookback_seconds", 300)
+    if type(seconds) is not int or not 0 <= seconds <= 3600:
+        raise ValueError("Invalid saved current-status lookback.")
+    lower = captured - timedelta(seconds=seconds)
+    eligible = {}
+    for source in snapshot.get("evidence", []):
+        if source.get("evidence_type") != "raw-logs":
+            continue
+        field = (source.get("mapping") or {}).get("timestamp", "timestamp")
+        for row in source.get("records", []):
+            reference = f"source:{source['source_id']}:record:{row['record_number']}"
+            if reference in aliases:
+                eligible[aliases[reference]] = field if isinstance(field, str) else "timestamp"
+    for event in execution.get("events", []):
+        if event.get("tool_type") != "collector" or event.get("status") != "COMPLETED":
+            continue
+        if not _application_candidate(event):
+            continue
+        reference = "collector:" + event["call_id"]
+        if reference in aliases:
+            eligible[aliases[reference]] = "timestamp"
+    candidates = {}
+
+    def times(node, timestamp_field, root=True):
+        if isinstance(node, dict):
+            if not root and isinstance(node.get("evidence_ref"), str):
+                return []  # Another record owns its observation time.
+            found = []
+            for key in ("timestamp_utc", timestamp_field):
+                if key in node:
+                    point = _instant(node[key])
+                    if point is not None:
+                        found.append(point)
+            for key in ("value", "values"):
+                value = node.get(key)
+                pairs = [value] if key == "value" else value
+                if isinstance(pairs, list):
+                    for pair in pairs:
+                        if isinstance(pair, list) and len(pair) == 2 and type(pair[0]) in (int, float):
+                            point = _instant(pair[0])
+                            if point is not None:
+                                found.append(point)
+            for key, value in node.items():
+                if key not in {"value", "values"}:
+                    found.extend(times(value, timestamp_field, False))
+            return found
+        if isinstance(node, list):
+            return [point for value in node for point in times(value, timestamp_field, False)]
+        return []
+
+    def walk(node):
+        if isinstance(node, dict):
+            label = node.get("evidence_ref")
+            if isinstance(label, str) and label in eligible:
+                reference = next((ref for ref, alias in aliases.items() if alias == label), "")
+                if reference.startswith("source:"):
+                    original = node.get("original_record")
+                    if not isinstance(original, dict):
+                        original = (node.get("payload") or {}).get("original_record") if isinstance(node.get("payload"), dict) else None
+                    observed = [_instant(node.get("timestamp_utc"))]
+                    if isinstance(original, dict):
+                        observed.append(_instant(original.get(eligible[label])))
+                    points = [point for point in observed if point is not None and lower <= point <= upper]
+                else:
+                    points = [point for point in times(node, eligible[label]) if lower <= point <= upper]
+                if points:
+                    latest = max(points)
+                    previous = candidates.get(label)
+                    if previous is None or latest > _instant(previous):
+                        candidates[label] = latest.isoformat(timespec="microseconds")
+            for key, value in node.items():
+                if key != "original_record":
+                    walk(value)  # Raw event fields cannot assign provenance labels.
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+    for message in messages:
+        if message.get("role") == "user":
+            walk(json.loads(message["content"]))
+    return {"observation_not_before": lower.isoformat(timespec="microseconds"),
+            "reviewed_at": upper.isoformat(timespec="microseconds"),
+            "candidate_observations": [{"reference": label, "latest_observation_at": point}
+                                       for label, point in sorted(candidates.items())],
+            "notice": "Candidates establish supplied timestamps, not application impact. Inspect outcomes and traffic. Use UNKNOWN if inconclusive; as_of must equal the latest observation among cited candidates. Not continuous monitoring."}
+
+
+def validate_status(value, aliases, references, observations):
+    result = validate_arguments(CURRENT_STATUS_SCHEMA, value)
+    supplied = {label: ref for ref, label in aliases.items() if ref in references}
+    labels = list(dict.fromkeys(result["references"]))
+    if any(label not in supplied for label in labels):
+        raise ValueError("Current status cites evidence not supplied in this attempt.")
+    if result["status"] == "UNKNOWN":
+        if result["as_of"]:
+            raise ValueError("UNKNOWN current status must leave as_of empty; explain dated observations in reason.")
+    else:
+        candidates = {item["reference"]: _instant(item["latest_observation_at"])
+                      for item in observations.get("candidate_observations", [])}
+        if not labels or any(label not in candidates for label in labels):
+            raise ValueError("An ongoing/recovery claim needs recent supplied application-outcome candidates, not configuration, readiness or historical evidence alone.")
+        point = _instant(result["as_of"])
+        latest = max(candidates[label] for label in labels)
+        if point is None or point != latest:
+            raise ValueError("Current status as_of must equal the latest supplied observation among its cited candidates, with an explicit timezone.")
+        result["as_of"] = point.isoformat(timespec="microseconds")
+    result["references"] = [supplied[label] for label in labels]
+    return result
+
+
+def render(status, citation_labels):
+    value = status or unknown("No completed current-status review is available.")
+    title = {"ONGOING": "Ongoing", "RECOVERY_OBSERVED": "Recovery observed", "UNKNOWN": "Unknown"}[value["status"]]
+    line = "Current application status: " + title
+    if value.get("as_of"):
+        line += " as of " + value["as_of"]
+    line += "\n" + value["reason"]
+    if value.get("references"):
+        line += "\nEvidence: " + "; ".join(citation_labels.get(ref, "Evidence citation unavailable") for ref in value["references"])
+    if value.get("limitations"):
+        line += "\nLimitations: " + "; ".join(value["limitations"])
+    return line + "\nThis is a dated observation, not continuous monitoring or execution approval."

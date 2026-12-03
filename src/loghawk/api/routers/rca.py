@@ -62,6 +62,20 @@ def chat_progress(request_id: str, user: dict = Depends(require_webui_user)) -> 
     return result
 
 
+@router.post("/chat/{request_id}/stop")
+def stop_rca(request_id: str, user: dict = Depends(require_webui_user)) -> dict:
+    try:
+        collector_tool_store.request_stop(request_id, user["userid"], origin_software="web")
+    except PermissionError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    progress = collector_tool_store.progress_detail(request_id, user["userid"], origin_software="web")
+    if progress is None:
+        raise HTTPException(status_code=404, detail="RCA request not found.")
+    return progress.get("answer") or {"request_id": request_id, "status": progress["status"], "response": ""}
+
+
 @router.post("/chat/{request_id}/confirm")
 def confirm(request_id: str, body: Confirmation, user: dict = Depends(require_webui_user)) -> dict:
     try:
@@ -114,6 +128,22 @@ def regenerate_explanation(
             request_id, user["userid"], origin_software="web",
             regenerate=True, reasoning_model=reasoning_model,
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/chat/{request_id}/explanation/review")
+def review_explanation(request_id: str, body: ExplanationRequest | None = None,
+                       user: dict = Depends(require_webui_user)) -> dict:
+    try:
+        model = rca_profiles.resolve_reasoning_model(body.reasoning_model if body else None)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        return collector_tool_service.review_explanation(request_id, user["userid"],
+            origin_software="web", reasoning_model=model)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:

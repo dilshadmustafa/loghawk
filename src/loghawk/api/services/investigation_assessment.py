@@ -33,9 +33,14 @@ SEARCH_SCHEMA = {
 }
 
 
-def tools():
+def tools(*, include_current_check=False):
     from loghawk.api.services.investigation_raw_correlation import ANALYZE_RAW_LOGS_SCHEMA
-    return [
+    from loghawk.api.services.investigation_current_status import CHECK_SCHEMA
+    check_tools = [{"type": "function", "function": {
+        "name": "record_current_check",
+        "description": "Record whether the user's request requires current application outcomes (current status or remediation). Initially use pending when required, otherwise not_required with a reason. Update to attempted using exact collector call IDs from the recorded outcome ledger, or skipped with a specific supported reason. This records a checkpoint; it never runs a collector or establishes ongoing impact/recovery.",
+        "parameters": CHECK_SCHEMA}}] if include_current_check else []
+    return check_tools + [
         {"type": "function", "function": {
             "name": "analyze_raw_logs",
             "description": "Ask the Reasoning model to correlate saved Raw logs by request/trace/span identifiers. The server selects records only by UTC time windows. Omit windows to use linked incidents; use a returned continuation to examine further batches. Explicit windows analyze surrounding context without adding evidence or changing linked incidents. No collector runs.",

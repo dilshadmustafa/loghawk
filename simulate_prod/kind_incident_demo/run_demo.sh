@@ -11,6 +11,9 @@ usage() {
 Usage: bash run_demo.sh <command>
   deploy                          Build, load into Kind, deploy and start normal traffic
   scenario <name> [seconds]       normal, payment-errors, payment-timeout, inventory-errors
+  sustained-start [hours]         5m normal + 5m incident export; sustain payment errors up to 96h
+  sustained-status               Show persistent payment fault and UTC expiry
+  sustained-stop                 Clear persistent payment fault and wait for recovery rollout
   reset                           Reset faults; traffic continues
   pause                           Stop traffic (preserves services/metrics)
   resume                          Resume traffic
@@ -25,6 +28,14 @@ if [[ "$command" == help || "$command" == --help ]]; then usage; exit 0; fi
 command -v kubectl >/dev/null || { echo "kubectl is required" >&2; exit 1; }
 "${K[@]}" get namespace kube-system >/dev/null
 case "$command" in
+  sustained-start|sustained-status|sustained-stop)
+    PYTHON="${DEMO_PYTHON:-python3}"
+    action="${command#sustained-}"
+    if [[ "$action" == start ]]; then
+      exec "$PYTHON" "$ROOT_DIR/sustained_run.py" run --context "$CONTEXT" --hours "${2:-96}"
+    fi
+    exec "$PYTHON" "$ROOT_DIR/sustained_run.py" "$action" --context "$CONTEXT"
+    ;;
   deploy)
     command -v docker >/dev/null
     command -v kind >/dev/null
@@ -46,6 +57,12 @@ case "$command" in
   scenario|reset)
     name="${2:-normal}"
     [[ "$command" == reset ]] && name=normal
+    # A volatile /fault reset cannot remove a deployment-owned persistent fault.
+    persistent="$("${K[@]}" -n "$NAMESPACE" get deployment/payment-service -o 'jsonpath={.spec.template.spec.containers[0].env[?(@.name=="DEMO_PERSISTENT_FAULT_MODE")].value}')"
+    if [[ -n "$persistent" ]]; then
+      "${K[@]}" -n "$NAMESPACE" set env deployment/payment-service DEMO_PERSISTENT_FAULT_MODE- DEMO_PERSISTENT_FAULT_UNTIL_UTC- DEMO_PERSISTENT_FAULT_SCENARIO-
+      "${K[@]}" -n "$NAMESPACE" rollout status deployment/payment-service --timeout=120s
+    fi
     args=(control --scenario "$name")
     [[ -z "${3:-}" ]] || args+=(--duration "$3")
     "${K[@]}" -n "$NAMESPACE" exec -i deployment/order-service -- python /app/app.py "${args[@]}" < "$ROOT_DIR/scenarios.json"

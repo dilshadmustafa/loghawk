@@ -70,6 +70,84 @@ bash "$DEMO/run_demo.sh" scenario payment-errors 180
 
 Fault duration defaults to 180 seconds and is capped at 900 seconds. Fault expiry uses a monotonic clock, and the service automatically returns to normal. Starting another scenario first resets all three services. In-flight delayed requests can take another 1.2 seconds to finish.
 
+### Sustained incident for a multi-day exercise
+
+Use the separate sustained runner when you need the failure to remain available
+while you run the pipeline, investigate, and create a remediation plan:
+
+```bash
+cd /mnt/c/mywork/loghawk
+conda activate venv312
+python simulate_prod/kind_incident_demo/sustained_run.py run --hours 96
+```
+
+The runner requires the existing demo namespace, Docker, Kind, kubectl, and the
+environment containing `boto3` and `python-dotenv`. It checks S3 connectivity before
+changing the workload. It builds a uniquely tagged demo image and updates only
+payment-service to that image; the namespace and existing stored evidence are retained.
+
+| Phase | Duration and result |
+|---|---|
+| Normal traffic | Five minutes, exported as Train JSONL logs |
+| First incident capture | Five minutes after the payment fault rollout is ready, exported as Detect/raw JSONL logs |
+| Continued incident | Payment returns HTTP 503 until its fixed UTC expiry, at most 96 hours after activation, or until you stop it |
+| Continued archiving | Fresh snapshots every 30 minutes, with a copy of the original baseline in each new batch |
+
+Expect the first dataset after approximately ten minutes **plus image preparation,
+rollout, export and upload time**. Five minutes of training per service is a small
+baseline; Stage B anomalies and Stage C incidents are not guaranteed. The runner
+collects real request events and does not manufacture anomaly or incident files.
+
+The runner prints its state file under `data/kind-demo/sustained-<run-id>/` and the
+first `s3://loghawk-data/kind-demo-sustained-<run-id>/` batch. Use that batch's
+`train/` and `raw/` folders for Train-only followed by Detect-only, keeping the
+model output location consistent. Upload manifests are in `evidence/`.
+Later batches add a UTC timestamp to the batch name; existing S3 objects are not
+overwritten. Operator state and the original payment deployment are saved locally;
+do not attach operator fault settings as independent incident observations.
+
+For background operation on WSL, run the Python command using a named
+`systemd-run --user` service with the absolute venv312 Python path. Read its progress
+with `journalctl --user -u <unit>`, and inspect `run-state.json` for phases, exported
+windows, S3 locations and reported gaps. The helper must remain running to archive
+snapshots. Its transient user service does not automatically resume after a reboot.
+
+The persistent fault uses deployment environment variables:
+
+```text
+DEMO_PERSISTENT_FAULT_MODE=error
+DEMO_PERSISTENT_FAULT_UNTIL_UTC=<fixed timezone-aware expiry>
+DEMO_PERSISTENT_FAULT_SCENARIO=payment-errors-sustained
+```
+
+Pod restarts retain these settings and never extend the expiry. Windows locking
+does not itself stop traffic. Sleep, shutdown, stopped Docker/WSL, or an unavailable
+cluster interrupt traffic or archiving; no script can reconstruct logs that were
+not generated or were lost to rotation. The exporter reports current container
+start times and refuses windows crossing a restart; the helper records failed or
+missed snapshots as gaps. Current container logs may be exported after a previous
+restart when the requested window begins after the current container started.
+
+Inspect or end the persistent failure from the same Python environment:
+
+```bash
+python simulate_prod/kind_incident_demo/sustained_run.py status
+python simulate_prod/kind_incident_demo/sustained_run.py stop
+# Equivalent wrapper commands when DEMO_PYTHON resolves to venv312 Python:
+bash simulate_prod/kind_incident_demo/run_demo.sh sustained-status
+bash simulate_prod/kind_incident_demo/run_demo.sh sustained-stop
+```
+
+`stop` removes the persistent settings and waits for the payment rollout. The
+normal `reset` command, or starting a short scenario, also clears these settings.
+The archiver notices the change and exits without reapplying the fault. A restart
+alone does not fix this deliberately persistent configuration: a remediation plan
+should clear the configuration and verify application error rates and successful
+orders. Current LogHawk AI Remediation generates plans for review; it does not
+execute those plans. After recovery, capture a new window fully covered by the new
+payment container, verify recovery, and resolve any ongoing incident with the
+observed end time. Saved RCA snapshots retain their earlier cutoff and evidence.
+
 ```bash
 bash "$DEMO/run_demo.sh" scenario payment-timeout 180
 bash "$DEMO/run_demo.sh" reset
@@ -157,7 +235,7 @@ If your environment uses a different activation mechanism, activate the environm
 
 Without `--upload`, the exporter only saves local files under `data/kind-demo/<export-id>/`. Timestamps must include a timezone; windows are start-inclusive/end-exclusive and cannot extend into the future. Maximum window: two hours. Per-service export is capped at 8 MiB and 10,000 records.
 
-The exporter reads current pod logs. Export before deleting/restarting pods; Kubernetes log rotation can discard older records. It refuses restarted/replaced pods and an exhausted byte limit, and records first/last observed timestamps for you to review. It cannot reconstruct already rotated logs.
+The exporter reads current container logs. Export before deleting/restarting pods; Kubernetes log rotation can discard older records. It refuses a window that starts before the current container started, a container change during capture, or an exhausted byte limit. A previous restart is acceptable only when the current container covers the requested window. It records container start time, restart count and first/last observed event timestamps for review. It cannot reconstruct already rotated logs.
 
 ## 5. Capture a Detect window
 

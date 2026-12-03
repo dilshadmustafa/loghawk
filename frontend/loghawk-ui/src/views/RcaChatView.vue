@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter, onBeforeRouteUpdate } from "vue-router";
-import { ApiError, sendRcaMessage, confirmRcaCollector, retryRcaExplanation, regenerateRcaExplanation, getRcaProfiles, getRcaProgress, getCurrentUser, listInvestigations } from "../services/api";
+import { ApiError, sendRcaMessage, stopRcaRequest, confirmRcaCollector, retryRcaExplanation, regenerateRcaExplanation, reviewRcaExplanation, getRcaProfiles, getRcaProgress, getCurrentUser, listInvestigations } from "../services/api";
 import RcaLiveProgress from "../components/RcaLiveProgress.vue";
+import RcaRawCorrelationValidation from "../components/RcaRawCorrelationValidation.vue";
 import type { Investigation, RcaMessage, RcaAnswer, RcaExecutionSummary, RcaRawCorrelationReport, RcaMode, RcaProfile, RcaLiveProgress as Progress } from "../types/api";
 type ChatEntry = RcaMessage & { requestId?: string; execution?: RcaExecutionSummary; explanation?: RcaAnswer["explanation"] };
 type SavedRequest = { id: string; mode: RcaMode; model?: string; reasoningModel?: string; rawlogCorrelationModel?: string; startedAt: string; baseline: string; operationLabel: string; reviewArguments: boolean; redactEvidence: boolean; confirmationId?: string; explanationAttempts?: number; investigationId?: string };
@@ -77,6 +78,10 @@ const connectionMessage = ref("");
 const waitingForAction = ref(false);
 const operationLabel = ref("Submitting request");
 const finalResponse = ref<{ status: string; receivedAt: number } | null>(null);
+const stopping = ref(false);
+const canStopRca = computed(() => !!activeId.value && !finalResponse.value &&
+  (busy.value || uncertain.value || !!pending.value ||
+   ["PROCESSING", "EXPLAINING", "PENDING"].includes(progress.value?.status ?? "")));
 const conversation = computed(() => {
   const entries: { message?: ChatEntry; showProgress?: boolean }[] = messages.value.map(message => ({ message }));
   if (activeId.value) entries.splice(progressAnchor.value + 1, 0, { showProgress: true });
@@ -218,7 +223,7 @@ function receive(answer: RcaAnswer) {
   if (answer.explanation && answer.request_id) {
     for (const entry of messages.value) {
       if (entry.requestId === answer.request_id && entry.explanation) {
-        entry.explanation.can_retry = false; entry.explanation.can_regenerate = false;
+        entry.explanation.can_retry = false; entry.explanation.can_regenerate = false; entry.explanation.can_review = false;
       }
     }
   }
@@ -343,6 +348,25 @@ function beginTracking(id: string, label: string, previousRevision = "", restore
   timer = window.setTimeout(() => { void poll(current); }, 0);
   return current;
 }
+async function stopRca() {
+  if (!canStopRca.value || stopping.value) return;
+  const id = activeId.value;
+  confirmationId = ""; explanationAttempts = undefined;
+  const current = beginTracking(id, "Stopping RCA…", progress.value?.revision ?? "");
+  stopping.value = true;
+  try {
+    const answer = await stopRcaRequest(id);
+    if (isCurrent(current)) settle(answer, current);
+  } catch (e) {
+    if (isCurrent(current)) {
+      error.value = e instanceof Error ? e.message : "Stop could not be confirmed. Check RCA History; tracking continues.";
+      connectionMessage.value = "Stop has not been confirmed. Continuing to check the same request.";
+    }
+  } finally {
+    if (isCurrent(current)) stopping.value = false;
+  }
+}
+
 async function initialize() {
   ready.value = false; error.value = "";
   try {
@@ -435,7 +459,7 @@ async function send() {
     }
   } finally { if (isCurrent(current)) postInFlight = false; }
 }
-async function beginExisting(id: string, label: string, kind: "confirmation" | "explanation"): Promise<number | null> {
+async function beginExisting(id: string, label: string, kind: "confirmation" | "explanation" | "review"): Promise<number | null> {
   busy.value = true; error.value = "";
   try {
     // Capture the previous revision before POST so a poll cannot consume an old completed answer.
@@ -472,6 +496,16 @@ function rejectedAction(current: number, e: unknown) {
   } else {
     error.value += ". Checking the saved request for the action's outcome.";
   }
+}
+async function reviewExplanation(message: ChatEntry) {
+  if (busy.value || pending.value || uncertain.value || !message.requestId || !message.explanation?.can_review) return;
+  const current = await beginExisting(message.requestId, "Submitting conclusion review", "review");
+  if (current === null) return;
+  postInFlight = true;
+  try {
+    settle(await reviewRcaExplanation(message.requestId, retryReasoningModel.value || defaultReasoningModel.value), current);
+  } catch (e) { rejectedAction(current, e); }
+  finally { if (isCurrent(current)) postInFlight = false; }
 }
 async function retryExplanation(message: ChatEntry) {
   if (busy.value || pending.value || uncertain.value || !message.requestId) return;
@@ -677,6 +711,10 @@ async function decide(approved: boolean) {
                 <p v-if="event.raw_correlation.status">Report status: {{ event.raw_correlation.status.replaceAll('_', ' ') }}</p>
                 <p v-if="event.raw_correlation.error">{{ event.raw_correlation.error }}</p>
                 <p v-if="event.raw_correlation.notice">{{ event.raw_correlation.notice }}</p>
+                <RcaRawCorrelationValidation
+                  :report="event.raw_correlation"
+                  :citation-labels="message.execution.assessment_citations"
+                />
                 <dl class="raw-coverage"><div v-for="item in rawCoverage(event.raw_correlation)" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ item.value }}</dd></div></dl>
                 <p v-if="event.raw_correlation.next_cursor">More selected records remain available for a later correlation call.</p>
                 <template v-if="event.raw_correlation.assessment">
@@ -704,11 +742,14 @@ async function decide(approved: boolean) {
           <p>The assistant's narrative below is not execution confirmation.</p>
         </section>
         <div class="message-text">{{ message.content }}</div>
-        <div v-if="message.explanation?.can_retry || message.explanation?.can_regenerate">
+        <div v-if="message.explanation?.can_retry || message.explanation?.can_regenerate || message.explanation?.can_review">
           <div class="explanation-actions">
-            <button :disabled="busy || !!pending || uncertain" @click="retryExplanation(message)">
+            <button v-if="message.explanation?.can_retry || message.explanation?.can_regenerate" :disabled="busy || !!pending || uncertain" @click="retryExplanation(message)">
               {{ message.explanation?.can_regenerate
                 ? "Regenerate AI Explanation" : "Retry AI Explanation" }}
+            </button>
+            <button v-if="message.explanation?.can_review" :disabled="busy || !!pending || uncertain" @click="reviewExplanation(message)">
+              Review conclusion &amp; evidence
             </button>
             <label v-if="retryReasoningModels.length" class="explanation-model-control" :for="'retry-reasoning-model-' + message.requestId">
               Reasoning model
@@ -717,13 +758,19 @@ async function decide(approved: boolean) {
               </select>
             </label>
           </div>
-          <p>Uses the selected reasoning model and saved evidence. The API server's current reasoning timeout applies.
+          <p>Uses the selected reasoning model and saved evidence. Generation uses the reasoning timeout; optional review uses its separate review timeout.
             Collectors, RAG searches, and raw-log correlations will not run again; saved correlation reports are reused.</p>
+          <p v-if="message.explanation?.review_unavailable_reason">{{ message.explanation.review_unavailable_reason }}</p>
         </div>
       </article>
       <RcaLiveProgress v-if="showProgress" :request-id="activeId" :mode="requestMode" :progress="progress" :investigation-id="requestInvestigationId"
         :started-at="startedAt" :checked-at="checkedAt" :connection-message="connectionMessage"
         :waiting-for-action="waitingForAction" :operation-label="operationLabel" :final-response="finalResponse">
+        <template #actions>
+          <button v-if="canStopRca || stopping" class="btn" :disabled="stopping" @click="stopRca">
+            {{ stopping ? "Stopping RCA…" : "Stop RCA" }}
+          </button>
+        </template>
         <section v-if="pending?.pending" class="confirmation">
           <h2>{{ pending.pending.review_arguments === false
             ? "Confirm collector execution" : "Review input arguments" }}</h2>
