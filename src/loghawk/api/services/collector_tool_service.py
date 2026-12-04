@@ -227,6 +227,7 @@ def _progress(state, *, reason=None):
             state.get("reasoning_model", config.LH_LLM_REASONING_MODEL)),
         "model_turns": state.get("model_turns", 0),
         "discovery_calls": state["discovery_calls"],
+        "discovery_replays": state.get("discovery_replays", 0),
         "execution_requests": state["execution_requests"],
         "knowledge_searches": state.get("knowledge_searches", 0),
         "raw_correlation_calls": state.get("raw_correlation_calls", 0),
@@ -2493,13 +2494,29 @@ def _loop(request_id, state, userid):
                                     and all(isinstance(item, dict) and isinstance(item.get("arguments_schema"), dict)
                                             for item in saved["collectors"])):
                                 text = previous["content"]
+                        replayed = text is not None
                         if text is None:
                             text = _discover(state, arguments)
                             state["discovery_replies"][discovery_key] = call["id"]
+                        else:
+                            # The request was counted on entry; a complete saved reply
+                            # does not perform another catalog lookup.
+                            state["discovery_calls"] -= 1
+                            state["discovery_replays"] = state.get("discovery_replays", 0) + 1
+                            saved = json.loads(text)
+                            saved["discovery_reuse"] = {
+                                "lookup_performed": False,
+                                "notice": "Complete collector contracts are already supplied. "
+                                          "Use them for the next relevant action; do not repeat this lookup.",
+                            }
+                            text = _json(saved)
+                            _publish_progress(request_id, state, "preparing_model_input", deadline=deadline,
+                                              detail="Saved collector contracts reused; no catalogue lookup occurred.")
                         if previous_id:
                             state["discovery_recovery_marker"] = _discovery_progress(state)
                             state["discovery_recovery_prior_call_id"] = previous_id
-                        store.record(request_id, {"name": "list_collectors"}, redact(arguments), "COMPLETED", text)
+                        store.record(request_id, {"name": "list_collectors"}, redact(arguments), "COMPLETED", text,
+                                     tool_type="discovery_replay" if replayed else "discovery")
                         state.setdefault("discovery_ids", []).append(call["id"])
                         state["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": text})
                         continue

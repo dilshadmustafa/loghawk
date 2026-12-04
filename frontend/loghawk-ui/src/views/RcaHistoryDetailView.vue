@@ -77,8 +77,10 @@ const timeline = computed(() => {
     { id: r.id, at: r.created_at, label: "Request created", detail: `${r.userid} · ${r.origin_software}`, models: [] as RcaInvocation[] },
     ...r.events.map(e => ({
       id: e.id, at: e.started_at,
-      label: `${e.tool_type === "skill_activation" ? "Investigation skill activated" : isRawCorrelationEvent(e) ? "Raw-log correlation" : e.tool_type === "knowledge_search" ? "RAG search" : e.collector_name === "record_current_check" ? "Current application check" : e.collector_name} · ${currentCheckPresentation(e)?.status ?? e.status}`,
-      detail: currentCheckPresentation(e)
+      label: `${e.tool_type === "discovery_replay" ? "Saved collector contracts reused" : e.tool_type === "skill_activation" ? "Investigation skill activated" : isRawCorrelationEvent(e) ? "Raw-log correlation" : e.tool_type === "knowledge_search" ? "RAG search" : e.collector_name === "record_current_check" ? "Current application check" : e.collector_name} · ${currentCheckPresentation(e)?.status ?? e.status}`,
+      detail: e.tool_type === "discovery_replay"
+        ? "Saved collector contracts reused. No catalogue lookup or collector execution occurred."
+        : currentCheckPresentation(e)
         ? `${currentCheckPresentation(e)!.summary} ${currentCheckPresentation(e)!.auditNote}`
         : e.status === "REJECTED" && e.tool_type === "collector" &&
         e.result_text === "Duplicate collector/version/arguments request; no collector ran again. Use saved evidence or finish."

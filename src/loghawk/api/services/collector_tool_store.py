@@ -264,7 +264,11 @@ def execution_summary(request_id: str) -> dict:
     events = []
     counts = {"succeeded": 0, "failed": 0, "rejected": 0, "cancelled": 0, "running": 0}
     discovery_calls = 0
+    discovery_replays = 0
     for row in rows:
+        if row["tool_type"] == "discovery_replay":
+            discovery_replays += 1
+            continue
         if row["collector_name"] == "list_collectors" and row["status"] == "COMPLETED":
             discovery_calls += 1
             continue
@@ -307,7 +311,8 @@ def execution_summary(request_id: str) -> dict:
     if not parts:
         parts.append("No collector execution was recorded")
     return {"request_id": request_id, "request_status": request["status"],
-            "discovery_calls": discovery_calls, **counts, "awaiting_confirmation": waiting,
+            "discovery_calls": discovery_calls, "discovery_replays": discovery_replays,
+            **counts, "awaiting_confirmation": waiting,
             "evidence_redaction_enabled": evidence_redaction_enabled,
             "loop_progress": loop, "assessment": assessment,
             "assessment_citations": citation_labels,
@@ -636,6 +641,8 @@ def _raw_correlation_links(events, invocations, views) -> dict:
 def _activity_summary(event: dict) -> str:
     """Summarize bounded evidence metadata; never return collector payload fragments."""
     status, kind = event["status"], event["tool_type"]
+    if kind == "discovery_replay" and status == "COMPLETED":
+        return "Saved collector contracts reused. No catalogue lookup or collector execution occurred."
     if kind == "skill_activation" and status == "COMPLETED":
         arguments = event.get("arguments") or {}
         skills = arguments.get("skills", [])
