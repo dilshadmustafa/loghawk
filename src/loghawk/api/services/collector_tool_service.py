@@ -113,15 +113,18 @@ def redact_audit_metadata(value):
 
 def catalog() -> dict[str, dict]:
     result = {}
+    definitions = load_definitions()
     for item in registry.list_tasks(task_kind="collector"):
         if not item["approved"] or not item["enabled"] or item.get("execution_policy") not in AI_POLICIES:
             continue
-        if str(load_definitions().get(item["name"], {}).get("version")) != str(item["version"]):
+        definition = definitions.get(item["name"], {})
+        if str(definition.get("version")) != str(item["version"]):
             continue
         result["builtin_" + item["name"].replace("-", "_")] = {
             "name": item["name"], "version": str(item["version"]), "kind": "builtin",
             "policy": item["execution_policy"], "schema": validate_schema(item["arguments_schema"]),
             "description": item["description"][:1000],
+            "capabilities": list(definition.get("capabilities", [])),
         }
     for task in task_store2.list_tasks():
         artifact = task.get("latest_artifact") or {}
@@ -156,7 +159,7 @@ def _dispatcher_tools():
     return [
         {"type": "function", "function": {
             "name": "list_collectors",
-            "description": "Discover eligible collector contracts by name or capability; paginate using next_offset. For Prometheus metric names or labels, discover and execute prometheus-discover.",
+            "description": "Discover eligible collector contracts by name or capability; paginate using next_offset. For Prometheus use prometheus-query or prometheus-query-range with exact metrics from an applicable skill contract or saved evidence. Metric discovery is disabled; report missing metric information instead of guessing.",
             "parameters": DISCOVERY_SCHEMA,
         }},
         {"type": "function", "function": {
@@ -765,9 +768,10 @@ def _validated_execution_arguments(target, arguments):
     elif name in {"prometheus-query", "prometheus-query-range"}:
         if re.match(r"^\s*prometheus[-_]discover(?:\s|$)", checked["query"], re.IGNORECASE):
             raise ValueError(
-                "prometheus-discover is a collector operation, not PromQL. "
-                "Use list_collectors(query='prometheus-discover'), then execute "
-                "its returned collector ID/version with metric_names or metric_details arguments."
+                "prometheus-discover is not PromQL and metric discovery is disabled. "
+                "Use exact metric names, types and labels from an applicable skill contract "
+                "or saved evidence with an eligible query collector. Report missing metric "
+                "information rather than inventing names or requesting metric discovery."
             )
         try:
             promql_parser.parse(checked["query"])

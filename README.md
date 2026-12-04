@@ -2416,11 +2416,38 @@ The core API provides `list_skills()`, `snapshot_skills(names)` and `read_snapsh
 | Selected distinct skills per request | 3 |
 | Each `SKILL.md` | 24 KiB UTF-8 |
 | Each reference document | 16 KiB UTF-8 |
-| Total selected source documents and references | 64 KiB UTF-8 |
+| Each optional `loghawk.yaml` capability sidecar | 8 KiB UTF-8 |
+| Total selected source documents, sidecars and references | 64 KiB UTF-8 |
 
 These are source-loading limits, not token-budget guarantees. Future model integration must budget loaded instructions and references together with the full prompt. Selected bundled instructions are captured exactly, separately from incident-evidence redaction, so their hashes remain reproducible. The existing investigation snapshot size limit still applies.
 
-**Current status:** the bundled catalog is empty. New investigation snapshots contain a `skills` section; normal requests currently select none. UI/Console selection, collector capability resolution, model activation and the first operational skills will follow in separate changes. This foundation does not yet change RCA model behavior or fix the Prometheus handoff. No new database migration is needed; skill snapshots use the existing request snapshot JSON. `PyYAML>=6.0,<7` is declared in both dependency files.
+**Current status:** the catalog contains the bundled `prometheus-investigation` skill. Capability declaration, validation and pure resolution are implemented. UI/Console selection, automatic contract delivery and model activation are not yet connected; normal requests still select no skills. This stage does not yet change RCA model behavior or fix the Prometheus handoff. No new database migration is needed; skill snapshots use existing request snapshot JSON. `PyYAML>=6.0,<7` is declared in both dependency files.
+
+#### Skill capabilities and exact metric contracts
+
+The optional `loghawk.yaml` sidecar declares required/optional capabilities and an exact metric contract. It uses the same strict YAML loader as skill metadata. Snapshot capture freezes both the original sidecar text and its validated declaration; the content and package hashes cover that declaration. Built-in query collectors advertise installed capabilities in `builtin_tasks/manifest.json`:
+
+| Capability | Built-in collector |
+| --- | --- |
+| `prometheus.metrics.query` | `prometheus-query` |
+| `prometheus.metrics.query_range` | `prometheus-query-range` |
+
+`resolve_capabilities(skill_snapshot, eligible_collectors)` accepts the skill snapshot and the server's eligible collector catalog. It has no database, network or execution side effects. It returns every matching contract, exact IDs/versions, execution policies and complete argument schemas, along with missing required and optional capabilities. Multiple matches require target selection; the resolver does not guess environment or execute a collector. Missing required capabilities remain explicit. Resolution exceeding 32 KiB or eight matches per capability fails rather than truncating schemas. This limit is not a guarantee that the complete model prompt fits.
+
+Approval, enablement and execution-policy filtering remain in the existing server catalog. The resolver is an internal API: passing a fabricated catalog is not an authorization path, and real execution must recheck existing runner controls. This stage declares capabilities for the two built-in query collectors only; it does not infer capabilities from custom collector names or descriptions. No capability database column is introduced and no approval settings are changed.
+
+The bundled skill uses the `loghawk-kind-demo` instrumentation profile, verified against `simulate_prod/kind_incident_demo/app.py`:
+
+| Exact metric | Declared type | Exporter labels | Intended use |
+| --- | --- | --- | --- |
+| `demo_requests_total` | Counter | `service`, `status` | Traffic and HTTP outcome changes |
+| `demo_request_duration_seconds_bucket` | Histogram bucket | `service`, `le` | Latency quantiles |
+| `demo_request_duration_seconds_count` | Counter | `service` | Duration observation count |
+| `demo_request_duration_seconds_sum` | Counter | `service` | Observed duration sum in seconds |
+
+These declarations describe expected instrumentation, not proof of live samples, current failures or retained historical coverage. Another application requires its own explicit metric contract. Service names and time bounds come from the user's request and evidence; additional labels are not invented. The AI writes PromQL and interprets actual values. Missing or empty results preserve uncertainty rather than triggering guessed replacement metrics.
+
+**No `prometheus-discover` skill dependency or fallback:** the resolver excludes that collector, and the skill directs the model to query its exact declared metrics. Standalone `prometheus-discover` is now disabled in the manifest and this checkout's database registry; its sources and historical results remain available. RCA activation and contract delivery will be implemented separately under `LH-SKILLS-RCA-01`.
 
 **Temporary historical-evidence priority.** New investigation requests now capture `investigation_priority="historical_evidence"`. This supersedes current-query focus: attached historical evidence, raw-log correlation and relevant RAG/runbook searches take priority. Raw-log continuations and historical/configuration collectors are available while the current checkpoint remains pending, subject to existing permissions and budgets. Current-outcome collection is a secondary objective, not an exclusive scheduling gate. The initial automatic raw-log analysis and required checkpoint classification remain in place. Current-status and checkpoint validation are unchanged: without qualifying recent outcomes, impact remains `UNKNOWN`, and an unfinished required current check can still make the investigation `PARTIAL`. Original historical findings are retained. LLM Usage context-preparation metadata records `investigation_priority`; older saved requests retain their captured scheduling. This is a temporary policy, not a new environment setting.
 
@@ -2490,7 +2517,7 @@ step is added when the snapshot has no `raw-logs` sources. Older saved requests
 without the new scheduling version retain their captured ordering and prompts.
 Restart the API and start a New Chat to use the independent scheduling policy.
 
-**Prometheus discovery Version 3:** `scoped_metric_names` discovers names using exact observed `label_filters`, without requiring a guessed metric-name prefix. Repeated values for one label are OR alternatives; different label groups use AND. Values are literals, not user-written regex, and identical pairs are deduplicated. At most six input pairs remain allowed. At least one label group must contain only nonempty values; filters cannot override `__name__`. Use returned names and `metric_details` before building application queries. Empty or truncated results establish only a scoped discovery gap, not zero errors, recovery or coverage for every requested service. The Version 1/2 sources remain; the active manifest and registry use Version 3. The registry preserves administrator approval, enablement and execution policy during synchronization. After restarting the API, start a new request and verify Version 3 under Tasks & Collectors. Saved Version 2 results remain available; pending Version 2 requests must rediscover the installed version. Discovery retains bounded responses, coverage counts, HTTP diagnostics and execution-request accounting.
+**Prometheus discovery Version 3 (disabled):** its source and saved results are retained for compatibility. The manifest registers `prometheus-discover` disabled by default, and the existing checkout registry entry has been disabled. It is excluded from the eligible collector catalog and blocked from execution. Query collectors remain available. Registration preserves existing administrator enablement settings, so the manifest alone does not disable an existing entry. The committed Alembic migration `0027_disable_metric_discovery` applies that change once when the server database upgrades to head through the normal initialization path. It disables enabled built-in Python `prometheus-discover` entries regardless of version and preserves approval, execution policy and historical records. Already-disabled entries are unchanged, the Console database is excluded, and downgrade does not automatically re-enable discovery. New installations use the disabled manifest default. Restart the API after deploying the migration so the normal database initialization can apply it. New RCA guidance uses exact metric contracts or saved evidence and direct query collectors. Approval and execution policy are preserved; no collector code or historical evidence is deleted.
 
 **RCA-to-remediation basis:** new remediation snapshots freeze a structured
 `remediation_basis` containing the selected request/attempt, that exact attempt's
@@ -2792,7 +2819,7 @@ the server validates the request and executes it through deterministic code.
 |---|---|
 | `prometheus-query` | Read-only instant PromQL query |
 | `prometheus-query-range` | Historical PromQL query for an explicit incident interval |
-| `prometheus-discover` | Bounded metric-name, type and label discovery before constructing PromQL |
+| `prometheus-discover` | Disabled; source and historical metadata retained for compatibility |
 | `kubernetes-pods` | Pod names and status within a namespace |
 | `kubernetes-deployment-config` | Current deployment identity, images, replica counts and explicitly requested environment variables |
 | `jira-issue-search` | Read-only Jira issue search using JQL |
@@ -2851,85 +2878,35 @@ application errors/latency. `rate()` and `increase()` require counters
 or confirmed counter components. `kube_pod_info` is metadata; applying
 `rate()` to it does not measure application errors.
 
-Use the new `prometheus-discover` collector when saved evidence does not
-establish available metrics, types or label values:
+`prometheus-discover` is disabled. Use exact metric names, types and labels
+from an applicable skill metric contract or saved evidence. If a query collector
+contract is not already supplied, use `list_collectors` for `prometheus-query`
+or `prometheus-query-range` to obtain its eligible ID, version and argument
+schema. This discovers executable collector contracts, not metric names.
+The AI writes PromQL and requests execution; the server validates and executes.
 
-```json
-{"operation":"metric_names","metric_prefix":"kube_pod_","limit":5}
-```
+The bundled Kind-demo skill declares `demo_requests_total`,
+`demo_request_duration_seconds_bucket`, `demo_request_duration_seconds_count`
+and `demo_request_duration_seconds_sum`. These names are specific to that
+instrumentation profile, not universal customer application metrics. Skill
+selection and automatic contract delivery remain pending under LH-SKILLS-RCA-01;
+creating a bundled skill alone does not activate it in a chat. Without an
+applicable metric contract or saved metric evidence, report the specific missing
+information rather than invent names or fall back to disabled discovery.
 
-Then inspect a relevant metric, using the incident's actual UTC interval:
+A metric's labels or contract do not prove recent request failures. Query actual
+values over matching windows and compare traffic with failures. Counter changes
+use `rate`/`increase`; historical questions require historical query bounds.
+Empty results and failed queries preserve uncertainty, not zero errors or recovery.
 
-```json
-{"operation":"metric_details","metric_name":"kube_pod_status_ready","start_time":"2026-11-03T09:07:00Z","end_time":"2026-11-03T09:09:00Z","limit":5}
-```
-
-The examples illustrate the contract; discover names and labels for your own
-environment. Optional `label_filters` are a list of exact matches such
-as `[{"label":"namespace","value":"loghawk-demo"}]`. Use only observed
-values. Regex label matches are fully anchored: `pod=~"payment-service"`
-does not match generated pod names with suffixes. A pattern such as
-`payment-service-.*` is appropriate only when observed names justify it.
-The application pod labels on `kube_pod_status_ready` differ from the
-exporter target labels on `up{job="kube-state-metrics"}`.
-
-Discovery returns names or complete label sets, current metric type metadata,
-and explicit bounds/omissions. It uses the configured Prometheus URL and
-credentials from `.env_tools`, with no model-supplied URL or arbitrary
-PromQL. The default window is the preceding hour; historical discovery
-requires both timezone-aware timestamps and permits up to 24 hours.
-The result limit defaults to 5 and permits up to 20.
-
-**Discovery label filters (Version 3):** `scoped_metric_names` and `metric_details`
-use **OR within one label** and **AND between different labels**. For example:
-
-```json
-{"label_filters":[{"label":"namespace","value":"loghawk-demo"},{"label":"service","value":"order-service"},{"label":"service","value":"payment-service"}]}
-```
-
-This selects the observed namespace AND either service. The collector builds
-`{namespace="loghawk-demo",service=~"(order-service|payment-service)"}` and
-escapes each supplied value as a literal. Do not place regex in a value field.
-Multiple alternative groups are independent; they do not describe paired tuples.
-The original six-pair limit remains, and identical pairs are deduplicated before
-execution fingerprinting. Reordered or repeated identical pairs cannot request
-the same normalized scope again. Version 2 still rejects repeated label names.
-
-Audit evidence includes the generated selector, normalized label groups and
-matching semantics. Returned metric names describe the union and do not prove
-that every requested service has retained samples. Normal response limits,
-coverage counts and omissions still apply. A scope that passes validation can
-return no matching metrics; application log fields are only candidate labels.
-The API rejects invalid arguments before execution; standalone validation does
-so before sending a Prometheus request.
-
-**Recent versus historical discovery:** while a required current-application
-checkpoint is pending, supply explicit recent UTC bounds. Do not reuse the
-historical incident dates or round the end time into the future. A rejected time
-scope identifies the invalid/missing field, the server's allowed UTC interval,
-and a suggested recent start/end pair. The interval follows the existing policy:
-its lower bound is request capture time minus the saved lookback (normally five
-minutes), and its upper bound is the server's validation time. The suggested
-window uses up to the most recent five minutes within those bounds. These are
-validation-time examples, not saved incident dates or proof of current impact.
-Correct the arguments within existing budgets, or record a supported skip when
-genuinely blocked. Historical collection resumes after the current checkpoint
-is attempted or explicitly skipped. Argument correction does not automatically
-retry a collector or change the incident's time range.
-
-**Discovery metadata does not prove historical sample coverage.** Prometheus
-series/label endpoints may include series without samples inside the requested
-interval. Metric type metadata describes current targets and may be unavailable
-or ambiguous. Follow discovery with the appropriate metric query; for an old
-incident, use `prometheus-query-range` rather than substituting a current
-instant query.
-
-Discovery goes through the existing argument review, execution policy and
-audit controls. Each invocation consumes one collector execution, not one
-`list_collectors` discovery request; reuse saved results and reserve
-budget for the actual query. New installations register this collector with
-AI-Assisted policy, so execution confirmation is required. Existing saved
-collector permissions are retained.
+**When is a current check required?** The model classifies the user's intent.
+Asking whether a failure is still happening, whether recovery occurred or what
+current impact is requires a check. A historical-only question normally does
+not; attaching old incidents does not automatically request a current check.
+The user need not use the literal words "current check". Under temporary
+historical-evidence priority, requested current collection is secondary, but an
+unfinished required check still preserves UNKNOWN impact and can make the final
+investigation PARTIAL. Disabling discovery alone does not cause PARTIAL.
 
 These changes guide the model; they are not a complete PromQL semantic
 validator. An empty result can reflect labels or retention and does not prove

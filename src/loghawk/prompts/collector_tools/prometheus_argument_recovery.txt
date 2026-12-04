@@ -14,8 +14,11 @@ For operation_fields, omit forbidden fields and supply required fields.
 For recent_scope, use the latest server-provided recent window where the
 collector contract accepts explicit bounds. Never invent a future end time.
 For duplicate_request, use the saved result; do not repeat the same execution.
-For invalid_promql, correct the parser-reported syntax using observed metric
-names, types and labels. A valid expression does not prove available samples.
+For invalid_promql, correct the parser-reported syntax using exact metric
+names, types and labels from an applicable skill contract or saved evidence.
+prometheus-discover is disabled; do not request it as a recovery step. If the
+metric contract is missing, state the specific missing information rather
+than inventing names. A valid expression does not prove available samples.
 For schema_or_contract, inspect the returned contract and exact version.
 Do not assume that adding or removing fields will fix an eligibility problem.
 

@@ -1,0 +1,20 @@
+version: 1
+required_capabilities:
+  - prometheus.metrics.query
+optional_capabilities:
+  - prometheus.metrics.query_range
+metric_contract:
+  profile: loghawk-kind-demo
+  metrics:
+    - name: demo_requests_total
+      type: counter
+      labels: [service, status]
+    - name: demo_request_duration_seconds_bucket
+      type: histogram_bucket
+      labels: [service, le]
+    - name: demo_request_duration_seconds_count
+      type: counter
+      labels: [service]
+    - name: demo_request_duration_seconds_sum
+      type: counter
+      labels: [service]

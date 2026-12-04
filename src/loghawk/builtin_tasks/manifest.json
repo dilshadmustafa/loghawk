@@ -3,8 +3,9 @@
     {
       "name": "prometheus-query",
       "version": "1",
+      "capabilities": ["prometheus.metrics.query"],
       "display_name": "Prometheus query",
-      "description": "Read-only current instant PromQL query. Discover metric names, types and actual labels with prometheus-discover when unknown. up is scrape success; kube_pod_info is metadata, not pod/application health. Use readiness/restart or application metrics for those questions. rate/increase require counters. For historical incidents use prometheus-query-range. No shell commands.",
+      "description": "Read-only current instant PromQL query. Use exact metric names, types and labels from an applicable skill metric contract or saved evidence. Do not request prometheus-discover; report missing metric information instead. up is scrape success; kube_pod_info is metadata, not pod/application health. Use readiness/restart or application metrics for those questions. rate/increase require counters. For historical incidents use prometheus-query-range. No shell commands.",
       "arguments_schema": {
         "type": "object",
         "properties": {
@@ -12,7 +13,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 2000,
-            "description": "PromQL using observed metric names/types/labels. rate/increase require counters; kube_pod_info is metadata. Regexes match whole labels. For per-pod counter changes use sum by (pod) (increase(verified_counter_metric[5m])) after confirming the metric and pod label. Do not append by (pod) to rate/increase. Use prometheus-discover if unsure."
+            "description": "PromQL using exact metric names/types/labels from an applicable skill metric contract or saved evidence. rate/increase require counters; kube_pod_info is metadata. Regexes match whole labels. For per-pod counter changes use sum by (pod) (increase(verified_counter_metric[5m])) after confirming the metric and pod label. Do not append by (pod) to rate/increase. If metric information is missing, report the missing contract; do not invent names or request prometheus-discover."
           }
         },
         "required": [
@@ -30,8 +31,9 @@
     {
       "name": "prometheus-query-range",
       "version": "1",
+      "capabilities": ["prometheus.metrics.query_range"],
       "display_name": "Prometheus historical range query",
-      "description": "Read-only historical PromQL query for an explicit timezone-aware incident interval. Discover metric types and actual labels with prometheus-discover when unknown. rate/increase require counters; metadata and up do not prove application health. Maximum 24 hours, 300 inclusive evaluation points per series and 10 returned series. Increase step for longer ranges. Retention and series limits can omit evidence; an empty result does not prove zero errors.",
+      "description": "Read-only historical PromQL query for an explicit timezone-aware incident interval. Use exact metric names, types and labels from an applicable skill metric contract or saved evidence. Do not request prometheus-discover; report missing metric information instead. rate/increase require counters; metadata and up do not prove application health. Maximum 24 hours, 300 inclusive evaluation points per series and 10 returned series. Increase step for longer ranges. Retention and series limits can omit evidence; an empty result does not prove zero errors.",
       "arguments_schema": {
         "type": "object",
         "properties": {
@@ -39,7 +41,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 2000,
-            "description": "PromQL using observed metric names/types/labels. rate/increase require counters; kube_pod_info is metadata. Regexes match whole labels. For per-pod counter changes use sum by (pod) (increase(verified_counter_metric[5m])) after confirming the metric and pod label. Do not append by (pod) to rate/increase. Use prometheus-discover if unsure."
+            "description": "PromQL using exact metric names/types/labels from an applicable skill metric contract or saved evidence. rate/increase require counters; kube_pod_info is metadata. Regexes match whole labels. For per-pod counter changes use sum by (pod) (increase(verified_counter_metric[5m])) after confirming the metric and pod label. Do not append by (pod) to rate/increase. If metric information is missing, report the missing contract; do not invent names or request prometheus-discover."
           },
           "start_time": {
             "type": "string",
@@ -79,7 +81,7 @@
       "name": "prometheus-discover",
       "version": "3",
       "display_name": "Prometheus metric and label discovery",
-      "description": "Read-only Prometheus discovery Version 3. metric_names requires a literal metric_prefix; scoped_metric_names finds names using exact observed label_filters without guessing a prefix. Repeated values of the same label use OR; different labels use AND. Values are literals, not user regex; identical pairs are deduplicated. At most six input pairs; at least one label group must contain only nonempty values. metric_details inspects an exact discovered metric_name and its label sets. Omit incompatible fields. Supply start_time/end_time for explicit recent or historical scopes (max 24h); otherwise default is last hour. Discovery is metadata, not application health or proof of retained samples or coverage for every requested service. Limits may omit names. Counts as a collector execution.",
+      "description": "Disabled by default. Read-only Prometheus discovery Version 3 retained for saved evidence compatibility. RCA uses explicit metric contracts and direct query collectors. metric_names requires a literal metric_prefix; scoped_metric_names finds names using exact observed label_filters without guessing a prefix. Repeated values of the same label use OR; different labels use AND. Values are literals, not user regex; identical pairs are deduplicated. At most six input pairs; at least one label group must contain only nonempty values. metric_details inspects an exact discovered metric_name and its label sets. Omit incompatible fields. Supply start_time/end_time for explicit recent or historical scopes (max 24h); otherwise default is last hour. Discovery is metadata, not application health or proof of retained samples or coverage for every requested service. Limits may omit names. Counts as a collector execution.",
       "arguments_schema": {
         "type": "object",
         "properties": {
@@ -158,7 +160,7 @@
       "source_file": "collector_tasks/prometheus_discovery3.py",
       "execution_policy": "ai-assisted",
       "approved": true,
-      "enabled": true
+      "enabled": false
     },
     {
       "name": "kubernetes-pods",

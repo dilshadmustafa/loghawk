@@ -8,9 +8,12 @@ import re
 
 import yaml
 
+from .capabilities import validate_capability_declaration
+
 MAX_SELECTED_SKILLS = 3
 MAX_SKILL_BYTES = 24 * 1024
 MAX_REFERENCE_BYTES = 16 * 1024
+MAX_CAPABILITY_BYTES = 8 * 1024
 MAX_SNAPSHOT_BYTES = 64 * 1024
 MAX_CATALOG_BYTES = 16 * 1024
 MAX_CATALOG_SKILLS = 100
@@ -139,11 +142,27 @@ def _document(name):
     }, size
 
 
+def _capability_sidecar(name):
+    root = _skill_root(name)
+    resource = root.joinpath("loghawk.yaml")
+    if not resource.is_file():
+        return None, 0
+    text, size = _read(resource, MAX_CAPABILITY_BYTES, boundary=root)
+    try:
+        declaration = yaml.load(text, Loader=_SkillYamlLoader)
+    except yaml.YAMLError as exc:
+        raise ValueError("Skill capability YAML is invalid: " + name) from exc
+    return {"path": "loghawk.yaml", "content": text,
+            "content_sha256": sha256(text.encode("utf-8")).hexdigest(),
+            "declaration": validate_capability_declaration(declaration)}, size
+
+
 def list_skills() -> list[dict]:
     """Return bounded, validated metadata; do not expose instructions or execute code."""
     result = []
     for name in _catalog_names():
         document, _ = _document(name)
+        _capability_sidecar(name)  # Validate metadata without exposing its full content.
         result.append({key: document[key] for key in ("name", "description", "version")})
     return result
 
@@ -164,7 +183,12 @@ def snapshot_skills(names: list[str]) -> dict:
     total = 0
     for name in selected:
         document, size = _document(name)
-        total += size
+        sidecar, sidecar_size = _capability_sidecar(name)
+        total += size + sidecar_size
+        if sidecar is not None:
+            document["capability_contract"] = sidecar["declaration"]
+            document["capability_contract_source"] = {
+                key: value for key, value in sidecar.items() if key != "declaration"}
         if total > MAX_SNAPSHOT_BYTES:
             raise ValueError("Captured skill content exceeds 64 KiB.")
         root = _skill_root(name)

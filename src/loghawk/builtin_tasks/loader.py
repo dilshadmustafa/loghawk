@@ -5,6 +5,7 @@ from pathlib import Path, PurePosixPath
 import re
 
 from loghawk.builtin_tasks.contracts import validate_schema, validate_arguments as validate_schema_arguments
+from loghawk.skills.capabilities import validate_capabilities
 
 ROOT = Path(__file__).resolve().parent
 KINDS = {"general", "collector", "remediation", "rollback"}
@@ -50,6 +51,9 @@ def load_definitions():
             item.setdefault(field, False)
             if not isinstance(item[field], bool):
                 raise ValueError(f"{field} must be boolean: {name}")
+        item["capabilities"] = validate_capabilities(item.get("capabilities", []))
+        if item["capabilities"] and item["task_kind"] != "collector":
+            raise ValueError("Only collectors can declare evidence capabilities: " + name)
         item["arguments_schema"] = validate_schema(item.get("arguments_schema"))
         _source_path(item)
         definitions[name] = item
