@@ -106,7 +106,7 @@ const timeline = computed(() => {
     ...p.events.filter(e => e.collector_name !== "request_settings").map(e => ({
       id: e.id, at: e.started_at, status: currentCheckPresentation(e)?.status ?? e.status,
       auditNote: currentCheckPresentation(e)?.auditNote ?? null,
-      label: isRawCorrelationEvent(e) ? "Raw-log correlation" : e.tool_type === "knowledge_search" ? "Runbook search" : e.collector_name === "list_collectors" ? "Collector discovery" : e.collector_name === "record_current_check" ? "Current application check" : e.collector_name,
+      label: e.tool_type === "skill_activation" ? "Investigation skill activated" : isRawCorrelationEvent(e) ? "Raw-log correlation" : e.tool_type === "knowledge_search" ? "Runbook search" : e.collector_name === "list_collectors" ? "Collector discovery" : e.collector_name === "record_current_check" ? "Current application check" : e.collector_name,
       summary: currentCheckPresentation(e)?.summary ?? e.summary,
       arguments: e.arguments, runId: e.run_id,
       context: null as Record<string, unknown> | null, timeout: undefined as number | undefined,

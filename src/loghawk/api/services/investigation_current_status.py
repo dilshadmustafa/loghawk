@@ -256,6 +256,11 @@ def validate_check(value, previous, snapshot, events, *, limits, counts, remaini
     if status == "pending":
         if ids or result["skip_reason"] != "none":
             raise ValueError("A pending check has no execution IDs or skip reason yet.")
+        if previous:
+            raise ValueError(
+                "The current check is already classified. Repeating pending does not collect "
+                "evidence. Use available collector contracts to request application outcomes, "
+                "record a supported skip, or finish with current impact unverified.")
     elif status == "attempted":
         if not ids or result["skip_reason"] != "none":
             raise ValueError("An attempted check needs recorded collector call IDs and skip_reason=none.")

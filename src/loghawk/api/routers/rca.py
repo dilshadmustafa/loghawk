@@ -4,12 +4,14 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, StrictBool
 from loghawk.api.routers.auth import require_webui_user
+from loghawk.skills import list_skills
 from loghawk.api.services import assistant_chat_service, collector_tool_service, collector_tool_store, rca_profiles
 
 router = APIRouter(dependencies=[Depends(require_webui_user)])
 
 class ChatRequest(BaseModel):
     messages: list[dict[str, str]] = Field(min_length=1)
+    skill_names: list[str] = Field(default_factory=list, max_length=3)
     review_arguments: StrictBool = False
     redact_evidence: StrictBool = True
     investigation_id: str | None = Field(default=None, max_length=64)
@@ -31,7 +33,7 @@ class ExplanationRequest(BaseModel):
 def chat(body: ChatRequest, user: dict = Depends(require_webui_user)) -> dict:
     try:
         return assistant_chat_service.chat(
-            body.messages, user["userid"], origin_software="web",
+            body.messages, user["userid"], origin_software="web", skill_names=body.skill_names,
             review_arguments=body.review_arguments, redact_evidence=body.redact_evidence,
             investigation_id=body.investigation_id, mode=body.mode, model=body.model,
             reasoning_model=body.reasoning_model,
@@ -48,6 +50,11 @@ def chat(body: ChatRequest, user: dict = Depends(require_webui_user)) -> dict:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+@router.get("/skills")
+def skills() -> dict:
+    return {"skills": list_skills()}
+
 
 @router.get("/profiles")
 def profiles() -> dict:

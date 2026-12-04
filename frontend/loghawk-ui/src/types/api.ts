@@ -492,3 +492,5 @@ export interface Incident {
   investigations: {id: string; problem: string; status: string; created_at: string}[];
   sources: IncidentEvidenceSource[];
 }
+
+export interface RcaSkill { name: string; description: string; version: string }

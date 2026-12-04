@@ -1,1 +1,2 @@
 Your previous response did not execute anything. Issue a native tool call now: discover if needed, execute with the supplied arguments, or use the offered finish/stop tool to report missing information or inability to proceed. Do not announce that execution is underway.
+Do not repeat an unchanged pending current-check declaration. Reuse supplied collector contracts. If metric information is missing, search relevant documentation or finish with that limitation.

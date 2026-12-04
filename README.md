@@ -2405,7 +2405,7 @@ Requests without the recorded model-call-to-audit mapping are not compacted.
 LLM Usage records rejected_history_compaction; prepared-input details retain
 the exact summary supplied to the model.
 
-### Skills foundation (implementation in progress)
+### Investigation skills
 
 LogHawk now has a shared instruction-only skill loader in `src/loghawk/skills/`. The explicit `catalog.json` allowlist names bundled packages under `packages/<skill-name>/SKILL.md`. Each skill uses YAML frontmatter containing its matching `name` and a nonempty `description`, followed by Markdown instructions. An optional string `metadata.version` identifies the version; otherwise the source content hash identifies it. Direct `references/*.md` documents are supported. Declared `allowed-tools` metadata grants no execution permissions. Scripts are not executed by this loader.
 
@@ -2421,7 +2421,20 @@ The core API provides `list_skills()`, `snapshot_skills(names)` and `read_snapsh
 
 These are source-loading limits, not token-budget guarantees. Future model integration must budget loaded instructions and references together with the full prompt. Selected bundled instructions are captured exactly, separately from incident-evidence redaction, so their hashes remain reproducible. The existing investigation snapshot size limit still applies.
 
-**Current status:** the catalog contains the bundled `prometheus-investigation` skill. Capability declaration, validation and pure resolution are implemented. UI/Console selection, automatic contract delivery and model activation are not yet connected; normal requests still select no skills. This stage does not yet change RCA model behavior or fix the Prometheus handoff. No new database migration is needed; skill snapshots use existing request snapshot JSON. `PyYAML>=6.0,<7` is declared in both dependency files.
+**Current status:** RCA Chat supports explicit skill selection and server-resolved collector contracts. The catalog contains the bundled `prometheus-investigation` skill for the LogHawk Kind demo. Hawk Console skill-selection commands remain a separate follow-up. No database migration is needed for activation; existing request settings, snapshots and audit events retain the skill information. `PyYAML>=6.0,<7` is declared in both dependency files.
+
+#### Select and track a skill in RCA Chat
+
+1. Below **Model routing**, choose an **Investigation skill** before the first message. **None / General RCA** is the default. Choose **Prometheus Investigation** only for the matching Kind-demo instrumentation profile.
+2. Send the message. The selection stays fixed until **New Chat**. Each follow-up creates a fresh RCA request with the same selected skill names and captures the installed skill version for that request.
+3. The server freezes the instructions, version, package hash, reference contents and metric contract, then resolves eligible query collectors. Their exact IDs, versions, execution policies and complete argument schemas are supplied to the investigation model. No `prometheus-discover` call is required or permitted.
+4. The model chooses and requests queries. Existing validation, permissions, confirmation, review and execution limits still apply. Activation does not execute a collector or consume a collector execution. Missing required capabilities are reported explicitly; no discovery fallback is used.
+
+**Live investigation** and **RCA Request History** show **Investigation skill activated**, including resolved-contract counts. Expand its saved arguments/details for skill versions, package hashes and missing capabilities. Activation is methodology and contract delivery, not infrastructure evidence. Query results remain separate collector events.
+
+Skill instructions and resolved contracts are included once in each prepared investigation input and counted in the complete prompt budget. They are not silently truncated to fit. Context preparation records `skill_context`; saved evidence views ending in `_skill_input` preserve the exact prepared instruction and contract blocks. Reference files are captured and inventoried, but are not automatically injected in full. Explanation and retries retain the request's frozen activation; the explanation model receives methodology and metric contracts without executable collector schemas. The separate raw-log correlation model keeps its own input.
+
+Selecting a skill preserves historical-evidence priority. It does not force current queries or establish application health: measured outcomes are still required. Requests without a skill continue with general RCA instructions and normal collector discovery.
 
 #### Skill capabilities and exact metric contracts
 
@@ -2447,7 +2460,7 @@ The bundled skill uses the `loghawk-kind-demo` instrumentation profile, verified
 
 These declarations describe expected instrumentation, not proof of live samples, current failures or retained historical coverage. Another application requires its own explicit metric contract. Service names and time bounds come from the user's request and evidence; additional labels are not invented. The AI writes PromQL and interprets actual values. Missing or empty results preserve uncertainty rather than triggering guessed replacement metrics.
 
-**No `prometheus-discover` skill dependency or fallback:** the resolver excludes that collector, and the skill directs the model to query its exact declared metrics. Standalone `prometheus-discover` is now disabled in the manifest and this checkout's database registry; its sources and historical results remain available. RCA activation and contract delivery will be implemented separately under `LH-SKILLS-RCA-01`.
+**No `prometheus-discover` skill dependency or fallback:** the resolver excludes that collector, and the skill directs the model to query its exact declared metrics. Standalone `prometheus-discover` is now disabled in the manifest and this checkout's database registry; its sources and historical results remain available. RCA Chat now activates explicitly selected skills and supplies eligible contracts directly.
 
 **Temporary historical-evidence priority.** New investigation requests now capture `investigation_priority="historical_evidence"`. This supersedes current-query focus: attached historical evidence, raw-log correlation and relevant RAG/runbook searches take priority. Raw-log continuations and historical/configuration collectors are available while the current checkpoint remains pending, subject to existing permissions and budgets. Current-outcome collection is a secondary objective, not an exclusive scheduling gate. The initial automatic raw-log analysis and required checkpoint classification remain in place. Current-status and checkpoint validation are unchanged: without qualifying recent outcomes, impact remains `UNKNOWN`, and an unfinished required current check can still make the investigation `PARTIAL`. Original historical findings are retained. LLM Usage context-preparation metadata records `investigation_priority`; older saved requests retain their captured scheduling. This is a temporary policy, not a new environment setting.
 
@@ -2625,6 +2638,10 @@ These are ceilings; an investigation can finish earlier. Quality permits more ev
 **Live activity:** RCA Chat polls authenticated request progress about every two seconds and displays the current step, total and step elapsed time, investigation and explanation budgets, counters, and saved activity. Expand activity to inspect redacted arguments, evidence summaries, execution run IDs and failures. Successful execution with no matching data is shown separately from a failed execution. Confirm or cancel a pending collector in the same request. Refresh reconnects using its saved tracking ID; repeated submissions with that ID do not execute the request again. While a model response is pending, the panel reports the wait and applicable timeout; it does not infer internal model reasoning or a completion percentage.
 
 Pending confirmation saves the conversation, evidence references, remaining processing time, counters, duplicate tracking and queued actions in `llm_tool_requests.state_json`. Confirm continues the same request. Cancel skips that proposed collector and lets the investigation assess previous evidence or choose another action. Human waiting time is excluded from `LH_LLM_TOOL_TIMEOUT_SECONDS`; pending confirmations retain their existing expiry. Confirmations never reset request limits, even after a server restart.
+
+**No-progress recovery:** A native tool call alone does not establish progress. After processing each investigation turn, LogHawk checks for newly supplied collector contracts, accepted collector execution requests, new RAG/raw-log analysis attempts, or a checkpoint status change. Rejected arguments, narration and repeated pending declarations do not reset recovery. Three consecutive model turns without progress trigger one finish-only finalization attempt within the remaining model-turn and time budgets. If it cannot produce a validated assessment, planning stops and saved evidence is retained. Unverified current impact remains unverified; the stop message identifies the lack of progress rather than recommending a larger mode. LLM Usage context-preparation details record `no_progress_turns` and the finalization reason. This bounds repetition, not the duration of individual calls.
+
+The initial pending current-check declaration is accepted. Later pending declarations, including reworded reasons, are rejected without replacing the saved checkpoint; rejected attempts remain in RCA History. The model must collect application outcomes, record a supported skip or finish with the gap. Stage A/B feature names such as `http_5xx_count`, `error_rate` and `timeout_count` do not establish Prometheus metric names or types. PromQL must use an applicable metric contract or saved Prometheus evidence; missing metric information should lead to a relevant documentation search or an explicit limitation.
 
 **History and results:** RCA Chat, RCA History and Hawk Console RCA Output show investigation progress and the saved assessment. Timeline distinguishes investigation evaluation, raw-log correlation, narration correction, collector execution, RAG search and explanation. Only collector events contribute to collector success/failure counts. Assessment references are checked against selected snapshot records, saved collector results and retrieved excerpts. This validates provenance, not the correctness of an AI interpretation.
 
@@ -2889,7 +2906,7 @@ The bundled Kind-demo skill declares `demo_requests_total`,
 `demo_request_duration_seconds_bucket`, `demo_request_duration_seconds_count`
 and `demo_request_duration_seconds_sum`. These names are specific to that
 instrumentation profile, not universal customer application metrics. Skill
-selection and automatic contract delivery remain pending under LH-SKILLS-RCA-01;
+selection and automatic contract delivery are available through the Investigation skill selector;
 creating a bundled skill alone does not activate it in a chat. Without an
 applicable metric contract or saved metric evidence, report the specific missing
 information rather than invent names or fall back to disabled discovery.

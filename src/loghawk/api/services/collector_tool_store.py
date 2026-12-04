@@ -636,6 +636,14 @@ def _raw_correlation_links(events, invocations, views) -> dict:
 def _activity_summary(event: dict) -> str:
     """Summarize bounded evidence metadata; never return collector payload fragments."""
     status, kind = event["status"], event["tool_type"]
+    if kind == "skill_activation" and status == "COMPLETED":
+        arguments = event.get("arguments") or {}
+        skills = arguments.get("skills", [])
+        count = arguments.get("collector_count", 0)
+        missing = arguments.get("missing_required_capabilities", [])
+        return (f"{len(skills)} skill(s) activated; {count} eligible query contracts resolved. "
+                + (f"{len(missing)} required capability/capabilities unavailable. " if missing else "")
+                + "No collector executed during activation.")
     if status == "AWAITING_CONFIRMATION":
         return "Awaiting confirmation."
     if status in {"RUNNING", "EXPLANATION_RUNNING"}:

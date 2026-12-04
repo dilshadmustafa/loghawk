@@ -68,7 +68,7 @@ const hasRawCorrelation = computed(() => !!(record.value?.investigation ||
   (record.value?.execution.loop_progress?.raw_correlation_calls ?? 0) > 0));
 const explanations = computed(() => record.value?.events.filter(e => e.status.startsWith("EXPLANATION_")) ?? []);
 const collectors = computed(() => record.value?.events.filter(e =>
-  !e.status.startsWith("EXPLANATION_") && (e.tool_type ? ["collector", "knowledge_search", "raw_correlation", "current_check"].includes(e.tool_type) : !["list_collectors", "request_settings", "stop_without_execution"].includes(e.collector_name))) ?? []);
+  !e.status.startsWith("EXPLANATION_") && (e.tool_type ? ["collector", "knowledge_search", "raw_correlation", "current_check", "skill_activation"].includes(e.tool_type) : !["list_collectors", "request_settings", "stop_without_execution"].includes(e.collector_name))) ?? []);
 const timeline = computed(() => {
   const r = record.value;
   if (!r) return [];
@@ -77,7 +77,7 @@ const timeline = computed(() => {
     { id: r.id, at: r.created_at, label: "Request created", detail: `${r.userid} · ${r.origin_software}`, models: [] as RcaInvocation[] },
     ...r.events.map(e => ({
       id: e.id, at: e.started_at,
-      label: `${isRawCorrelationEvent(e) ? "Raw-log correlation" : e.tool_type === "knowledge_search" ? "RAG search" : e.collector_name === "record_current_check" ? "Current application check" : e.collector_name} · ${currentCheckPresentation(e)?.status ?? e.status}`,
+      label: `${e.tool_type === "skill_activation" ? "Investigation skill activated" : isRawCorrelationEvent(e) ? "Raw-log correlation" : e.tool_type === "knowledge_search" ? "RAG search" : e.collector_name === "record_current_check" ? "Current application check" : e.collector_name} · ${currentCheckPresentation(e)?.status ?? e.status}`,
       detail: currentCheckPresentation(e)
         ? `${currentCheckPresentation(e)!.summary} ${currentCheckPresentation(e)!.auditNote}`
         : e.status === "REJECTED" && e.tool_type === "collector" &&
@@ -229,8 +229,9 @@ function download() {
         <p v-if="record.settings?.redact_evidence !== false">Sensitive-value redaction was enabled. Saved collector results, arguments, failure diagnostics, and rejected tool arguments are redacted; redacted collector evidence is sent to the model. Evidence may also be compacted for model input or limited by its source/runner. While awaiting confirmation, the API temporarily retains exact arguments for up to 10 minutes so execution can resume; that pending state is not controlled by this setting. Character counts are not token counts.</p>
         <p v-else>Sensitive-value redaction was disabled. Collector results, arguments, failure diagnostics, and rejected tool arguments may contain sensitive values in RCA History; collector evidence is also sent to the configured model unredacted. Evidence may still be compacted for model input or limited by its source/runner. While awaiting confirmation, the API temporarily retains exact arguments for up to 10 minutes so execution can resume. Character counts are not token counts.</p>
         <article v-for="event in collectors" :key="event.id">
-          <h2>{{ event.tool_type === "raw_correlation" || event.collector_name === "analyze_raw_logs" ? "Raw-log correlation" : event.tool_type === "knowledge_search" ? "RAG search" : event.collector_name === "record_current_check" ? "Current application check" : event.collector_name }}<template v-if="!currentCheckPresentation(event)"> · Version {{ event.collector_version }}</template> · {{ currentCheckPresentation(event)?.status ?? event.status }}</h2>
+          <h2>{{ event.tool_type === "skill_activation" ? "Investigation skill activated" : event.tool_type === "raw_correlation" || event.collector_name === "analyze_raw_logs" ? "Raw-log correlation" : event.tool_type === "knowledge_search" ? "RAG search" : event.collector_name === "record_current_check" ? "Current application check" : event.collector_name }}<template v-if="!currentCheckPresentation(event)"> · Version {{ event.collector_version }}</template> · {{ currentCheckPresentation(event)?.status ?? event.status }}</h2>
           <p v-if="event.status === 'FAILED' && (event.tool_type === 'collector' || !event.tool_type) && firstSavedErrorLine(event.result_text)" class="alert failure">Failure: {{ firstSavedErrorLine(event.result_text) }}</p>
+          <p v-if="event.tool_type === 'skill_activation'">Instructions and eligible contracts were captured for this request. This is not incident evidence; no collector executed during activation. Skill versions, package hashes and missing capabilities are recorded below.</p>
           <p v-if="event.tool_type === 'knowledge_search'">Saved document excerpts are background guidance, not live observations. Source, content hash and excerpt truncation are recorded below.</p>
           <template v-if="currentCheckPresentation(event)">
             <p>{{ currentCheckPresentation(event)!.summary }}</p>

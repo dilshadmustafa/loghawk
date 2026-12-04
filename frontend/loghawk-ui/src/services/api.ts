@@ -222,14 +222,16 @@ export const sendRcaMessage = (
   model?: string,
   reasoningModel?: string,
   rawlogCorrelationModel?: string,
+  skillNames: string[] = [],
 ) => request<import("../types/api").RcaAnswer>("/rca/chat", {
   method: "POST", body: JSON.stringify({
     messages, review_arguments: reviewArguments, redact_evidence: redactEvidence,
     investigation_id: investigationId || null, mode, model, reasoning_model: reasoningModel,
-    rawlog_correlation_model: rawlogCorrelationModel,
+    rawlog_correlation_model: rawlogCorrelationModel, skill_names: skillNames,
     request_id: requestId,
   }),
 });
+export const getRcaSkills = () => request<{ skills: import("../types/api").RcaSkill[] }>("/rca/skills");
 export const getRcaProfiles = () => request<import("../types/api").RcaProfiles>("/rca/profiles");
 export const getRcaProgress = (requestId: string, signal?: AbortSignal) =>
   request<import("../types/api").RcaLiveProgress>(`/rca/chat/${encodeURIComponent(requestId)}/progress`, { signal });

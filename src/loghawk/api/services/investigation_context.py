@@ -1,5 +1,6 @@
 """Capture immutable, redacted request inputs and prepare bounded model context."""
 import json
+from copy import deepcopy
 import re
 from datetime import datetime
 from uuid import uuid4
@@ -11,7 +12,9 @@ from loghawk.prompts.loader import prompt_snapshot
 from loghawk.skills import snapshot_skills
 from loghawk.api.services.collector_evidence import bounded_json, prepare_model_evidence
 
-def capture(key,userid,request_id,question,redact,conversation=None,skill_names=None):
+def capture(key,userid,request_id,question,redact,conversation=None,skill_names=None,skill_snapshot=None):
+    if skill_names is not None and skill_snapshot is not None:
+        raise ValueError("Supply selected skill names or a prepared snapshot, not both.")
     with connect("server") as db:
         inv=store.require(db,key,{"userid":userid},write=True)
         context={"investigation_id":key,"captured_at":utc_now(),"question":question,"conversation":conversation or [],
@@ -93,7 +96,8 @@ def capture(key,userid,request_id,question,redact,conversation=None,skill_names=
             context["evidence"].append(item)
         context=redact(context)
         # Bundled instructions are not incident evidence; retain exact content and hashes.
-        context["skills"] = snapshot_skills([] if skill_names is None else skill_names)
+        context["skills"] = (deepcopy(skill_snapshot) if skill_snapshot is not None
+                             else snapshot_skills([] if skill_names is None else skill_names))
         encoded=store.encode(context)
         if len(encoded.encode("utf-8"))>8*1024*1024:
             raise ValueError("Selected investigation context exceeds 8 MiB. Select fewer source records before asking a question.")

@@ -24,6 +24,7 @@ from loghawk.builtin_tasks.contracts import validate_arguments, validate_schema
 from loghawk.llm import get_llm_client
 from loghawk.llm.client import _chat_model, EmptyToolResponseError
 from loghawk.prompts.loader import load_prompt
+from loghawk.skills import runtime as skill_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -441,6 +442,13 @@ def _discovery_progress(state):
     return [state.get("execution_requests", 0), len(state.get("knowledge_fingerprints", [])),
             state.get("raw_correlation_calls", 0),
             (state.get("current_check") or {}).get("status")]
+
+
+def _investigation_progress_marker(state):
+    """Track accepted work and newly supplied contracts, not tool-call syntax."""
+    return _discovery_progress(state) + [
+        [[key, str(target.get("version", ""))]
+         for key, target in sorted(state.get("catalog", {}).items())]]
 
 
 def _discovery_recovery_active(state):
@@ -1776,6 +1784,10 @@ def _older_tool_reasoning(messages, call_ids, rejected, recorded):
 
 def _prepare_loop_inputs(request_id, state, tools):
     base = deepcopy(state["messages"])
+    skill_instructions, skill_data = skill_runtime.model_context(
+        state.get("skill_activation"), include_contracts=True)
+    if skill_data is not None:
+        skill_data = _audit_copy(skill_data, state.get("redact_evidence", True))
     discovery_ids = set(state.get("discovery_ids", []))
     discovery_compacted = 0
     snapshot = state.get("investigation_context")
@@ -1930,6 +1942,14 @@ def _prepare_loop_inputs(request_id, state, tools):
 
     def build(prepared_context, views):
         messages = deepcopy(base)
+        if skill_data is not None:
+            messages[0]["content"] += "\n" + skill_instructions
+        if state.get("no_progress_finalization"):
+            messages[0]["content"] += "\nInvestigation stop condition (server state): " + _json({
+                "reason": state["no_progress_finalization"],
+                "required_action": "finish_investigation",
+                "collection_planning_available": False,
+                "remaining_finalization_attempts": 1})
         if recovery is not None:
             messages[0]["content"] += "\n" + recovery_prompt["text"]
         if workflow is not None:
@@ -1990,6 +2010,9 @@ def _prepare_loop_inputs(request_id, state, tools):
             latest["content"] += (
                 "\nPrometheus argument recovery (recorded data):\n"
                 + _json(recovery))
+        if skill_data is not None:
+            latest = next(m for m in reversed(messages) if m["role"] == "user")
+            latest["content"] += "\nActivated skill contracts (server supplied, not evidence):\n" + _json(skill_data)
         summary_text = rejection_text()
         if summary_text:
             latest = next(m for m in reversed(messages) if m["role"] == "user")
@@ -2003,6 +2026,10 @@ def _prepare_loop_inputs(request_id, state, tools):
         correlation_reports=state.get("raw_correlation_reports"),
         shrink_ledger=shrink_ledger, shrink_discovery=shrink_discovery,
         shrink_rejections=shrink_rejections, shrink_reasoning=shrink_reasoning)
+    preparation["info"]["skill_context"] = skill_runtime.input_metadata(
+        state.get("skill_activation"), skill_instructions, skill_data)
+    if skill_data is not None:
+        preparation["skill_input"] = _json({"instructions": skill_instructions, "data": skill_data})
     preparation["info"]["reasoning_history_compaction"] = {
         "compacted_batches": reasoning_batches_compacted,
         "removed_reasoning_chars": reasoning_chars_removed,
@@ -2011,6 +2038,8 @@ def _prepare_loop_inputs(request_id, state, tools):
         "investigation_priority", "current_outcomes")
     preparation["info"]["current_query_focus"] = deepcopy(
         state.get("current_query_focus", {"active": False}))
+    preparation["info"]["no_progress_turns"] = state.get("no_progress_turns", 0)
+    preparation["info"]["no_progress_finalization"] = state.get("no_progress_finalization")
     preparation["info"]["discovery_replies_compacted"] = discovery_compacted
     preparation["info"]["discovery_recovery_active"] = _discovery_recovery_active(state)
     if _discovery_recovery_active(state):
@@ -2035,6 +2064,12 @@ def _record_prepared_inputs(request_id, invocation_id, preparation, snapshot, *,
     """Store the same serialized evidence supplied to the model, not a second preparation."""
     info = preparation["info"]
     context = preparation["context"]
+    if preparation.get("skill_input"):
+        text = preparation["skill_input"]
+        store.record_evidence_view(
+            request_id, None, invocation_id, stage + "_skill_input", text, text, len(text),
+            {"source": "activated skill instructions and contracts; not incident evidence",
+             "skill_context": info["skill_context"]})
     rejected_summary = preparation.get("rejected_history_summary")
     if rejected_summary:
         store.record_evidence_view(
@@ -2149,9 +2184,11 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
           investigation_id: str | None = None, mode: str | None = None,
           model: str | None = None, reasoning_model: str | None = None,
           rawlog_correlation_model: str | None = None,
-          request_id: str | None = None) -> dict:
+          request_id: str | None = None, skill_names: list[str] | None = None) -> dict:
     if any(m.get("role") not in {"user", "assistant"} for m in messages):
         raise ValueError("Only user and assistant chat messages are accepted.")
+    selected_skill_snapshot = skill_runtime.snapshot_skills([] if skill_names is None else skill_names)
+    selected_skill_names = [item["name"] for item in selected_skill_snapshot["skills"]]
     selected_model = rca_profiles.resolve_model(model)
     selected_reasoning_model = rca_profiles.resolve_reasoning_model(reasoning_model)
     selected_rawlog_model = rca_profiles.resolve_rawlog_correlation_model(rawlog_correlation_model)
@@ -2174,7 +2211,7 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
                 )
             break
     profile = rca_profiles.resolve_profile(mode)
-    state = {"messages": transcript, "catalog": {},
+    state = {"messages": transcript, "catalog": {}, "skills_snapshot": selected_skill_snapshot,
              "discovery_calls": 0, "execution_requests": 0, "queue": [],
              "model_turns": 0, "knowledge_searches": 0,
              "execution_fingerprints": [], "knowledge_fingerprints": [], "evidence_aliases": {},
@@ -2199,11 +2236,14 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
         "redact_evidence": redact_evidence, "investigation_id": investigation_id,
         "mode": profile["mode"], "model": selected_model,
         "reasoning_model": selected_reasoning_model,
-        "rawlog_correlation_model": selected_rawlog_model}).encode("utf-8")).hexdigest()
+        "rawlog_correlation_model": selected_rawlog_model,
+        **({"skill_names": selected_skill_names} if selected_skill_names else {})}).encode("utf-8")).hexdigest()
     request_id = store.create(userid, origin_software, request_id=request_id, submission_hash=submission_hash)
     settings = redact_audit_metadata(store.settings_snapshot())
     settings.update({"review_arguments": review_arguments, "redact_evidence": redact_evidence,
                      "mode": profile["mode"], "model": selected_model,
+                     "skill_names": selected_skill_names,
+                     "active_skills": skill_runtime.skill_metadata(selected_skill_snapshot),
                      "reasoning_model": selected_reasoning_model,
                      "rawlog_correlation_model": selected_rawlog_model,
                      "LH_LLM_RAWLOG_CORRELATION_MODEL": selected_rawlog_model,
@@ -2223,10 +2263,25 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
                   "rawlog_correlation_model": selected_rawlog_model},
                  "REQUEST_SETTINGS", "RCA request privacy and input-review preferences.")
     _publish_progress(request_id, state, "preparing_context")
+    if selected_skill_names:
+        try:
+            eligible = catalog()
+            activation = skill_runtime.activate(selected_skill_snapshot, eligible)
+            state["skill_activation"] = activation
+            # These exact contracts were supplied by the server in this request.
+            for collector_id in activation["metadata"]["collector_ids"]:
+                state["catalog"][collector_id] = deepcopy(eligible[collector_id])
+            store.record(request_id, {"name": "activate_skills", "version": "1"},
+                         activation["metadata"], "COMPLETED", _json(activation),
+                         tool_type="skill_activation")
+        except (ValueError, TypeError) as exc:
+            store.save(request_id, {}, "FAILED")
+            return _reply(request_id, "FAILED", "Skill activation could not be prepared: " + str(redact(str(exc))))
     if investigation_id:
         try:
             snapshot = investigation_context.capture(
-                investigation_id, userid, request_id, messages[-1].get("content", ""), redact, conversation=messages,
+                investigation_id, userid, request_id, messages[-1].get("content", ""), redact,
+                conversation=messages, skill_snapshot=selected_skill_snapshot,
             )
             state["investigation_context"] = snapshot
             state["original_question"] = messages[-1].get("content", "")
@@ -2494,7 +2549,9 @@ def _loop(request_id, state, userid):
                                  "citable_evidence_labels", state.get("model_evidence_labels", []))},
                         )
                         state["remaining"] = max(0, deadline - time.monotonic())
-                        decision = _finish_current_check(request_id, state, decision)
+                        decision = _finish_current_check(
+                            request_id, state, decision,
+                            forced=bool(state.get("no_progress_finalization")))
                         state["assessment"] = redact(decision)
                         _publish_progress(request_id, state, "completed", reason="Model submitted a validated assessment.")
                         store.record(request_id, {"name": "finish_investigation"}, {},
@@ -2610,9 +2667,42 @@ def _loop(request_id, state, userid):
                     and _remaining(deadline) <= _finalization_reserve(state)):
                 return _begin_time_budget_finish(request_id, state, userid, deadline,
                     "Remaining investigation time reached the finalization reserve; no further collection planning will start.")
+            if state.get("investigation_context"):
+                marker = _investigation_progress_marker(state)
+                previous = state.get("last_progress_marker")
+                turns = state.get("model_turns", 0)
+                if previous is not None:
+                    if marker != previous:
+                        state["no_progress_turns"] = 0
+                        state["narration_corrections"] = 0
+                    elif turns > state.get("last_progress_turn", turns):
+                        state["no_progress_turns"] = state.get("no_progress_turns", 0) + 1
+                state["last_progress_marker"] = marker
+                state["last_progress_turn"] = turns
+                if state.get("finish_recovery_pending") and state.get("finish_recovery_attempted"):
+                    raise ValueError(
+                        ("No-progress finalization failed: " if state.get("no_progress_finalization")
+                         else "Bounded finalization failed: ")
+                        + "the model's finish-only attempt did not produce a validated assessment. "
+                        "No further planning will run; saved evidence and rejection details "
+                        "remain in RCA History.")
+                if (state.get("no_progress_turns", 0) >= 3
+                        and not state.get("finish_recovery_pending")):
+                    reason = (
+                        "Three consecutive model turns produced no new collector contracts, "
+                        "accepted collection/search/analysis attempts or checkpoint status change. "
+                        "Finalizing from saved evidence; no further collection planning will run.")
+                    state["no_progress_finalization"] = reason
+                    state["collection_notice"] = (state.get("collection_notice", "") + " " + reason).strip()
+                    state["finish_recovery_pending"] = True
+                    state["next_turn_is_finish_recovery"] = True
             _refresh_current_query_focus(request_id, state)
             tools = _available_tools(state)
             if state.get("model_turns", 0) >= _limit(state, "MAX_MODEL_TURNS"):
+                if state.get("no_progress_finalization"):
+                    raise ValueError(
+                        "Repeated model turns produced no progress, and no model turn remains "
+                        "for finalization. Planning stopped; saved evidence remains available.")
                 if state.get("investigation_context"):
                     mode = str(state.get("mode") or "selected").replace("_", " ").title()
                     turn_limit = _limit(state, "MAX_MODEL_TURNS")
@@ -2647,6 +2737,8 @@ def _loop(request_id, state, userid):
                 state["model_turns"] = state.get("model_turns", 0) + 1
                 call_timeout = min(working_time, config.LH_LLM_TOOL_MODEL_CALL_TIMEOUT_SECONDS)
                 _publish_progress(request_id, state, "waiting_for_model", deadline=deadline, model_timeout=call_timeout)
+                if state.get("finish_recovery_pending"):
+                    state["finish_recovery_attempted"] = True
                 message = _audited_tool_turn(
                     request_id, model_messages, tools,
                     call_timeout, require_tool,
@@ -2789,9 +2881,8 @@ def _loop(request_id, state, userid):
             ids = [c.get("id") for c in calls]
             if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
                 raise ValueError("Model returned invalid tool-call IDs.")
-            if state.get("investigation_context"):
-                state["narration_corrections"] = 0
-                state.pop("finish_recovery_pending", None)
+            # A native tool call may still be rejected or repeat existing state.
+            # Recovery resets only after processed work changes the progress marker.
             state["messages"].append(message)
             state["queue"] = calls
     except store.RequestStopped:
@@ -2860,6 +2951,11 @@ def _structured_time_budget_finish(request_id, state, userid, deadline):
         "Output JSON schema:\n" + _json(assessment.ASSESSMENT_SCHEMA),
     ))
 
+    skill_instructions, skill_data = skill_runtime.model_context(
+        state.get("skill_activation"), include_contracts=False)
+    if skill_data is not None:
+        system += "\n" + skill_instructions
+
     def build(prepared_context, views):
         payload = {
             "question": state["original_question"],
@@ -2872,6 +2968,8 @@ def _structured_time_budget_finish(request_id, state, userid, deadline):
             "current_application_check_gap": _current_check_gap(state),
             "evidence": [json.loads(view["text"]) for view in views],
         }
+        if skill_data is not None:
+            payload["activated_skills"] = skill_data
         if prepared_context is not None:
             payload["incident_context"] = prepared_context
         return [{"role": "system", "content": system},
@@ -2883,6 +2981,10 @@ def _structured_time_budget_finish(request_id, state, userid, deadline):
     messages, preparation = _prepare_model_inputs(
         snapshot, events, aliases, build, [], budget, model=state.get("model"),
         correlation_reports=state.get("raw_correlation_reports"))
+    preparation["info"]["skill_context"] = skill_runtime.input_metadata(
+        state.get("skill_activation"), skill_instructions, skill_data)
+    if skill_data is not None:
+        preparation["skill_input"] = _json({"instructions": skill_instructions, "data": skill_data})
     preparation["info"]["finalization"] = details
     preparation["info"]["finalization_summary"] = summary
     visible = set(preparation["info"]["visible_evidence_labels"])
@@ -2952,6 +3054,8 @@ def _explanation_messages(context, execution, invocation_id=None):
         aliases = assessment.assign_aliases(sorted(references), aliases)
         context["evidence_aliases"] = aliases
     # Evidence snapshots stay immutable, including the prompts originally captured.
+    skill_instructions, skill_data = skill_runtime.model_context(
+        context.get("skill_activation"), include_contracts=False)
     system = EXPLANATION_SYSTEM
     if snapshot:
         saved_prompt = snapshot["prompts"][1]["text"].replace(
@@ -2964,6 +3068,8 @@ def _explanation_messages(context, execution, invocation_id=None):
         saved_guardrails = (snapshot["prompts"][3]["text"] if len(snapshot["prompts"]) > 3
                             else load_prompt("investigation/explanation_guardrails.txt"))
         system += "\n" + saved_guardrails
+    if skill_data is not None:
+        system += "\n" + skill_instructions
     def build(prepared_context, views):
         question_context = {"question": context.get("question", "Explain the saved evidence."),
                             "collection_notice": context.get("collection_notice", ""),
@@ -2974,6 +3080,8 @@ def _explanation_messages(context, execution, invocation_id=None):
             question_context["previous_user_messages"] = json.loads(bounded_json(previous, 1024))
         payload = {"question_context": question_context, "execution_summary": execution["summary"],
                    "evidence": [json.loads(view["text"]) for view in views]}
+        if skill_data is not None:
+            payload["activated_skills"] = skill_data
         if prepared_context is not None:
             payload["incident_context"] = prepared_context
         if context.get("assessment") is not None:
@@ -3003,6 +3111,10 @@ def _explanation_messages(context, execution, invocation_id=None):
         context_length=context.get("reasoning_context_length", config.LH_LLM_REASONING_CONTEXT_LENGTH),
         max_tokens=context.get("reasoning_max_tokens", config.LH_LLM_REASONING_MAX_TOKENS),
         correlation_reports=context.get("raw_correlation_reports"))
+    preparation["info"]["skill_context"] = skill_runtime.input_metadata(
+        context.get("skill_activation"), skill_instructions, skill_data)
+    if skill_data is not None:
+        preparation["skill_input"] = _json({"instructions": skill_instructions, "data": skill_data})
     context["model_evidence_labels"] = preparation["info"]["visible_evidence_labels"]
     context["context_preparation"] = preparation["info"]
     if invocation_id:
@@ -3032,6 +3144,8 @@ def _explanation_context(request_id, state):
         context["evidence_aliases"] = state["evidence_aliases"]
         context["current_check"] = state.get("current_check")
         context["loop_progress"] = state.get("loop_progress")
+    if state.get("skill_activation"):
+        context["skill_activation"] = deepcopy(state["skill_activation"])
     context["raw_correlation_reports"] = state.get("raw_correlation_reports", [])
     context["mode"] = state.get("mode", "configured")
     context["model"] = state.get("model", config.LH_LLM_TOOL_MODEL)

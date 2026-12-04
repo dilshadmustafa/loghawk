@@ -1,16 +1,21 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter, onBeforeRouteUpdate } from "vue-router";
-import { ApiError, sendRcaMessage, stopRcaRequest, confirmRcaCollector, retryRcaExplanation, regenerateRcaExplanation, reviewRcaExplanation, getRcaProfiles, getRcaProgress, getCurrentUser, listInvestigations } from "../services/api";
+import { ApiError, sendRcaMessage, stopRcaRequest, confirmRcaCollector, retryRcaExplanation, regenerateRcaExplanation, reviewRcaExplanation, getRcaProfiles, getRcaSkills, getRcaProgress, getCurrentUser, listInvestigations } from "../services/api";
 import RcaLiveProgress from "../components/RcaLiveProgress.vue";
 import RcaRawCorrelationValidation from "../components/RcaRawCorrelationValidation.vue";
-import type { Investigation, RcaMessage, RcaAnswer, RcaExecutionSummary, RcaRawCorrelationReport, RcaMode, RcaProfile, RcaLiveProgress as Progress } from "../types/api";
+import type { Investigation, RcaMessage, RcaAnswer, RcaExecutionSummary, RcaRawCorrelationReport, RcaMode, RcaProfile, RcaSkill, RcaLiveProgress as Progress } from "../types/api";
 type ChatEntry = RcaMessage & { requestId?: string; execution?: RcaExecutionSummary; explanation?: RcaAnswer["explanation"] };
-type SavedRequest = { id: string; mode: RcaMode; model?: string; reasoningModel?: string; rawlogCorrelationModel?: string; startedAt: string; baseline: string; operationLabel: string; reviewArguments: boolean; redactEvidence: boolean; confirmationId?: string; explanationAttempts?: number; investigationId?: string };
+type SavedRequest = { skillNames?: string[]; id: string; mode: RcaMode; model?: string; reasoningModel?: string; rawlogCorrelationModel?: string; startedAt: string; baseline: string; operationLabel: string; reviewArguments: boolean; redactEvidence: boolean; confirmationId?: string; explanationAttempts?: number; investigationId?: string };
 const route = useRoute(), router = useRouter();
 const investigationId = computed(() => typeof route.query.investigation === "string" ? route.query.investigation : "");
 const directEntry = ref(!investigationId.value);
 const chatStarted = ref(false);
+const availableSkills = ref<RcaSkill[]>([]);
+const selectedSkillName = ref("");
+const requestSkillNames = ref<string[]>([]);
+const selectedSkill = computed(() => availableSkills.value.find(skill => skill.name === selectedSkillName.value));
+const skillLabel = (name: string) => name.split("-").map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
 const showInvestigationPicker = computed(() => directEntry.value && !chatStarted.value);
 const pickerOpen = ref(false);
 const investigationOptions = ref<Investigation[]>([]);
@@ -108,7 +113,7 @@ let finalSnapshotController: AbortController | undefined;
 function saveActive() {
   if (!storageKey || !activeId.value) return;
   const value: SavedRequest = { id: activeId.value, mode: requestMode.value, model: requestModel.value, reasoningModel: requestReasoningModel.value, startedAt: startedAt.value,
-    rawlogCorrelationModel: requestRawlogCorrelationModel.value,
+    rawlogCorrelationModel: requestRawlogCorrelationModel.value, skillNames: [...requestSkillNames.value],
     baseline, operationLabel: operationLabel.value, reviewArguments: reviewInputArgs.value, redactEvidence: redactEvidence.value,
     confirmationId, explanationAttempts, investigationId: requestInvestigationId.value };
   try { sessionStorage.setItem(storageKey, JSON.stringify(value)); } catch { /* Polling remains available in this page. */ }
@@ -137,6 +142,7 @@ function confirmNewChat() {
   resetTracking(); messages.value = []; error.value = ""; argumentDraft.value = "";
   directEntry.value = true; chatStarted.value = false; pickerOpen.value = false;
   selectedInvestigation.value = null; investigationSearch.value = "";
+  selectedSkillName.value = ""; requestSkillNames.value = [];
   newChatDialog.value?.close();
   void router.replace({ path: "/rca/chat", query: {} });
   void loadInvestigationOptions(0);
@@ -234,6 +240,9 @@ function receive(answer: RcaAnswer) {
 }
 function applySnapshot(value: Progress) {
   progress.value = value; checkedAt.value = Date.now();
+  const savedSkills = value.settings?.skill_names;
+  requestSkillNames.value = Array.isArray(savedSkills) ? savedSkills.filter((name): name is string => typeof name === "string") : [];
+  selectedSkillName.value = requestSkillNames.value[0] || "";
   const savedMode = value.settings?.mode;
   const savedModel = value.settings?.model;
   if (typeof savedModel === "string" && savedModel) {
@@ -370,8 +379,9 @@ async function stopRca() {
 async function initialize() {
   ready.value = false; error.value = "";
   try {
-    const [available, user] = await Promise.all([getRcaProfiles(), getCurrentUser()]);
+    const [available, user, skills] = await Promise.all([getRcaProfiles(), getCurrentUser(), getRcaSkills()]);
     if (disposed) return;
+    availableSkills.value = skills.skills;
     profiles.value = available.profiles;
     availableModels.value = available.models || [];
     defaultModel.value = available.default_model || "";
@@ -395,6 +405,8 @@ async function initialize() {
     try { saved = JSON.parse(sessionStorage.getItem(storageKey) || "null") as SavedRequest | null; } catch { clearSaved(); }
     if (saved && /^[a-f0-9]{32}$/i.test(saved.id) && ["quality", "balanced", "performance"].includes(saved.mode)) {
       chatStarted.value = true;
+      requestSkillNames.value = (saved.skillNames || []).filter(name => typeof name === "string");
+      selectedSkillName.value = requestSkillNames.value[0] || "";
       mode.value = saved.mode;
       if (saved.model) { selectedModel.value = saved.model; requestModel.value = saved.model; }
       if (saved.reasoningModel) { selectedReasoningModel.value = saved.reasoningModel; requestReasoningModel.value = saved.reasoningModel; }
@@ -430,6 +442,10 @@ async function send() {
     }
     chatStarted.value = true;
   }
+  if (!chatStarted.value || !requestSkillNames.value.length) {
+    requestSkillNames.value = selectedSkillName.value ? [selectedSkillName.value] : [];
+  }
+  chatStarted.value = true;
   const submitted = draft.value.trim();
   messages.value.push({ role: "user", content: submitted });
   progressAnchor.value = messages.value.length - 1;
@@ -446,7 +462,7 @@ async function send() {
     settle(await sendRcaMessage(
       history, reviewInputArgs.value, redactEvidence.value, investigationId.value,
       mode.value, id, requestModel.value, requestReasoningModel.value,
-      requestRawlogCorrelationModel.value || undefined,
+      requestRawlogCorrelationModel.value || undefined, [...requestSkillNames.value],
     ), current);
   }
   catch (e) {
@@ -652,6 +668,16 @@ async function decide(approved: boolean) {
         </div>
       </div>
     </section>
+    <div class="rca-model-picker skill-selector">
+      <label for="rca-investigation-skill">Investigation skill</label>
+      <select id="rca-investigation-skill" v-model="selectedSkillName" :disabled="!ready || chatStarted || busy || !!pending || uncertain">
+        <option value="">None / General RCA</option>
+        <option v-if="selectedSkillName && !selectedSkill" :value="selectedSkillName">{{ skillLabel(selectedSkillName) }} · saved selection</option>
+        <option v-for="skill in availableSkills" :key="skill.name" :value="skill.name">{{ skillLabel(skill.name) }} · {{ skill.version }}</option>
+      </select>
+      <p>{{ selectedSkill?.description || (selectedSkillName ? "Saved skill selection retained for this chat." : "Use general RCA instructions without an additional skill.") }}</p>
+      <p v-if="chatStarted">Use New Chat to change the investigation skill.</p>
+    </div>
     <label>
       <input type="checkbox" v-model="reviewInputArgs" :disabled="busy || !!pending || uncertain" />
       Review Input Args
@@ -696,7 +722,7 @@ async function decide(approved: boolean) {
           <ul v-if="message.execution.events.length">
             <li v-for="(event, eventIndex) in message.execution.events" :key="eventIndex">
               {{ event.tool_type === 'raw_correlation' || event.collector === 'analyze_raw_logs' ? 'Raw-log correlation'
-                : event.tool_type === 'knowledge_search' ? 'RAG search' : event.collector === 'unknown' ? 'Tool request' : event.collector }}
+                : event.tool_type === 'skill_activation' ? 'Investigation skill activated' : event.tool_type === 'knowledge_search' ? 'RAG search' : event.collector === 'unknown' ? 'Tool request' : event.collector }}
               <span v-if="event.version"> · Version {{ event.version }}</span> — {{ event.status }}
               <span v-if="event.run_id"> · Run {{ event.run_id }}</span>
               <p v-if="event.status === 'FAILED' && (event.tool_type === 'collector' || !event.tool_type) && firstSavedErrorLine(event.evidence)">Failure: {{ firstSavedErrorLine(event.evidence) }}</p>
@@ -729,8 +755,8 @@ async function decide(approved: boolean) {
                 <details v-if="event.raw_correlation.coverage"><summary>Coverage details</summary><pre>{{ JSON.stringify(event.raw_correlation.coverage, null, 2) }}</pre></details>
               </details>
               <details v-if="event.evidence">
-                <summary>{{ event.tool_type === "knowledge_search" ? "RAG excerpts · background knowledge" : event.tool_type === "assessment" ? "Assessment" : event.tool_type === "raw_correlation" ? "Saved correlation data" : "Collector evidence" }}</summary>
-                <p v-if="event.tool_type !== 'raw_correlation'">
+                <summary>{{ event.tool_type === "skill_activation" ? "Skill activation · instructions and contracts" : event.tool_type === "knowledge_search" ? "RAG excerpts · background knowledge" : event.tool_type === "assessment" ? "Assessment" : event.tool_type === "raw_correlation" ? "Saved correlation data" : "Collector evidence" }}</summary>
+                <p v-if="event.tool_type !== 'raw_correlation' && event.tool_type !== 'skill_activation'">
                   {{ event.tool_type === "knowledge_search" || message.execution.evidence_redaction_enabled
                     ? "Sensitive-value redaction was enabled for this request; output may also be truncated."
                     : "Sensitive-value redaction was disabled for this request; output may also be truncated." }}
@@ -828,6 +854,7 @@ async function decide(approved: boolean) {
 .model-routing > h2 { margin: 0 0 .75rem; font-size: 1rem; }
 .model-routing-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
 .model-routing-grid.with-rawlog-model { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.skill-selector { max-width: 32rem; margin: 1rem 0; }
 .rca-model-picker { min-width: 0; margin: 0; }
 .rca-model-picker label { display: block; margin-bottom: .35rem; font-size: .9rem; font-weight: 700; }
 .rca-model-picker select { width: 100%; min-width: 0; box-sizing: border-box; padding: .5rem .65rem; color: #e8edf2; background: #17232d; border: 1px solid #51716f; border-radius: .5rem; font: inherit; font-size: .9rem; }
