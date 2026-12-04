@@ -2557,9 +2557,8 @@ def _loop(request_id, state, userid):
                         continue
                     if state.get("investigation_context") and function.get("name") == "finish_investigation":
                         references = store.assessment_references(request_id, state["investigation_context"])
-                        decision = assessment.validate_model_assessment(
-                            payload,
-                            state.get("evidence_aliases", {}),
+                        decision = _validated_assessment_or_draft(
+                            request_id, state, payload, references,
                             {key: kind for key, kind in references.items()
                              if key in state["evidence_references"]
                              and state.get("evidence_aliases", {}).get(key) in state.get(
@@ -2568,9 +2567,11 @@ def _loop(request_id, state, userid):
                         state["remaining"] = max(0, deadline - time.monotonic())
                         decision = _finish_current_check(
                             request_id, state, decision,
-                            forced=bool(state.get("no_progress_finalization")))
+                            forced=bool(state.get("no_progress_finalization") or state.get("citation_draft")))
                         state["assessment"] = redact(decision)
-                        _publish_progress(request_id, state, "completed", reason="Model submitted a validated assessment.")
+                        _publish_progress(request_id, state, "completed", reason=(
+                            "Investigation draft retained for citation review." if state.get("citation_draft")
+                            else "Model submitted a validated assessment."))
                         store.record(request_id, {"name": "finish_investigation"}, {},
                                      "PARTIAL" if state.get("collection_notice") else "COMPLETED",
                                      json.dumps(state["assessment"], ensure_ascii=False))
@@ -3032,15 +3033,17 @@ def _structured_time_budget_finish(request_id, state, userid, deadline):
         value = json.loads(content)
     except (TypeError, ValueError) as exc:
         raise ValueError("Structured time-budget finalization returned invalid JSON; saved evidence remains available.") from exc
-    decision = assessment.validate_model_assessment(
-        value, aliases,
+    decision = _validated_assessment_or_draft(
+        request_id, state, value, references,
         {ref: kind for ref, kind in references.items() if aliases.get(ref) in visible},
     )
     state["assessment"] = redact(_finish_current_check(request_id, state, decision, forced=True))
     state.pop("time_budget_finish_pending", None)
     state["remaining"] = max(0, deadline - time.monotonic())
-    _publish_progress(request_id, state, "completed",
-                      reason="Structured final assessment validated from saved evidence; no tool was called.")
+    _publish_progress(request_id, state, "completed", reason=(
+        "Structured investigation draft retained for citation review; no tool was called."
+        if state.get("citation_draft") else
+        "Structured final assessment validated from saved evidence; no tool was called."))
     store.record(request_id, {"name": "finish_investigation"},
                  {"finalization": "time_budget_structured_response"},
                  "PARTIAL" if state.get("collection_notice") else "COMPLETED",
@@ -3101,6 +3104,8 @@ def _explanation_messages(context, execution, invocation_id=None):
             payload["activated_skills"] = skill_data
         if prepared_context is not None:
             payload["incident_context"] = prepared_context
+        if context.get("citation_draft"):
+            payload["unvalidated_investigation_draft"] = context["citation_draft"]
         if context.get("assessment") is not None:
             prior = assessment.model_assessment(context["assessment"], aliases)
             visible = set(_visible_labels(prepared_context, views))
@@ -3141,6 +3146,25 @@ def _explanation_messages(context, execution, invocation_id=None):
     return messages
 
 
+def _validated_assessment_or_draft(request_id, state, value, references, visible):
+    try:
+        decision = assessment.validate_model_assessment(
+            value, state.get("evidence_aliases", {}), visible, saved_references=references)
+    except assessment.CitationReviewRequired as exc:
+        review = _audit_copy(exc.review, state.get("redact_evidence", True))
+        state["citation_draft"] = review
+        state["collection_notice"] = (state.get("collection_notice", "")
+            + " Investigation draft needs citation review; it is not a validated assessment.").strip()
+        text = _json(review)
+        store.record_evidence_view(request_id, None, None, "assessment_citation_draft",
+            text, text, len(text), {"citation_warnings": review["warnings"],
+                                      "validated_assessment": False})
+        return state.get("assessment") or assessment.partial(
+            "The investigation draft needs citation review. Saved draft and evidence are retained.")
+    state.pop("citation_draft", None)
+    return decision
+
+
 def _explanation_context(request_id, state):
     questions = [message.get("content", "") for message in state["messages"]
                  if message.get("role") == "user"]
@@ -3161,6 +3185,8 @@ def _explanation_context(request_id, state):
         context["evidence_aliases"] = state["evidence_aliases"]
         context["current_check"] = state.get("current_check")
         context["loop_progress"] = state.get("loop_progress")
+    if state.get("citation_draft"):
+        context["citation_draft"] = deepcopy(state["citation_draft"])
     if state.get("skill_activation"):
         context["skill_activation"] = deepcopy(state["skill_activation"])
     context["raw_correlation_reports"] = state.get("raw_correlation_reports", [])
@@ -3359,6 +3385,7 @@ def _perform_explanation(request_id, attempt, origin):
     error = None
     metadata = {}
     review_basis = None
+    citation_review = None
     invocation_id = store.begin_invocation(request_id,
         attempt["stage"],
         {**redact_audit_metadata(store.settings_snapshot()),
@@ -3407,7 +3434,8 @@ def _perform_explanation(request_id, attempt, origin):
                 decoded.get("assessment") if modern and isinstance(decoded, dict) else decoded, attempt["context"].get("evidence_aliases", {}),
                 {ref: kind for ref, kind in references.items()
                  if attempt["context"].get("evidence_aliases", {}).get(ref)
-                 in attempt["context"].get("model_evidence_labels", [])}
+                 in attempt["context"].get("model_evidence_labels", [])},
+                saved_references=references,
             )
             status = current_status.unknown("No validated current application observations were supplied.")
             if modern:
@@ -3435,6 +3463,18 @@ def _perform_explanation(request_id, attempt, origin):
                 response = "PARTIAL INVESTIGATION — " + attempt["context"].get("collection_notice", "") + "\n\n" + response
     except store.RequestStopped:
         return _stopped_reply(request_id)
+    except assessment.CitationReviewRequired as exc:
+        citation_review = redact(exc.review)
+        citation_review["model_output"] = response
+        metadata["citation_review"] = {"status": "NEEDS_CITATION_REVIEW",
+                                       "warnings": citation_review["warnings"]}
+        labels = store.assessment_citation_labels(
+            request_id, context.get("investigation_context"), context.get("evidence_aliases"))
+        response = assessment.render_citation_draft(citation_review, labels)
+        text = _json(citation_review)
+        store.record_evidence_view(request_id, None, invocation_id, "explanation_citation_draft",
+            text, text, len(text), {"citation_warnings": citation_review["warnings"],
+                                      "validated_assessment": False})
     except Exception as exc:
         error = str(redact(str(exc)))
         hint = {"web": "Expand Collector evidence to view the results.",
@@ -3451,16 +3491,20 @@ def _perform_explanation(request_id, attempt, origin):
                 attempt["context"]["assessment"], citation_labels,
             )
     store.finish_invocation(invocation_id, (time.monotonic() - started) * 1000, error, redact_audit_metadata(metadata))
-    store.record(request_id, target, {}, "EXPLANATION_FAILED" if error else "EXPLANATION_COMPLETED",
-                 error or response, call_id=audit_id)
-    store.finish_explanation(request_id, attempt["attempt_id"], response, error, review_basis=review_basis)
+    event_status = ("EXPLANATION_FAILED" if error else
+                    "EXPLANATION_NEEDS_CITATION_REVIEW" if citation_review else "EXPLANATION_COMPLETED")
+    store.record(request_id, target, {}, event_status, error or response, call_id=audit_id)
+    store.finish_explanation(request_id, attempt["attempt_id"], response, error,
+                             review_basis=review_basis, citation_review=citation_review)
     try:
         logger.info("Collector explanation: request_id=%s attempt=%s status=%s elapsed_seconds=%.2f",
-                    request_id, attempt["attempts"], "FAILED" if error else "COMPLETED",
+                    request_id, attempt["attempts"], "FAILED" if error else
+                    "NEEDS_CITATION_REVIEW" if citation_review else "COMPLETED",
                     time.monotonic() - started)
     except Exception:
         pass
-    return _reply(request_id, "FAILED" if error else "COMPLETED", response)
+    return _reply(request_id, "FAILED" if error else
+                  "NEEDS_CITATION_REVIEW" if citation_review else "COMPLETED", response)
 
 
 def _audited_tool_turn(request_id, messages, tools, timeout, require_tool,

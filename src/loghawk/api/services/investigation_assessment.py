@@ -1,6 +1,7 @@
 """Validated investigation assessments and deterministic evidence references."""
 import hashlib
 import json
+import re
 
 from loghawk.builtin_tasks.contracts import validate_arguments
 from loghawk.config import LH_LLM_TOOL_MAX_EVIDENCE_REFERENCES_PER_CLAIM
@@ -122,38 +123,84 @@ def model_assessment(value, aliases):
     return result
 
 
-def validate_model_assessment(value, aliases, references):
-    """Check shape and labels before deduplicating exact repeats and enforcing limits."""
-    # The normal schema caps distinct references after repeated labels are removed.
-    # All other shape and global JSON-size constraints still apply before access.
+class CitationReviewRequired(ValueError):
+    """A structurally valid draft whose citation support needs human review."""
+    def __init__(self, review):
+        super().__init__("Explanation needs citation review; readable draft retained.")
+        self.review = review
+
+
+def validate_model_assessment(value, aliases, references, *, saved_references=None):
+    """Normalize supplied inline citations; retain citation problems as a separate draft."""
     shape_schema = json.loads(json.dumps(ASSESSMENT_SCHEMA))
     for key in ("observations", "hypotheses", "contradictions", "conclusion"):
         schema = shape_schema["properties"][key]
         claim_schema = schema if key == "conclusion" else schema["items"]
         claim_schema["properties"]["references"].pop("maxItems")
     result = validate_arguments(shape_schema, value)
-    alias_to_reference = {
-        alias: reference for reference, alias in aliases.items()
-        if reference in references
-    }
-    claims = [*result["observations"], *result["hypotheses"],
-              *result["contradictions"], result["conclusion"]]
-    # Check every supplied label before deduplicating and enforcing the configured cap.
-    for claim in claims:
-        unknown = sorted({label for label in claim["references"]
-                          if label not in alias_to_reference})
-        if unknown:
-            shown = ", ".join(unknown[:10])
-            suffix = f" (+{len(unknown) - 10} more)" if len(unknown) > 10 else ""
-            raise ValueError(
-                f"Unknown or unavailable evidence label(s): {shown}{suffix}. "
-                "Cite only the supplied E-labels."
-            )
-    for claim in claims:
-        labels = list(dict.fromkeys(claim["references"]))
-        claim["references"] = [alias_to_reference[label] for label in labels]
-    # More than the configured number of unique references fails; none are discarded.
+    original = json.loads(json.dumps(result))
+    supplied = {label: ref for ref, label in aliases.items() if ref in references}
+    saved = set(aliases) if saved_references is None else set(saved_references)
+    known = {label: ref for ref, label in aliases.items()}
+    warnings, support = [], {}
+    for section in ("observations", "hypotheses", "contradictions", "conclusion"):
+        claims = [result[section]] if section == "conclusion" else result[section]
+        for index, claim in enumerate(claims):
+            inline = re.findall(r"(?<![A-Za-z0-9_])E[1-9][0-9]*(?![A-Za-z0-9_])", claim["text"])
+            labels = list(dict.fromkeys([*claim["references"], *inline]))
+            claim["references"] = labels
+            location = section + ":" + str(index)
+            support[location] = [supplied[label] for label in labels if label in supplied]
+            for label in labels:
+                if label in supplied:
+                    continue
+                if label not in known:
+                    reason, message = "unknown_label", "Unresolved evidence label"
+                elif known[label] in saved:
+                    reason, message = "omitted_from_input", "Saved evidence exists; not supplied for this assessment"
+                else:
+                    reason, message = "content_unavailable", "Referenced content unavailable"
+                warnings.append({"section": section, "claim_index": index,
+                                 "label": label, "reason": reason, "message": message})
+            if len(labels) > LH_LLM_TOOL_MAX_EVIDENCE_REFERENCES_PER_CLAIM:
+                warnings.append({"section": section, "claim_index": index, "label": "",
+                                 "reason": "reference_limit", "message": "Claim exceeds the configured evidence-reference limit; no references were discarded"})
+    if warnings:
+        raise CitationReviewRequired({"status": "NEEDS_CITATION_REVIEW", "draft": original,
+                                      "normalized_draft": result, "warnings": warnings,
+                                      "supplied_references": support})
+    for section in ("observations", "hypotheses", "contradictions", "conclusion"):
+        claims = [result[section]] if section == "conclusion" else result[section]
+        for claim in claims:
+            claim["references"] = [supplied[label] for label in claim["references"]]
     return validate(result, references)
+
+
+def render_citation_draft(review, citation_labels=None):
+    """Render a marked draft without passing it off as a validated assessment."""
+    citation_labels = citation_labels or {}
+    lines = ["EXPLANATION NEEDS CITATION REVIEW", "",
+             "Some citations could not be validated. This draft is not a validated assessment or remediation basis.", ""]
+    draft = review["normalized_draft"]
+    for section in ("observations", "hypotheses", "contradictions", "missing_evidence", "conclusion", "next_steps"):
+        lines.append(section.replace("_", " ").title())
+        entries = [draft[section]] if section == "conclusion" else draft[section]
+        for index, entry in enumerate(entries):
+            if isinstance(entry, str):
+                lines.append("- " + entry)
+                continue
+            lines.append("- " + entry["text"])
+            refs = review["supplied_references"].get(section + ":" + str(index), [])
+            if refs:
+                lines.append("  Supplied references: " + "; ".join(
+                    citation_labels.get(ref, "Evidence citation unavailable") for ref in refs))
+            for warning in review["warnings"]:
+                if warning["section"] == section and warning["claim_index"] == index:
+                    lines.append("  Citation warning: " + (warning["label"] + " — " if warning["label"] else "") + warning["message"])
+        if not entries:
+            lines.append("- None reported.")
+        lines.append("")
+    return "\n".join(lines)
 
 
 def validate(value, references):

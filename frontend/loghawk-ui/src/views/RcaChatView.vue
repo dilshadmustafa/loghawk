@@ -12,9 +12,27 @@ const investigationId = computed(() => typeof route.query.investigation === "str
 const directEntry = ref(!investigationId.value);
 const chatStarted = ref(false);
 const availableSkills = ref<RcaSkill[]>([]);
-const selectedSkillName = ref("");
+const selectedSkillNames = ref<string[]>([]);
 const requestSkillNames = ref<string[]>([]);
-const selectedSkill = computed(() => availableSkills.value.find(skill => skill.name === selectedSkillName.value));
+const skillSearch = ref("");
+const maxSelectedSkills = 3;
+const skillsLocked = computed(() => !ready.value || chatStarted.value || busy.value || !!pending.value || uncertain.value);
+const filteredSkills = computed(() => {
+  const query = skillSearch.value.trim().toLowerCase();
+  return availableSkills.value.filter(skill => !query ||
+    (skill.name.replaceAll("-", " ") + " " + skill.description).toLowerCase().includes(query));
+});
+function toggleSkill(name: string) {
+  if (skillsLocked.value) return;
+  if (selectedSkillNames.value.includes(name)) {
+    selectedSkillNames.value = selectedSkillNames.value.filter(item => item !== name);
+  } else if (selectedSkillNames.value.length < maxSelectedSkills && availableSkills.value.some(skill => skill.name === name)) {
+    selectedSkillNames.value = [...selectedSkillNames.value, name];
+  }
+}
+function clearSkills() {
+  if (!skillsLocked.value) selectedSkillNames.value = [];
+}
 const skillLabel = (name: string) => name.split("-").map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
 const showInvestigationPicker = computed(() => directEntry.value && !chatStarted.value);
 const pickerOpen = ref(false);
@@ -142,7 +160,7 @@ function confirmNewChat() {
   resetTracking(); messages.value = []; error.value = ""; argumentDraft.value = "";
   directEntry.value = true; chatStarted.value = false; pickerOpen.value = false;
   selectedInvestigation.value = null; investigationSearch.value = "";
-  selectedSkillName.value = ""; requestSkillNames.value = [];
+  selectedSkillNames.value = []; requestSkillNames.value = []; skillSearch.value = "";
   newChatDialog.value?.close();
   void router.replace({ path: "/rca/chat", query: {} });
   void loadInvestigationOptions(0);
@@ -242,7 +260,7 @@ function applySnapshot(value: Progress) {
   progress.value = value; checkedAt.value = Date.now();
   const savedSkills = value.settings?.skill_names;
   requestSkillNames.value = Array.isArray(savedSkills) ? savedSkills.filter((name): name is string => typeof name === "string") : [];
-  selectedSkillName.value = requestSkillNames.value[0] || "";
+  selectedSkillNames.value = [...requestSkillNames.value];
   const savedMode = value.settings?.mode;
   const savedModel = value.settings?.model;
   if (typeof savedModel === "string" && savedModel) {
@@ -406,7 +424,7 @@ async function initialize() {
     if (saved && /^[a-f0-9]{32}$/i.test(saved.id) && ["quality", "balanced", "performance"].includes(saved.mode)) {
       chatStarted.value = true;
       requestSkillNames.value = (saved.skillNames || []).filter(name => typeof name === "string");
-      selectedSkillName.value = requestSkillNames.value[0] || "";
+      selectedSkillNames.value = [...requestSkillNames.value];
       mode.value = saved.mode;
       if (saved.model) { selectedModel.value = saved.model; requestModel.value = saved.model; }
       if (saved.reasoningModel) { selectedReasoningModel.value = saved.reasoningModel; requestReasoningModel.value = saved.reasoningModel; }
@@ -426,6 +444,7 @@ onMounted(() => { void initialize(); if (showInvestigationPicker.value) void loa
 
 async function send() {
   if (!ready.value || busy.value || pending.value || uncertain.value || !draft.value.trim()) return;
+  const startingChat = !chatStarted.value;
   if (showInvestigationPicker.value) {
     const selectedId = selectedInvestigation.value?.id || "";
     if (selectedId !== investigationId.value) {
@@ -442,8 +461,8 @@ async function send() {
     }
     chatStarted.value = true;
   }
-  if (!chatStarted.value || !requestSkillNames.value.length) {
-    requestSkillNames.value = selectedSkillName.value ? [selectedSkillName.value] : [];
+  if (startingChat) {
+    requestSkillNames.value = [...selectedSkillNames.value];
   }
   chatStarted.value = true;
   const submitted = draft.value.trim();
@@ -668,16 +687,41 @@ async function decide(approved: boolean) {
         </div>
       </div>
     </section>
-    <div class="rca-model-picker skill-selector">
-      <label for="rca-investigation-skill">Investigation skill</label>
-      <select id="rca-investigation-skill" v-model="selectedSkillName" :disabled="!ready || chatStarted || busy || !!pending || uncertain">
-        <option value="">None / General RCA</option>
-        <option v-if="selectedSkillName && !selectedSkill" :value="selectedSkillName">{{ skillLabel(selectedSkillName) }} · saved selection</option>
-        <option v-for="skill in availableSkills" :key="skill.name" :value="skill.name">{{ skillLabel(skill.name) }} · {{ skill.version }}</option>
-      </select>
-      <p>{{ selectedSkill?.description || (selectedSkillName ? "Saved skill selection retained for this chat." : "Use general RCA instructions without an additional skill.") }}</p>
-      <p v-if="chatStarted">Use New Chat to change the investigation skill.</p>
-    </div>
+    <section class="skill-selector" aria-labelledby="investigation-skills-title">
+      <div class="skill-heading">
+        <h2 id="investigation-skills-title">Investigation skills</h2>
+        <span aria-live="polite">{{ selectedSkillNames.length }} / {{ maxSelectedSkills }} selected</span>
+      </div>
+      <div v-if="selectedSkillNames.length" class="skill-chips" aria-label="Selected investigation skills">
+        <span v-for="name in selectedSkillNames" :key="name" class="skill-chip">
+          {{ skillLabel(name) }}
+          <small v-if="!availableSkills.some(skill => skill.name === name)">saved selection</small>
+          <button v-if="!chatStarted" type="button" :disabled="skillsLocked" :aria-label="'Remove ' + skillLabel(name)" @click="toggleSkill(name)">×</button>
+        </span>
+      </div>
+      <p v-else class="skill-help">General RCA · No additional skills selected.</p>
+      <details v-if="!chatStarted" class="skill-menu">
+        <summary>Choose skills…</summary>
+        <fieldset :disabled="skillsLocked">
+          <legend class="skill-help">Select up to {{ maxSelectedSkills }} skills</legend>
+          <label for="rca-skill-search">Search skills</label>
+          <input id="rca-skill-search" v-model="skillSearch" type="search" placeholder="Search by skill name or description…" />
+          <div class="skill-options">
+            <label v-for="skill in filteredSkills" :key="skill.name" class="skill-option">
+              <input type="checkbox" :checked="selectedSkillNames.includes(skill.name)"
+                :disabled="selectedSkillNames.length >= maxSelectedSkills && !selectedSkillNames.includes(skill.name)"
+                @change="toggleSkill(skill.name)" />
+              <span><strong>{{ skillLabel(skill.name) }}</strong> · v{{ skill.version }}<small>{{ skill.description }}</small></span>
+            </label>
+          </div>
+          <p v-if="!filteredSkills.length" class="skill-help">No skills match this search.</p>
+          <p v-if="selectedSkillNames.length >= maxSelectedSkills" class="skill-help">Selection limit reached. Remove a skill to choose another.</p>
+          <button type="button" class="btn" :disabled="!selectedSkillNames.length" @click="clearSkills">Clear selection — use General RCA</button>
+        </fieldset>
+      </details>
+      <p class="skill-help">Selected instructions and evidence share the model's context budget.</p>
+      <p v-if="chatStarted" class="skill-help">Use New Chat to change investigation skills.</p>
+    </section>
     <label>
       <input type="checkbox" v-model="reviewInputArgs" :disabled="busy || !!pending || uncertain" />
       Review Input Args
@@ -767,6 +811,13 @@ async function decide(approved: boolean) {
           </ul>
           <p>The assistant's narrative below is not execution confirmation.</p>
         </section>
+        <section v-if="message.explanation?.citation_review" class="citation-warning" role="status">
+          <strong>Explanation needs citation review</strong>
+          <p>This draft is not a validated assessment or remediation basis. Find its saved evidence in RCA History, or regenerate the explanation.</p>
+          <ul><li v-for="(warning, index) in message.explanation.citation_review.warnings" :key="index">
+            {{ warning.section }} · claim {{ warning.claim_index + 1 }} · {{ warning.label }} — {{ warning.message }}
+          </li></ul>
+        </section>
         <div class="message-text">{{ message.content }}</div>
         <div v-if="message.explanation?.can_retry || message.explanation?.can_regenerate || message.explanation?.can_review">
           <div class="explanation-actions">
@@ -827,6 +878,7 @@ async function decide(approved: boolean) {
 </template>
 
 <style scoped>
+.citation-warning { border-left: 4px solid #d7a64b; padding: .75rem; margin: 1rem 0; background: #332c1b; }
 .rca-chat { max-width: 1000px; }
 .new-chat-dialog { width: min(32rem, calc(100vw - 2rem)); max-width: calc(100vw - 2rem); padding: 1.25rem; color: #e8edf2; background: #131f28; border: 1px solid #51716f; border-radius: .75rem; box-shadow: 0 18px 48px #000a; }
 .new-chat-dialog::backdrop { background: rgb(3 9 14 / 72%); backdrop-filter: blur(2px); }
@@ -854,7 +906,24 @@ async function decide(approved: boolean) {
 .model-routing > h2 { margin: 0 0 .75rem; font-size: 1rem; }
 .model-routing-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
 .model-routing-grid.with-rawlog-model { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.skill-selector { max-width: 32rem; margin: 1rem 0; }
+.skill-selector { max-width: 42rem; margin: 1rem 0; }
+.skill-heading { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+.skill-heading h2 { font-size: 1rem; margin: 0; }
+.skill-heading > span, .skill-help { color: #aebbc7; font-size: .85rem; }
+.skill-chips { display: flex; flex-wrap: wrap; gap: .5rem; margin: .6rem 0; }
+.skill-chip { display: inline-flex; align-items: center; gap: .4rem; padding: .35rem .65rem; border: 1px solid #51716f; border-radius: 1rem; background: #203d3b; color: #e8edf2; font-size: .9rem; }
+.skill-chip button { padding: 0 .25rem; margin: 0; border: 0; background: transparent; color: #8fe5ce; font: inherit; cursor: pointer; }
+.skill-chip button:focus-visible { outline: 2px solid #8fe5ce; }
+.skill-menu { padding: .65rem .8rem; border: 1px solid #51716f; border-radius: .5rem; background: #111c26; }
+.skill-menu summary { cursor: pointer; font-size: .9rem; }
+.skill-menu fieldset { min-width: 0; border: 0; padding: .75rem 0 0; margin: .5rem 0 0; }
+.skill-menu label { font-size: .9rem; }
+.skill-menu input[type="search"] { width: 100%; box-sizing: border-box; margin: .4rem 0; padding: .6rem; color: #e8edf2; background: #17232d; border: 1px solid #344553; border-radius: .4rem; font: inherit; }
+.skill-options { display: grid; gap: .4rem; max-height: 18rem; overflow-y: auto; margin: .4rem 0 .75rem; }
+.skill-options .skill-option { display: flex; align-items: flex-start; gap: .6rem; padding: .65rem; border: 1px solid #344553; border-radius: .4rem; background: #17232d; }
+.skill-option input { margin-top: .2rem; accent-color: #6dd3bb; }
+.skill-option small { display: block; margin-top: .3rem; color: #aebbc7; line-height: 1.4; }
+.skill-chip button:disabled { cursor: default; opacity: .5; }
 .rca-model-picker { min-width: 0; margin: 0; }
 .rca-model-picker label { display: block; margin-bottom: .35rem; font-size: .9rem; font-weight: 700; }
 .rca-model-picker select { width: 100%; min-width: 0; box-sizing: border-box; padding: .5rem .65rem; color: #e8edf2; background: #17232d; border: 1px solid #51716f; border-radius: .5rem; font: inherit; font-size: .9rem; }

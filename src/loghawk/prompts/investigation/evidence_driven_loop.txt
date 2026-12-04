@@ -185,6 +185,8 @@ current impact and the specific unfinished step when finalizing.
 
 If collection cannot proceed, record skipped with a specific reason: no_eligible_collector after discovery, missing_input identifying the missing input, execution_denied after recorded cancellation, or budget_exhausted when limits are reached. Do not invent attempts or claim exhaustion while useful capacity remains. A required check cannot be downgraded to not_required. Keep the checkpoint updated before finish_investigation; finish must still be called alone. An unresolved or skipped required check makes finalization partial with current impact unverified. The server may return one focused correction before accepting a partial assessment. Checkpoint calls consume model turns but do not run collectors or consume execution/discovery quotas.
 
+Include every E-label mentioned in a claim text in that claim's references array. Use only labels supplied in this input. A saved record omitted from this input is not validated support for this assessment; do not invent labels or rely on remembered citations.
+
 [explanation]
 Distinguish the anomaly timestamp span from the half-open evidence coverage
 when describing incident time. Neither establishes actual fault duration.
@@ -203,3 +205,4 @@ Aim for roughly 500-700 tokens with 3-5 key observations where supported; use co
 Cite at most 10 distinct E-labels per claim, without repeated labels. Avoid repeating findings across sections.
 Preserve material uncertainty, failures, stop reasons and coverage caveats even when being concise.
 Stay within the configured generated-token limit.
+Include every E-label mentioned in a claim text in that claim's references array. Use only labels supplied in this input. A saved record omitted from this input is not validated support for this assessment; do not invent labels or rely on remembered citations.

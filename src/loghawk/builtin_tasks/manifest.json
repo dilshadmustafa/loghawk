@@ -165,6 +165,7 @@
     {
       "name": "kubernetes-pods",
       "version": "1",
+      "capabilities": ["kubernetes.pods.status"],
       "display_name": "Kubernetes pod status",
       "description": "List pod names and status in one namespace; no cluster changes.",
       "arguments_schema": {
@@ -196,6 +197,7 @@
     {
       "name": "kubernetes-deployment-config",
       "version": "1",
+      "capabilities": ["kubernetes.deployment.configuration"],
       "display_name": "Kubernetes deployment configuration",
       "description": "Read current deployment identity, images, replica status and explicitly requested environment variables. Useful for configuration or deployment hypotheses. Does not establish historical configuration. Does not resolve Secret or ConfigMap contents.",
       "arguments_schema": {

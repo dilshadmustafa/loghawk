@@ -338,9 +338,9 @@ def begin_explanation(request_id: str, userid: str, origin_software: str,
             expired = (previous and previous.get("status") == "RUNNING"
                        and row["expires_at"] <= timestamp)
             eligible = (
-                previous and previous.get("status") == "COMPLETED"
+                previous and previous.get("status") in {"COMPLETED", "NEEDS_CITATION_REVIEW"}
                 if regenerate
-                else previous and (previous.get("status") == "FAILED" or expired)
+                else previous and (previous.get("status") in {"FAILED", "NEEDS_CITATION_REVIEW"} or expired)
             )
             if not eligible:
                 raise ValueError("Explanation is not eligible for this action or another attempt is still running.")
@@ -376,7 +376,8 @@ def begin_explanation(request_id: str, userid: str, origin_software: str,
 
 
 def finish_explanation(request_id: str, attempt_id: str, response: str, error: str | None, *,
-                       conclusion_review: dict | None = None, review_basis: dict | None = None) -> None:
+                       conclusion_review: dict | None = None, review_basis: dict | None = None,
+                       citation_review: dict | None = None) -> None:
     with connect("server") as db:
         row = db.execute("SELECT state_json FROM llm_tool_requests WHERE id = ?",
                          (request_id,)).fetchone()
@@ -384,15 +385,18 @@ def finish_explanation(request_id: str, attempt_id: str, response: str, error: s
         explanation = state.get("explanation", {})
         if explanation.get("attempt_id") != attempt_id or explanation.get("status") != "RUNNING":
             raise ValueError("This explanation attempt was superseded; no collector was rerun.")
-        explanation.update(status="FAILED" if error else "COMPLETED", response=response, error=error)
+        final_status = ("FAILED" if error else "NEEDS_CITATION_REVIEW" if citation_review else "COMPLETED")
+        explanation.update(status=final_status, response=response, error=error)
+        if citation_review is not None:
+            explanation["citation_review"] = citation_review
         if conclusion_review is not None:
             explanation["conclusion_review"] = conclusion_review
-        if review_basis is not None and not error:
+        if review_basis is not None and not error and citation_review is None:
             explanation["review_basis"] = review_basis
         result = db.execute(
             "UPDATE llm_tool_requests SET state_json = ?, status = ?, response_text = ?, updated_at = ? "
             "WHERE id = ? AND state_json = ? AND status = 'EXPLAINING'",
-            (json.dumps(state), "FAILED" if error else "COMPLETED", response, now(), request_id, row["state_json"]),
+            (json.dumps(state), final_status, response, now(), request_id, row["state_json"]),
         )
         if result.rowcount != 1:
             raise ValueError("Explanation state changed; no collector was rerun.")
@@ -405,7 +409,8 @@ def explanation_info(request_id: str) -> dict | None:
     explanation = json.loads(row["state_json"]).get("explanation") if row else None
     if not explanation:
         return None
-    retryable = explanation["status"] == "FAILED" or (
+    needs_citations = explanation["status"] == "NEEDS_CITATION_REVIEW"
+    retryable = explanation["status"] in {"FAILED", "NEEDS_CITATION_REVIEW"} or (
         explanation["status"] == "RUNNING" and row["expires_at"] <= now()
     )
     review = explanation.get("review", {})
@@ -417,10 +422,14 @@ def explanation_info(request_id: str) -> dict | None:
     supported = bool(prompt.get("text"))
     return {"status": "RUNNING" if reviewing else explanation["status"],
             "can_retry": retryable and not reviewing and not stopped,
-            "can_regenerate": completed and not reviewing and not stopped,
+            "can_regenerate": (completed or needs_citations) and not reviewing and not stopped,
+            "citation_review": ({"status": "NEEDS_CITATION_REVIEW",
+                                 "warnings": explanation["citation_review"]["warnings"]}
+                                if needs_citations else None),
             "can_review": completed and basis and supported and not reviewing and not stopped,
             "review_status": "EXPIRED" if review.get("status") == "RUNNING" and not reviewing else review.get("status"),
             "review_unavailable_reason": (
+                "Regenerate the explanation to resolve citation warnings; this draft is not a validated assessment." if needs_citations else
                 "Start a new RCA request to capture the conclusion-review prompt." if completed and not supported else
                 "Regenerate AI Explanation once to save its exact review input." if completed and not basis else None),
             "attempts": explanation["attempts"]}
@@ -706,6 +715,7 @@ def _activity_summary(event: dict) -> str:
             "CANCELLED": "Cancelled by the user.", "CONFIRMED": "Execution confirmed.",
             "EXPLANATION_COMPLETED": "Explanation completed.",
             "EXPLANATION_FAILED": "Explanation failed; saved evidence is available.",
+            "EXPLANATION_NEEDS_CITATION_REVIEW": "Explanation draft retained; some citations need review.",
             "REQUEST_SETTINGS": "Request settings saved.",
             "PARTIAL": "Partial assessment saved.", "NOT_EXECUTED": "No collector was executed."}.get(
                 status, status.replace("_", " ").capitalize() + ".")
@@ -716,7 +726,7 @@ def progress_detail(request_id: str, userid: str, *, origin_software: str = "web
     with connect("server") as db:
         row = db.execute(
             "SELECT id, status, created_at, updated_at, expires_at, response_text, settings_json, "
-            "CASE WHEN status IN ('PENDING', 'COMPLETED', 'FAILED', 'CANCELLED') THEN state_json ELSE '{}' END AS state_json "
+            "CASE WHEN status IN ('PENDING', 'COMPLETED', 'FAILED', 'CANCELLED', 'NEEDS_CITATION_REVIEW') THEN state_json ELSE '{}' END AS state_json "
             "FROM llm_tool_requests WHERE id = ? AND userid = ? AND origin_software = ?",
             (request_id, userid, origin_software),
         ).fetchone()
@@ -767,7 +777,7 @@ def progress_detail(request_id: str, userid: str, *, origin_software: str = "web
               "events": public_events, "invocations": public_invocations}
     if investigation:
         result["investigation_id"] = investigation["investigation_id"]
-    if status in {"PENDING", "COMPLETED", "FAILED", "CANCELLED", "EXPIRED"}:
+    if status in {"PENDING", "COMPLETED", "FAILED", "CANCELLED", "EXPIRED", "NEEDS_CITATION_REVIEW"}:
         explanation = state.get("explanation", {})
         response = row["response_text"] or explanation.get("response") or ""
         if status == "PENDING":
@@ -798,7 +808,7 @@ def progress_detail(request_id: str, userid: str, *, origin_software: str = "web
             answer["explanation"] = explanation_details
         # save() clears the old response before the new reply is persisted. Do not
         # let a poll complete an action with empty or previous confirmation text.
-        if status not in {"COMPLETED", "FAILED", "CANCELLED"} or response:
+        if status not in {"COMPLETED", "FAILED", "CANCELLED", "NEEDS_CITATION_REVIEW"} or response:
             result["answer"] = answer
     with connect("server") as db:
         latest = db.execute(

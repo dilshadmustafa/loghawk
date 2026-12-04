@@ -305,11 +305,18 @@ export interface RcaExecutionSummary {
     raw_correlation?: RcaRawCorrelationReport | null;
   }[];
 }
+export interface RcaCitationWarning {
+  section: string; claim_index: number; label: string; reason: string; message: string;
+}
+export interface RcaCitationReview {
+  status: "NEEDS_CITATION_REVIEW"; warnings: RcaCitationWarning[];
+}
 export interface RcaAnswer {
   duplicate?: boolean;
   investigation_id?: string;
   explanation?: {
-    status: "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
+    status: "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED" | "NEEDS_CITATION_REVIEW";
+    citation_review?: RcaCitationReview | null;
     can_retry: boolean;
     can_regenerate: boolean;
     can_review?: boolean;

@@ -1,4 +1,4 @@
 {
   "format_version": 1,
-  "skills": ["prometheus-investigation"]
+  "skills": ["prometheus-investigation", "kubernetes-troubleshooting"]
 }

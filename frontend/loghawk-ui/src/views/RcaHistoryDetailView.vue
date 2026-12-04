@@ -18,6 +18,51 @@ const retryReasoningChoices = computed(() =>
     : defaultReasoningModel.value ? [defaultReasoningModel.value] : []);
 const tabs = ["Overview", "Evidence & Inputs", "AI Explanations", "Timeline", "LLM Usage"];
 const tab = ref("Overview");
+const evidenceSearch = ref("");
+const selectedEvidenceReference = ref("");
+const objectValue = (value: unknown): Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const objectRows = (value: unknown): Record<string, unknown>[] =>
+  Array.isArray(value) ? value.map(objectValue) : [];
+const savedEvidenceEntries = computed(() =>
+  Object.entries(record.value?.execution.assessment_citations || {}).flatMap(([reference, title]) => {
+    const label = title.match(/^E[1-9][0-9]*\b/)?.[0];
+    return label ? [{ reference, title, label }] : [];
+  }).sort((a, b) => Number(a.label.slice(1)) - Number(b.label.slice(1))));
+const matchingEvidence = computed(() => {
+  const query = evidenceSearch.value.trim().toLowerCase();
+  const exact = savedEvidenceEntries.value.find(item => item.label.toLowerCase() === query);
+  return exact ? [exact] : savedEvidenceEntries.value.filter(item => !query || item.title.toLowerCase().includes(query));
+});
+const selectedEvidence = computed(() => matchingEvidence.value.find(item =>
+  item.reference === selectedEvidenceReference.value) || matchingEvidence.value[0]);
+const selectedEvidenceContent = computed(() => {
+  const entry = selectedEvidence.value;
+  if (!entry || !record.value) return null;
+  const snapshot = record.value.investigation?.snapshot || {};
+  const imported = entry.reference.match(/^source:([^:]+):record:([0-9]+)$/);
+  if (imported) {
+    const source = objectRows(snapshot.evidence).find(item => item.source_id === imported[1]);
+    const row = objectRows(source?.records).find(item => Number(item.record_number) === Number(imported[2]));
+    return row ? { source: source?.name, evidence_type: source?.evidence_type,
+      original_uri: source?.original_uri, record_number: row.record_number,
+      original_record: row.original_record ?? row } : null;
+  }
+  const incident = entry.reference.match(/^incident:(.+)$/);
+  if (incident) return objectRows(snapshot.incidents).find(item => item.id === incident[1]) || null;
+  const finding = entry.reference.match(/^finding:(.+)$/);
+  if (finding) return objectRows(snapshot.findings).find(item => item.id === finding[1]) || null;
+  const collector = entry.reference.match(/^collector:(.+)$/);
+  const rag = entry.reference.match(/^rag:([^:]+):([0-9]+)$/);
+  const eventId = collector?.[1] || rag?.[1];
+  const event = record.value.events.find(item => item.id === eventId);
+  if (!event?.result_text) return null;
+  let saved: unknown;
+  try { saved = JSON.parse(event.result_text); } catch { return collector ? event.result_text : null; }
+  if (collector) return saved;
+  if (rag) return objectRows(objectValue(saved).chunks).find(item => item.evidence_ref === entry.reference) || null;
+  return null;
+});
 const stageLabel = (stage: string) =>
   ({
     narration_correction: "Narration correction",
@@ -182,6 +227,25 @@ function download() {
         <details><summary>Saved request context snapshot</summary><pre>{{ pretty(record.investigation.snapshot) }}</pre></details>
         <p>This snapshot preserves the inputs selected for this request. Regeneration does not add later attachments.</p>
       </section>
+      <details class="card evidence-finder">
+        <summary>Find cited evidence</summary>
+        <p>Search an E-label, file, collector or incident. These are saved request records; availability here does not establish inclusion in a particular model call.</p>
+        <label for="history-evidence-search">Search saved evidence</label>
+        <input id="history-evidence-search" v-model="evidenceSearch" type="search" placeholder="E9, filename, collector or incident…" />
+        <p>{{ matchingEvidence.length }} matching citations<span v-if="matchingEvidence.length > 40"> · showing the first 40; narrow your search</span>.</p>
+        <div class="evidence-finder-results" aria-label="Matching evidence">
+          <button v-for="item in matchingEvidence.slice(0, 40)" :key="item.reference" class="btn evidence-choice"
+            :aria-pressed="selectedEvidence?.reference === item.reference" @click="selectedEvidenceReference = item.reference">
+            {{ item.title }}
+          </button>
+        </div>
+        <section v-if="selectedEvidence" class="evidence-finder-selection" aria-label="Selected saved evidence">
+          <h3>{{ selectedEvidence.title }}</h3>
+          <pre v-if="selectedEvidenceContent !== null">{{ pretty(selectedEvidenceContent) }}</pre>
+          <p v-else>Referenced content unavailable in the saved request. No current source file was fetched.</p>
+        </section>
+        <p v-if="!matchingEvidence.length">No saved citation matches this search. The label may be unresolved or its evidence may no longer be available.</p>
+      </details>
       <nav class="tabs history-tabs" aria-label="History sections">
         <button v-for="name in tabs" :key="name" :aria-pressed="tab === name"
           :class="{ active: tab === name }" @click="tab = name">{{ name }}</button>
@@ -301,6 +365,13 @@ function download() {
         <p v-if="record.explanation?.review_status">Latest on-demand review: {{ record.explanation.review_status }}</p>
         <p>Uses the selected reasoning model. Generation uses LH_LLM_REASONING_TIMEOUT_SECONDS; optional review uses LH_LLM_REASONING_REVIEW_TIMEOUT_SECONDS.
           After changing server settings in .env, restart the API server. Retries reuse saved evidence and correlation reports. Collectors, RAG searches, and raw-log correlations do not run again.</p>
+        <section v-if="record.explanation?.citation_review" class="citation-warning" role="status">
+          <h3>Explanation needs citation review</h3>
+          <p>This is a readable draft, not a validated assessment or remediation basis. Regenerate to try resolving the citations.</p>
+          <ul><li v-for="(warning, index) in record.explanation.citation_review.warnings" :key="index">
+            {{ warning.section }} · claim {{ warning.claim_index + 1 }} · {{ warning.label }} — {{ warning.message }}
+          </li></ul>
+        </section>
         <article v-for="event in explanations" :key="event.id">
           <h2>{{ event.status }}</h2><p>{{ time(event.started_at) }} — {{ time(event.completed_at) }}</p>
           <h3>Attempt and model metadata</h3><pre>{{ pretty(event.arguments) }}</pre>
@@ -381,6 +452,15 @@ function download() {
   </section>
 </template>
 <style scoped>
+.evidence-finder { margin: 1rem 0; }
+.evidence-finder summary { cursor: pointer; font-weight: 700; }
+.evidence-finder label { display: block; margin-bottom: .4rem; }
+.evidence-finder input { width: min(100%, 36rem); box-sizing: border-box; padding: .65rem; color: #e8edf2; background: #17232d; border: 1px solid #51716f; border-radius: .4rem; font: inherit; }
+.evidence-finder-results { display: grid; gap: .4rem; max-height: 18rem; overflow-y: auto; }
+.evidence-choice { text-align: left; overflow-wrap: anywhere; }
+.evidence-choice[aria-pressed="true"] { border-color: #8fe5ce; background: #203d3b; }
+.evidence-finder-selection pre { max-height: 28rem; overflow: auto; }
+.citation-warning { border-left: 4px solid #d7a64b; padding: .75rem; margin: 1rem 0; background: #332c1b; }
 .rca-history-detail { width: min(1400px, 100%); }
 .rca-history-detail .view-header { flex-wrap: wrap; }
 .rca-history-detail .view-header > div:first-child { flex: 1; min-width: 200px; }

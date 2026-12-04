@@ -1,0 +1,5 @@
+version: 1
+required_capabilities:
+  - kubernetes.pods.status
+optional_capabilities:
+  - kubernetes.deployment.configuration

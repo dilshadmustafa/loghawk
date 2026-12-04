@@ -58,3 +58,4 @@ both in that wrapper. Judge current status from current_status_observations and
 supplied recent application outcomes. Use UNKNOWN with an empty as_of if they do
 not establish ongoing impact or recovery; historical evidence alone cannot do so.
 This generation is not a separate conclusion review. Do not claim that review ran.
+Include every E-label mentioned in a claim text in that claim's references array. Use only labels supplied in this input. A saved record omitted from this input is not validated support for this assessment; do not invent labels or rely on remembered citations.
