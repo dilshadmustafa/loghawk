@@ -13,6 +13,22 @@ Remove incompatible events. Two supported events are sufficient.
 Do not retain an event merely because it is nearby in time, has a similar
 status, or follows another E-label.
 
+Worked example — illustration only, not investigation evidence:
+E101: /request_id = "req-A", type string
+E102: /request_id = "req-A", type string
+E103: /request_id = "req-B", type string
+
+If the rejected chain for "req-A" contains all three events:
+- Remove E103 from the returned events array.
+- Retain E101 and E102 if their original fields support the match.
+- Do not merely change the interpretation while returning the same
+  incompatible events.
+- Do not change identifier_value to force a match.
+
+Before returning, compare each retained event against identifier_value.
+Every retained event must match in value and type. A valid two-event
+chain is sufficient; it need not contain a failed request.
+
 Use only supplied records. Do not substitute remembered references, invent
 events or request other evidence. Order events by timestamp_utc.
 If these records cannot support a chain, return correlations=[] and explain

@@ -6,7 +6,7 @@ description: >
   Use for current application impact or matching historical application evidence.
 compatibility: LogHawk Kind demo instrumentation; other applications require their own metric contract.
 metadata:
-  version: "1.0"
+  version: "1.1"
 ---
 
 # Prometheus application investigation
@@ -21,6 +21,37 @@ contracts and their exact collector IDs, versions and argument schemas. Do not
 call `prometheus-discover`, search for metric names or invent replacement metrics.
 If no eligible query contract is supplied, report the missing capability. Do not
 bypass collector approval, confirmation, argument review, redaction or budgets.
+
+## Request outcome query examples
+
+Valid grouping by service and response status:
+```promql
+sum by (service, status) (rate(demo_requests_total[5m]))
+```
+
+Total request rate by service:
+```promql
+sum by (service) (rate(demo_requests_total[5m]))
+```
+
+HTTP 5xx request rate by service:
+```promql
+sum by (service) (rate(demo_requests_total{status=~"5.."}[5m]))
+```
+
+Add service matchers using services established by the request/evidence.
+Never write rate(...[5m]) by (...): by belongs to an aggregation such as
+sum, not to rate. Do not append a second by clause.
+
+For historical questions, use the resolved query_range collector. Copy
+start_time/end_time from the selected incident's evidence window, preserving
+its timezone and boundary meaning. Supply step_seconds according to the
+collector schema. Do not replace historical collection with a current
+instant query.
+
+A [5m] rate uses samples preceding each evaluation timestamp; it does not
+measure only the incident interval. Preserve this limitation. Compare
+traffic and failures over matching scopes.
 
 ## Method
 

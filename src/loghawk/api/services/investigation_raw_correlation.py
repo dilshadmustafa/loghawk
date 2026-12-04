@@ -41,7 +41,7 @@ ANALYZE_RAW_LOGS_SCHEMA = {
         },
         "continuation": {
             "type": "string", "minLength": 1, "maxLength": 200,
-            "description": "Opaque server-issued continuation for the next batch of an existing saved raw-log selection. Copy the returned continuation_arguments and supply it alone; incident labels and windows cannot be changed in that continuation.",
+            "description": "Opaque server-issued continuation for the next batch of an existing saved raw-log selection. Copy continuation_arguments exactly; for example, {\"continuation\":\"C1\"} is the entire arguments object. Use only a token returned by this request. Omit incident_labels and windows because the token already identifies them. To request a different selection, omit continuation.",
         },
     },
     "required": [],

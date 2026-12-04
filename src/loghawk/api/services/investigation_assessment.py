@@ -43,7 +43,7 @@ def tools(*, include_current_check=False):
     return check_tools + [
         {"type": "function", "function": {
             "name": "analyze_raw_logs",
-            "description": "Ask the Reasoning model to correlate saved Raw logs by request/trace/span identifiers. The server selects records only by UTC time windows. Omit windows to use linked incidents; use a returned continuation to examine further batches. Explicit windows analyze surrounding context without adding evidence or changing linked incidents. No collector runs.",
+            "description": "Ask the configured Raw-log correlation model to correlate saved raw logs by request/trace/span identifiers. The server selects records only by UTC time windows. Omit windows to use linked incidents. For another batch, copy continuation_arguments exactly; for example, {\"continuation\":\"C1\"} is the entire arguments object. Use only a token returned by this request. Do not also include incident_labels or windows: the token already identifies the saved selection. To request a different selection, omit continuation. Explicit windows analyze surrounding context without adding evidence or changing linked incidents. No collector runs.",
             "parameters": ANALYZE_RAW_LOGS_SCHEMA}},
         {"type": "function", "function": {
             "name": "search_knowledge",
