@@ -326,10 +326,11 @@ def _current_check_enabled(state):
 
 
 def _current_outcome_phase(state):
-    """New requests reserve the next useful actions for their pending obligation."""
+    """Apply exclusive current-outcome scheduling only when the snapshot permits it."""
     snapshot = state.get("investigation_context") or {}
     check = state.get("current_check") or {}
     return (snapshot.get("current_check_enforcement_version") == 2
+            and snapshot.get("investigation_priority") != "historical_evidence"
             and check.get("required") is True and check.get("status") == "pending")
 
 
@@ -1937,6 +1938,10 @@ def _prepare_loop_inputs(request_id, state, tools):
             messages[0]["content"] += "\n" + load_prompt("collector_tools/discovery_recovery.txt")
         if snapshot:
             messages[0]["content"] += "\nCurrent server UTC time: " + store.now()
+            messages[0]["content"] += "\nInvestigation scheduling (server state): " + _json({
+                "investigation_priority": snapshot.get("investigation_priority", "current_outcomes"),
+                "current_status_validation_required": _current_check_enabled(state),
+            })
             if _current_check_enabled(state):
                 messages[0]["content"] += "\nCurrent application checkpoint (recorded data): " + _json(state.get("current_check"))
             if _current_outcome_phase(state):
@@ -1998,6 +2003,8 @@ def _prepare_loop_inputs(request_id, state, tools):
         "compacted_batches": reasoning_batches_compacted,
         "removed_reasoning_chars": reasoning_chars_removed,
     }
+    preparation["info"]["investigation_priority"] = (snapshot or {}).get(
+        "investigation_priority", "current_outcomes")
     preparation["info"]["current_query_focus"] = deepcopy(
         state.get("current_query_focus", {"active": False}))
     preparation["info"]["discovery_replies_compacted"] = discovery_compacted

@@ -8,9 +8,10 @@ from loghawk.api.services import investigation_current_status as current_status
 from loghawk.database.database_layer import connect
 from loghawk.database.timestamps import normalize_incident_evidence_window, normalize_utc_interval, utc_now
 from loghawk.prompts.loader import prompt_snapshot
+from loghawk.skills import snapshot_skills
 from loghawk.api.services.collector_evidence import bounded_json, prepare_model_evidence
 
-def capture(key,userid,request_id,question,redact,conversation=None):
+def capture(key,userid,request_id,question,redact,conversation=None,skill_names=None):
     with connect("server") as db:
         inv=store.require(db,key,{"userid":userid},write=True)
         context={"investigation_id":key,"captured_at":utc_now(),"question":question,"conversation":conversation or [],
@@ -37,6 +38,7 @@ def capture(key,userid,request_id,question,redact,conversation=None):
                  "conclusion_review_prompt": prompt_snapshot("investigation/conclusion_review.txt"),
                  "current_status_policy": current_status.policy(),
                  "current_check_enforcement_version": 2,
+                 "investigation_priority": "historical_evidence",
                  "current_check_skip_validation_version": 1,
                  "raw_continuation_recovery_version": 1,
                  "current_query_focus_version": 1,
@@ -90,6 +92,8 @@ def capture(key,userid,request_id,question,redact,conversation=None):
                     if selection is None or row["record_number"] in selection:item["records"].append(store.decoded(row))
             context["evidence"].append(item)
         context=redact(context)
+        # Bundled instructions are not incident evidence; retain exact content and hashes.
+        context["skills"] = snapshot_skills([] if skill_names is None else skill_names)
         encoded=store.encode(context)
         if len(encoded.encode("utf-8"))>8*1024*1024:
             raise ValueError("Selected investigation context exceeds 8 MiB. Select fewer source records before asking a question.")
