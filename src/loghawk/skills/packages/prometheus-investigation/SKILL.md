@@ -6,7 +6,7 @@ description: >
   Use for current application impact or matching historical application evidence.
 compatibility: LogHawk Kind demo instrumentation; other applications require their own metric contract.
 metadata:
-  version: "1.2"
+  version: "1.3"
 ---
 
 # Prometheus application investigation
@@ -148,9 +148,16 @@ Before recording a current checkpoint or writing the conclusion:
    If samples are missing, report the metric name, scope and coverage gap; do
    not fall back to discovery or silently substitute another metric name.
 5. A completed or failed qualifying outcome-query execution can support an
-   attempted current checkpoint. Copy its exact server-supplied audit call_id;
-   E labels, model tool-call IDs and run IDs are not collector audit IDs. An
-   execution attempt alone does not establish impact or recovery.
+   attempted current checkpoint. Return collector_references as JSON tool-call
+   arguments. Prefer copying the server-supplied checkpoint_reference object:
+   {"id_type":"call_id","id":"<exact audit call_id>"}. If supplying a Run ID,
+   declare {"id_type":"run_id","id":"<exact run_id>"}; the server resolves it
+   only when exactly one collector call in this RCA request matches. Never label
+   a Run ID as call_id, or use E labels or model tool-call IDs. Pending,
+   not_required and skipped use collector_references=[]. Discovery, deployment
+   configuration and pod readiness do not qualify as application outcomes; cite
+   the application-outcome query only. An execution attempt alone does not
+   establish impact or recovery.
 6. Report ONGOING only with recent observed failures; RECOVERY_OBSERVED requires
    successful traffic and adequate coverage. Otherwise report UNKNOWN. Supply
    the supported UTC observation time and preserve counter-reset, sparse-sample,

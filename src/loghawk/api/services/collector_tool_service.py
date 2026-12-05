@@ -413,11 +413,108 @@ def _current_check_gap(state):
     return ""
 
 
+def _reconcile_current_check(request_id, state):
+    """Record existing qualifying collection without interpreting application health."""
+    if not _current_check_enabled(state):
+        return
+    previous = state.get("current_check")
+    if (not previous or not previous.get("required")
+            or previous.get("status") != "pending"):
+        return
+    recorded = store.execution_summary(request_id)
+    timestamp = store.now()
+    snapshot = state["investigation_context"]
+    ids = current_status.qualifying_collection_calls(
+        snapshot, previous, recorded["events"], timestamp)
+    if not ids:
+        return
+    checkpoint = current_status.validate_check({
+        "required": True, "status": "attempted",
+        "reason": "Qualifying collector executions were already recorded before finalization.",
+        "collector_call_ids": ids[-20:], "skip_reason": "none",
+    }, previous, snapshot, recorded["events"], limits=state["limits"], counts=state,
+       remaining_seconds=0, now=timestamp)
+    checkpoint = _audit_copy(checkpoint, state.get("redact_evidence", True))
+    reconciliation = {
+        "recorded_by": "server_reconciliation", "reconciled_at": timestamp,
+        "reason": checkpoint["reason"], "application_status_interpreted": False,
+        "qualifying_call_count": len(ids), "omitted_call_count": max(0, len(ids) - 20),
+    }
+    store.record(request_id, {"name": "record_current_check"}, checkpoint, "COMPLETED",
+                 _json({"checkpoint": checkpoint, "reconciliation": reconciliation,
+                        "notice": "Existing collection recorded by the server. "
+                                  "Application status still requires evidence interpretation."}),
+                 tool_type="current_check")
+    state["current_check"] = checkpoint
+
+
+def _record_runbook_requirement(request_id, state, value):
+    """Audit the model's declaration of user scope, not incident evidence."""
+    requirement = validate_arguments(assessment.RUNBOOK_SEARCH_SCHEMA, value)
+    previous = state.get("runbook_search_requirement")
+    if previous and previous["requested"] and not requirement["requested"]:
+        raise ValueError("A declared user-requested runbook search cannot be downgraded "
+                         "to bypass it. Search or retain the unperformed-search limitation.")
+    requirement = _audit_copy(requirement, state.get("redact_evidence", True))
+    if requirement != previous:
+        store.record(request_id, {"name": "Runbook search requirement"}, requirement,
+                     "COMPLETED", "Model-declared user scope; this is not evidence or a search execution.",
+                     tool_type="control")
+    state["runbook_search_requirement"] = requirement
+
+
+def _finish_requested_runbook_search(request_id, state, decision, *, forced=False):
+    requirement = state.get("runbook_search_requirement")
+    if not requirement or not requirement.get("requested"):
+        return decision
+    saved = state.get("requested_rag_saved_assessment")
+    if forced and saved and not decision.get("observations"):
+        limitations = decision.get("missing_evidence", [])
+        decision = deepcopy(saved)
+        for limitation in limitations:
+            if limitation not in decision["missing_evidence"] and len(decision["missing_evidence"]) < 10:
+                decision["missing_evidence"].append(limitation)
+    events = store.execution_summary(request_id)["events"]
+    attempts = [event for event in events if event.get("tool_type") == "knowledge_search"
+                and event.get("status") in {"COMPLETED", "FAILED"}]
+    if attempts:
+        if all(event.get("status") == "FAILED" for event in attempts):
+            gap = "Requested runbook search was attempted but failed; no retrieved guidance was established."
+            if gap not in decision["missing_evidence"]:
+                decision["missing_evidence"] = [*decision["missing_evidence"][:9], gap]
+        return decision
+    useful = (not forced and not state.get("no_progress_finalization")
+              and not state.get("finish_recovery_pending")
+              and not state.get("time_budget_finish_pending")
+              and state.get("model_turns", 0) <= _limit(state, "MAX_MODEL_TURNS") - 2
+              and state.get("knowledge_searches", 0) < _limit(state, "MAX_RAG_SEARCHES")
+              and state.get("remaining", 0) > _finalization_reserve(state))
+    if useful and not state.get("requested_rag_finish_feedback"):
+        state["requested_rag_finish_feedback"] = True
+        state["requested_rag_saved_assessment"] = deepcopy(decision)
+        raise ValueError(load_prompt("collector_tools/requested_rag_recovery.txt").strip())
+    gap = ("Requested runbook search was not performed; the assessment uses collected "
+           "incident evidence without retrieved runbook guidance.")
+    if gap not in decision["missing_evidence"]:
+        decision["missing_evidence"] = [*decision["missing_evidence"][:9], gap]
+    prior = state.get("collection_notice", "")
+    if gap not in prior:
+        state["collection_notice"] = (prior + " " + gap).strip()
+    if not state.get("requested_rag_gap_recorded"):
+        store.record(request_id, {"name": "Requested runbook search"}, requirement, "PARTIAL",
+                     _json({"gap": gap, "forced_finalization": forced,
+                            "correction_offered": bool(state.get("requested_rag_finish_feedback")),
+                            "searches_executed": 0}), tool_type="control")
+        state["requested_rag_gap_recorded"] = True
+    return decision
+
+
 def _finish_current_check(request_id, state, decision, *, forced=False):
-    """Preserve the assessment, but never silently complete a pending obligation."""
+    """Preserve the assessment and reconcile collection before reporting a gap."""
+    _reconcile_current_check(request_id, state)
     gap = _current_check_gap(state)
     if not gap:
-        return decision
+        return _finish_requested_runbook_search(request_id, state, decision, forced=forced)
     useful = (state.get("model_turns", 0) < _limit(state, "MAX_MODEL_TURNS") - 1
               and state["execution_requests"] < _limit(state, "MAX_EXECUTION_REQUESTS")
               and state.get("remaining", 0) > 0 and not state.get("finish_recovery_pending"))
@@ -435,7 +532,7 @@ def _finish_current_check(request_id, state, decision, *, forced=False):
         store.record(request_id, {"name": "record_current_check"}, {}, "PARTIAL",
                      _json({"checkpoint": state.get("current_check"), "gap": gap,
                             "forced_finalization": forced}), tool_type="current_check")
-    return decision
+    return _finish_requested_runbook_search(request_id, state, decision, forced=forced)
 
 
 def _discovery_progress(state):
@@ -1632,6 +1729,81 @@ def _prepare_model_inputs(snapshot, events, aliases, make_messages, tools, budge
         limits[key] = max(floors[key], min(limits[key] - 1, int(sizes[key] * 0.75)))
 
 
+def _validate_tool_batch(calls, offered, state):
+    """Validate the complete batch before any call enters execution processing."""
+    if not isinstance(calls, list) or any(
+            not isinstance(call, dict) or not isinstance(call.get("function"), dict)
+            for call in calls):
+        raise ValueError("Model returned malformed tool calls. None of this batch ran.")
+    names = [call.get("function", {}).get("name") for call in calls]
+    if any(name not in offered for name in names):
+        raise ValueError("Model requested an unavailable tool. None of this batch ran.")
+    if names.count("search_knowledge") > 1:
+        raise ValueError("Only one knowledge search is allowed per model turn. None of this batch ran.")
+    if (names.count("stop_without_execution") or names.count("finish_investigation")) and len(calls) != 1:
+        raise ValueError("Stop must be requested alone. None of this batch ran.")
+    if names.count("list_collectors") > _limit(state, "MAX_DISCOVERY_CALLS") - state["discovery_calls"]:
+        raise ValueError("Model exceeded the remaining discovery limit. None of this batch ran.")
+    execution_limit = _limit(state, "MAX_EXECUTION_REQUESTS")
+    remaining_executions = max(0, execution_limit - state["execution_requests"])
+    requested_executions = names.count("execute_collector")
+    if requested_executions > remaining_executions:
+        mode_label = str(state.get("mode", "selected")).replace("_", " ").title()
+        raise ValueError(
+            f"Partial investigation: {mode_label} mode allows up to {execution_limit} "
+            f"collector execution requests. The model requested {requested_executions} "
+            f"in one batch with {remaining_executions} remaining; none ran. Start a New Chat "
+            "with a mode that allows more collector requests."
+        )
+    ids = [c.get("id") for c in calls]
+    if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
+        raise ValueError("Model returned invalid tool-call IDs.")
+
+
+def _record_tool_batch(request_id, calls, offered, state):
+    """Capture bounded, privacy-controlled diagnostics before batch validation."""
+    captured = []
+    remaining_chars = 128000
+    items = calls if isinstance(calls, list) else []
+    for call in items[:100]:
+        # Redact complete values before applying capture limits, including JSON
+        # arguments delivered by the provider as serialized strings.
+        function = call.get("function") if isinstance(call, dict) else None
+        function = function if isinstance(function, dict) else {}
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except (TypeError, ValueError):
+                pass
+        protected = _audit_copy({
+            "tool_call_id": call.get("id") if isinstance(call, dict) else None,
+            "name": function.get("name"), "arguments": arguments,
+        }, state.get("redact_evidence", True))
+        encoded = _json(protected)
+        limit = min(32000, remaining_chars)
+        if len(encoded) <= limit:
+            captured.append(protected)
+        else:
+            captured.append({"name": str(protected.get("name", ""))[:256],
+                             "tool_call_id": str(protected.get("tool_call_id", ""))[:256],
+                             "capture_excerpt": encoded[:limit],
+                             "metadata_limit_chars": 256,
+                             "original_chars": len(encoded),
+                             "retained_chars": limit, "truncated": True})
+        remaining_chars -= min(len(encoded), limit)
+        if remaining_chars <= 0:
+            break
+    arguments = {"requested_calls": captured, "requested_call_count": len(items),
+                 "captured_call_count": len(captured),
+                 "omitted_call_count": len(items) - len(captured),
+                 "offered_tool_names": sorted(offered),
+                 "capture_limit_chars": 128000, "per_call_limit_chars": 32000,
+                 "sensitive_value_redaction_enabled": state.get("redact_evidence", True)}
+    return store.record(request_id, {"name": "model_tool_batch"}, arguments, "RUNNING",
+                        _json({"validation": {"status": "pending"}}), tool_type="tool_batch")
+
+
 def _collector_outcome_ledger(events, *, redact_evidence):
     """Project server-recorded calls without copying collector prose or payloads."""
     rows = []
@@ -1645,6 +1817,12 @@ def _collector_outcome_ledger(events, *, redact_evidence):
                "status": event["status"]}
         if event.get("run_id"):
             row["run_id"] = str(event["run_id"])[:64]
+            if (event.get("status") in {"COMPLETED", "FAILED"}
+                    and current_status._application_candidate(event)):
+                row["checkpoint_reference"] = {"id_type": "call_id", "id": event["call_id"]}
+                row["checkpoint_instruction"] = (
+                    "Copy checkpoint_reference into collector_references. "
+                    "Time and scope eligibility are still checked.")
         arguments = event.get("arguments")
         if event.get("collector") == "prometheus-discover" and isinstance(arguments, dict):
             scope = {}
@@ -2214,7 +2392,7 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
     profile = rca_profiles.resolve_profile(mode)
     state = {"messages": transcript, "catalog": {}, "skills_snapshot": selected_skill_snapshot,
              "discovery_calls": 0, "execution_requests": 0, "queue": [],
-             "model_turns": 0, "knowledge_searches": 0,
+             "model_turns": 0, "knowledge_searches": 0, "requested_rag_policy_version": 1,
              "execution_fingerprints": [], "knowledge_fingerprints": [], "evidence_aliases": {},
              "limits": profile["limits"], "mode": profile["mode"], "model": selected_model,
              "reasoning_model": selected_reasoning_model,
@@ -2467,6 +2645,7 @@ def _loop(request_id, state, userid):
                     raise ValueError("Unknown tool; no further calls were executed.")
                 raw = function.get("arguments", "{}")
                 payload = None
+                reference_audit = []
                 try:
                     if not isinstance(raw, str) or len(raw) > 32000:
                         raise ValueError("Invalid or oversized collector arguments.")
@@ -2544,10 +2723,12 @@ def _loop(request_id, state, userid):
                             recorded["events"], limits=state["limits"],
                             counts={**state, "discovery_calls": recorded["discovery_calls"]},
                             remaining_seconds=max(0, deadline - time.monotonic()), now=store.now(),
-                            discoveries=discoveries)
+                            discoveries=discoveries, reference_audit=reference_audit)
                         checkpoint = _audit_copy(checkpoint, state.get("redact_evidence", True))
                         state["current_check"] = checkpoint
                         text = _json({"checkpoint": checkpoint,
+                                      "reference_resolution": _audit_copy(
+                                          reference_audit, state.get("redact_evidence", True)),
                                       "notice": "Recorded attempt/skip only; current impact still requires evidence interpretation."})
                         store.record(request_id, {"name": "record_current_check"}, checkpoint, "COMPLETED",
                                      text, tool_type="current_check")
@@ -2556,6 +2737,13 @@ def _loop(request_id, state, userid):
                                           detail="Current application check recorded.")
                         continue
                     if state.get("investigation_context") and function.get("name") == "finish_investigation":
+                        if isinstance(payload, dict):
+                            payload = dict(payload)
+                            if "runbook_search" in payload:
+                                _record_runbook_requirement(request_id, state, payload.pop("runbook_search"))
+                            elif state.get("requested_rag_policy_version") == 1:
+                                raise ValueError("finish_investigation needs runbook_search with "
+                                                 "requested=true/false and a reason based on the user question.")
                         references = store.assessment_references(request_id, state["investigation_context"])
                         decision = _validated_assessment_or_draft(
                             request_id, state, payload, references,
@@ -2607,6 +2795,9 @@ def _loop(request_id, state, userid):
                 except (ValueError, TypeError) as exc:
                     text = str(redact(str(exc)))
                     name = function.get("name", "unknown")
+                    if name == "record_current_check" and reference_audit:
+                        text += ("\nReference resolution (recorded data):\n" + _json(
+                            _audit_copy(reference_audit, state.get("redact_evidence", True))))
                     if name == "analyze_raw_logs" and not state.get("current_query_focus", {}).get("active"):
                         continuation_feedback = _raw_continuation_feedback(state, payload)
                         if continuation_feedback is not None:
@@ -2875,30 +3066,65 @@ def _loop(request_id, state, userid):
                     continue
                 store.save(request_id, {}, "COMPLETED")
                 return _reply(request_id, "COMPLETED", redact(message["content"]))
-            names = [call.get("function", {}).get("name") for call in calls]
             offered = {tool["function"]["name"] for tool in tools}
-            if any(name not in offered for name in names):
-                raise ValueError("Model requested an unavailable tool. None of this batch ran.")
-            if names.count("search_knowledge") > 1:
-                raise ValueError("Only one knowledge search is allowed per model turn. None of this batch ran.")
-            if (names.count("stop_without_execution") or names.count("finish_investigation")) and len(calls) != 1:
-                raise ValueError("Stop must be requested alone. None of this batch ran.")
-            if names.count("list_collectors") > _limit(state, "MAX_DISCOVERY_CALLS") - state["discovery_calls"]:
-                raise ValueError("Model exceeded the remaining discovery limit. None of this batch ran.")
-            execution_limit = _limit(state, "MAX_EXECUTION_REQUESTS")
-            remaining_executions = max(0, execution_limit - state["execution_requests"])
-            requested_executions = names.count("execute_collector")
-            if requested_executions > remaining_executions:
-                mode_label = str(state.get("mode", "selected")).replace("_", " ").title()
-                raise ValueError(
-                    f"Partial investigation: {mode_label} mode allows up to {execution_limit} "
-                    f"collector execution requests. The model requested {requested_executions} "
-                    f"in one batch with {remaining_executions} remaining; none ran. Start a New Chat "
-                    "with a mode that allows more collector requests."
-                )
-            ids = [c.get("id") for c in calls]
-            if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
-                raise ValueError("Model returned invalid tool-call IDs.")
+            batch_id = _record_tool_batch(request_id, calls, offered, state)
+            names = [call.get("function", {}).get("name")
+                     for call in calls if isinstance(call, dict)
+                     and isinstance(call.get("function"), dict)]
+            unavailable = [name for name in names
+                           if not isinstance(name, str) or name not in offered]
+            try:
+                _validate_tool_batch(calls, offered, state)
+            except (ValueError, TypeError) as exc:
+                validation = {"accepted": False, "reason": str(exc),
+                              "unavailable_tool_names": unavailable,
+                              "none_executed": True}
+                store.record(request_id, {"name": "model_tool_batch"}, {}, "REJECTED",
+                             _json({"validation": _audit_copy(
+                                 validation, state.get("redact_evidence", True))}),
+                             call_id=batch_id, tool_type="tool_batch")
+                ids = [call.get("id") for call in calls if isinstance(call, dict)]
+                valid_ids = (len(ids) == len(calls) == len(names)
+                             and all(isinstance(name, str) and name for name in names)
+                             and all(isinstance(i, str) and i for i in ids)
+                             and len(set(ids)) == len(ids))
+                can_correct = (unavailable and valid_ids
+                               and not state.get("unavailable_tool_corrections")
+                               and state.get("model_turns", 0) < _limit(state, "MAX_MODEL_TURNS")
+                               and deadline - time.monotonic() > _finalization_reserve(state))
+                if can_correct:
+                    state["unavailable_tool_corrections"] = 1
+                    state["no_progress_turns"] = state.get("no_progress_turns", 0) + 1
+                    feedback = _json({"error": "unavailable_tool_batch",
+                                      "unavailable_tool_names": unavailable,
+                                      "offered_tool_names": sorted(offered),
+                                      "none_executed": True,
+                                      "corrections_remaining": 0})
+                    state["messages"].append(message)
+                    for call in calls:
+                        state["messages"].append({"role": "tool",
+                                                  "tool_call_id": call["id"],
+                                                  "content": feedback})
+                    state["messages"].append({
+                        "role": "system",
+                        "content": load_prompt("collector_tools/unavailable_tool_recovery.txt"),
+                    })
+                    _publish_progress(request_id, state, "preparing_model_input", deadline=deadline,
+                                      detail="Unavailable tool batch rejected; requesting one correction.")
+                    continue
+                if unavailable:
+                    raise ValueError(
+                        "Unavailable tool batch rejected; none of this batch ran. "
+                        "The single correction was exhausted, the response had invalid tool-call "
+                        "IDs, or insufficient working budget remained. Inspect the Model tool-call "
+                        "batch audit for requested and offered names. Saved evidence remains available."
+                    ) from exc
+                raise
+            store.record(request_id, {"name": "model_tool_batch"}, {}, "COMPLETED",
+                         _json({"validation": {"accepted": True,
+                               "notice": "Accepted for processing only; inspect individual tool outcomes. "
+                                         "This audit event does not confirm execution."}}),
+                         call_id=batch_id, tool_type="tool_batch")
             # A native tool call may still be rejected or repeat existing state.
             # Recovery resets only after processed work changes the progress marker.
             state["messages"].append(message)
@@ -3090,15 +3316,47 @@ def _explanation_messages(context, execution, invocation_id=None):
         system += "\n" + saved_guardrails
     if skill_data is not None:
         system += "\n" + skill_instructions
+    # Apply workflow/evidence boundaries to retries too, without rewriting the
+    # immutable investigation evidence or its originally captured prompts.
+    system += "\n" + load_prompt("investigation/workflow_metadata_guardrails.txt")
+    system += "\n" + load_prompt("investigation/explanation_findings_consistency.txt")
+    original_prior = (assessment.model_assessment(context["assessment"], aliases)
+                      if context.get("assessment") is not None else None)
+    retained_prior = deepcopy(original_prior)
+    list_sections = ("observations", "hypotheses", "contradictions", "missing_evidence", "next_steps")
+
+    def assessment_omissions():
+        if original_prior is None:
+            return {}
+        return {field: len(original_prior[field]) - len(retained_prior[field])
+                for field in list_sections}
+
+    def shrink_assessment():
+        if retained_prior is None:
+            return False
+        # Preserve complete claim text and references; remove whole lower-priority
+        # items only. Never discard the conclusion or the last observation/gap.
+        for field, minimum in (("next_steps", 0), ("hypotheses", 0),
+                               ("contradictions", 0), ("observations", 1),
+                               ("missing_evidence", 1)):
+            if len(retained_prior[field]) > minimum:
+                retained_prior[field].pop()
+                return True
+        return False
+
     def build(prepared_context, views):
         question_context = {"question": context.get("question", "Explain the saved evidence."),
-                            "collection_notice": context.get("collection_notice", ""),
-                            "current_application_check": context.get("current_check"),
                             "server_time_utc": store.now()}
+        workflow_metadata = {
+            "citable_as_incident_evidence": False,
+            "collection_notice": context.get("collection_notice", ""),
+            "current_application_check": context.get("current_check"),
+        }
         previous = context.get("previous_user_messages")
         if previous:
             question_context["previous_user_messages"] = json.loads(bounded_json(previous, 1024))
-        payload = {"question_context": question_context, "execution_summary": execution["summary"],
+        payload = {"question_context": question_context, "workflow_metadata": workflow_metadata,
+                   "execution_summary": execution["summary"],
                    "evidence": [json.loads(view["text"]) for view in views]}
         if skill_data is not None:
             payload["activated_skills"] = skill_data
@@ -3106,8 +3364,8 @@ def _explanation_messages(context, execution, invocation_id=None):
             payload["incident_context"] = prepared_context
         if context.get("citation_draft"):
             payload["unvalidated_investigation_draft"] = context["citation_draft"]
-        if context.get("assessment") is not None:
-            prior = assessment.model_assessment(context["assessment"], aliases)
+        if retained_prior is not None:
+            prior = deepcopy(retained_prior)
             visible = set(_visible_labels(prepared_context, views))
             for field in ("observations", "hypotheses", "contradictions", "conclusion"):
                 claims = [prior[field]] if field == "conclusion" else prior[field]
@@ -3117,8 +3375,14 @@ def _explanation_messages(context, execution, invocation_id=None):
                     if len(refs) != len(claim["references"]):
                         claim["unavailable_reference_count"] = len(refs) - len(claim["references"])
                         claim["notice"] = "Prior claim; some supporting evidence is omitted from this input."
-            payload["prior_assessment"] = json.loads(bounded_json(
-                prior, min(1536, config.LH_LLM_TOOL_MAX_RESULT_CHARS)))
+            payload["prior_assessment"] = prior
+            omissions = assessment_omissions()
+            if any(omissions.values()):
+                payload["prior_assessment_coverage"] = {
+                    "omitted_items": omissions,
+                    "notice": "Whole assessment items omitted to fit the input budget. "
+                              "The saved assessment is unchanged; omitted content is not absent evidence.",
+                }
         if (snapshot or {}).get("explanation_format_version", 1) >= 2:
             payload["current_status_observations"] = current_status.observation_context(
                 snapshot, execution, aliases, [{"role": "user", "content": _json(payload)}],
@@ -3132,7 +3396,32 @@ def _explanation_messages(context, execution, invocation_id=None):
         model=context.get("reasoning_model", config.LH_LLM_REASONING_MODEL),
         context_length=context.get("reasoning_context_length", config.LH_LLM_REASONING_CONTEXT_LENGTH),
         max_tokens=context.get("reasoning_max_tokens", config.LH_LLM_REASONING_MAX_TOKENS),
-        correlation_reports=context.get("raw_correlation_reports"))
+        correlation_reports=context.get("raw_correlation_reports"),
+        shrink_reasoning=shrink_assessment)
+    if original_prior is not None:
+        transmitted = json.loads(messages[-1]["content"])["prior_assessment"]
+        section_counts = {
+            field: {"original_items": len(original_prior[field]),
+                    "included_items": len(transmitted[field]),
+                    "omitted_items": len(original_prior[field]) - len(transmitted[field])}
+            for field in list_sections
+        }
+        section_counts["conclusion"] = {
+            "original_items": 1, "included_items": 1, "omitted_items": 0}
+        unavailable_references = {}
+        for field in ("observations", "hypotheses", "contradictions", "conclusion"):
+            claims = [transmitted[field]] if field == "conclusion" else transmitted[field]
+            unavailable_references[field] = sum(
+                claim.get("unavailable_reference_count", 0) for claim in claims)
+        preparation["info"]["assessment_retention"] = {
+            "policy": "full_prompt_budget",
+            "compacted": any(assessment_omissions().values()),
+            "original_chars": len(_json(original_prior)),
+            "transmitted_chars": len(_json(transmitted)),
+            "sections": section_counts,
+            "unavailable_reference_counts": unavailable_references,
+            "conclusion_preserved": True,
+        }
     preparation["info"]["skill_context"] = skill_runtime.input_metadata(
         context.get("skill_activation"), skill_instructions, skill_data)
     if skill_data is not None:
@@ -3342,6 +3631,9 @@ def _review_conclusion(request_id, attempt, draft, evidence_messages, deadline, 
             response = response.split("\n", 1)[1].rsplit("```", 1)[0].strip()
         validated = conclusion_review.validate_response(json.loads(response), draft, aliases, references,
             status_version=status_version, observations=observations)
+        _record_status_validation(
+            request_id, attempt, validated.pop("current_status_validation", None), invocation_id,
+            redaction_enabled=redaction_enabled)
         record.update(validated, status="COMPLETED", reason="One evidence-bounded AI review completed.")
     except store.RequestStopped:
         record.update(status="CANCELLED", reason="Stopped by user; completed draft retained in this review audit.")
@@ -3363,6 +3655,39 @@ def _review_conclusion(request_id, attempt, draft, evidence_messages, deadline, 
             record.update(status="FAILED", reason="Conclusion review audit could not be saved: " + str(redact(str(exc))))
             record["current_status"] = current_status.unknown("The current-status review could not be saved reliably.")
     return record
+
+
+def _record_status_validation(request_id, attempt, diagnostic, invocation_id, *, redaction_enabled):
+    """Keep status diagnostics separate from incident evidence and model metadata."""
+    if diagnostic is None:
+        return
+    protected = _audit_copy(diagnostic, redaction_enabled)
+    original = _json(protected)
+    # Preserve the error and fallback fields even when malformed model output
+    # needs a bounded submitted-value preview.
+    submitted = protected.pop("submitted_current_status", None)
+    protected["submitted_current_status"] = json.loads(bounded_json(submitted, 12000))
+    observations = protected.get("eligible_application_observations", [])
+    protected["eligible_application_observations"] = observations[:100]
+    protected["omitted_observation_count"] = max(0, len(observations) - 100)
+    labels = protected.get("eligible_evidence_labels", [])
+    protected["eligible_evidence_labels"] = labels[:200]
+    protected["omitted_evidence_label_count"] = max(0, len(labels) - 200)
+    error = protected.get("validation_error")
+    if isinstance(error, str):
+        protected["validation_error"] = error[:4000]
+        protected["validation_error_omitted_chars"] = max(0, len(error) - 4000)
+    protected["capture"] = {
+        "submitted_limit_chars": 12000, "error_limit_chars": 4000,
+        "original_diagnostic_chars": len(original),
+        "submitted_original_chars": len(_json(submitted)),
+        "submitted_truncated": len(_json(submitted)) > 12000,
+        "sensitive_value_redaction_enabled": redaction_enabled,
+    }
+    store.record(request_id, {"name": "Current-status validation"},
+                 {"attempt_id": attempt["attempt_id"], "invocation_id": invocation_id},
+                 "STATUS_FALLBACK" if protected.get("fallback_applied") else "STATUS_VALIDATED",
+                 _json(protected), tool_type="current_status_validation")
 
 
 def _perform_explanation(request_id, attempt, origin):
@@ -3448,6 +3773,9 @@ def _perform_explanation(request_id, attempt, origin):
                      if context["evidence_aliases"].get(ref) in context.get("model_evidence_labels", [])},
                     status_version=1, observations=json.loads(messages[-1]["content"]).get("current_status_observations", {}))
                 status = checked["current_status"]
+                _record_status_validation(
+                    request_id, attempt, checked.get("current_status_validation"), invocation_id,
+                    redaction_enabled=execution.get("evidence_redaction_enabled", True))
                 metadata["context_preparation"]["validation_warnings"] = checked.get("validation_warnings", [])
             review_basis = {"draft": decision, "messages": messages,
                             "context": json.loads(json.dumps(context)), "current_status": status}

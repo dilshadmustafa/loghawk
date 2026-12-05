@@ -35,6 +35,55 @@ CHECK_SCHEMA = {
 }
 
 
+# Model-facing references declare their ID type; saved checkpoints keep Call IDs.
+CHECK_TOOL_SCHEMA = json.loads(json.dumps(CHECK_SCHEMA))
+CHECK_TOOL_SCHEMA["properties"].pop("collector_call_ids")
+CHECK_TOOL_SCHEMA["properties"]["collector_references"] = {
+    "type": "array", "maxItems": 20,
+    "items": {
+        "type": "object", "properties": {
+            "id_type": {"type": "string", "enum": ["call_id", "run_id"]},
+            "id": {"type": "string", "minLength": 1, "maxLength": 200},
+        }, "required": ["id_type", "id"], "additionalProperties": False,
+    },
+}
+CHECK_TOOL_SCHEMA["required"] = [
+    "collector_references" if key == "collector_call_ids" else key
+    for key in CHECK_TOOL_SCHEMA["required"]
+]
+
+
+def resolve_check_references(value, events, reference_audit):
+    """Resolve explicitly typed IDs using only this request's saved events."""
+    submitted = validate_arguments(CHECK_TOOL_SCHEMA, value)
+    by_call_id = {event["call_id"]: event for event in events}
+    resolved = []
+    for reference in submitted["collector_references"]:
+        identifier = reference["id"]
+        if reference["id_type"] == "call_id":
+            event = by_call_id.get(identifier)
+            if event is None:
+                raise ValueError(f"Unknown call_id: {identifier}. If supplying a collector "
+                                 "execution ID, declare id_type=run_id.")
+        else:
+            matches = [event for event in events
+                       if event.get("tool_type") == "collector"
+                       and event.get("run_id") == identifier]
+            if not matches:
+                raise ValueError(f"Unknown run_id: {identifier} in this RCA request.")
+            if len(matches) != 1:
+                raise ValueError(f"Ambiguous run_id: {identifier}. Supply an exact call_id.")
+            event = matches[0]
+        resolved.append(event["call_id"])
+        reference_audit.append({"submitted": reference,
+                                "resolved_call_id": event["call_id"],
+                                "collector": event.get("collector")})
+    result = dict(submitted)
+    result.pop("collector_references")
+    result["collector_call_ids"] = list(dict.fromkeys(resolved))
+    return result
+
+
 def _application_candidate(event):
     """Exclude known metadata/infra queries; AI must still judge application meaning."""
     if event.get("collector") in {"kubernetes-pods", "kubernetes-deployment-config", "prometheus-discover", "jira-issue-search"}:
@@ -240,8 +289,11 @@ def validate_skip_discovery(discoveries):
 
 
 def validate_check(value, previous, snapshot, events, *, limits, counts, remaining_seconds, now,
-                   discoveries=None):
+                   discoveries=None, reference_audit=None):
     """Check a model-declared obligation against actual request audit events."""
+    if isinstance(value, dict) and "collector_references" in value:
+        value = resolve_check_references(
+            value, events, reference_audit if reference_audit is not None else [])
     result = validate_arguments(CHECK_SCHEMA, value)
     if previous and previous.get("required") and not result["required"]:
         raise ValueError("A required current check cannot be downgraded within this request.")
@@ -272,8 +324,14 @@ def validate_check(value, previous, snapshot, events, *, limits, counts, remaini
             event = by_id.get(call_id)
             if (not event or event.get("tool_type") != "collector"
                     or event.get("status") not in {"COMPLETED", "FAILED"}
-                    or not event.get("run_id") or not _application_candidate(event)):
-                raise ValueError("Each current-check call must identify an actual application-outcome collector run in this request; discovery, rejection and configuration/readiness do not qualify.")
+                    or not event.get("run_id")):
+                raise ValueError(f"Call {call_id} is not a completed or failed collector "
+                                 "execution in this request.")
+            if not _application_candidate(event):
+                raise ValueError(f"Call {call_id} ({event.get('collector', 'unknown')}) provides "
+                                 "nonqualifying evidence. Readiness, configuration and discovery "
+                                 "cannot satisfy the application-outcome checkpoint. "
+                                 "Cite an application-outcome query reference only.")
             # execution_summary exposes the saved evidence envelope, not audit timestamps.
             try:
                 saved = json.loads(event.get("evidence") or "null")
@@ -307,6 +365,29 @@ def validate_check(value, previous, snapshot, events, *, limits, counts, remaini
             raise ValueError("Useful request capacity remains; attempt the current check or give the actual blocking reason.")
     result["collector_call_ids"] = ids
     return result
+
+
+def qualifying_collection_calls(snapshot, checkpoint, events, now):
+    """Find existing executions using the same checks as model checkpoints."""
+    if (not checkpoint or not checkpoint.get("required")
+            or checkpoint.get("status") != "pending"):
+        return []
+    qualifying = []
+    for event in events:
+        if event.get("tool_type") != "collector":
+            continue
+        candidate = {
+            "required": True, "status": "attempted",
+            "reason": "Qualifying collector executions were already recorded before finalization.",
+            "collector_call_ids": [event["call_id"]], "skip_reason": "none",
+        }
+        try:
+            validate_check(candidate, checkpoint, snapshot, events, limits={}, counts={},
+                           remaining_seconds=0, now=now)
+        except (ValueError, TypeError):
+            continue
+        qualifying.append(event["call_id"])
+    return list(dict.fromkeys(qualifying))
 
 
 def policy():

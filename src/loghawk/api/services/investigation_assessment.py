@@ -34,13 +34,26 @@ SEARCH_SCHEMA = {
 }
 
 
+RUNBOOK_SEARCH_SCHEMA = {
+    "type": "object", "properties": {
+        "requested": {"type": "boolean"},
+        "reason": {"type": "string", "minLength": 20, "maxLength": 500},
+    }, "required": ["requested", "reason"], "additionalProperties": False,
+}
+FINISH_SCHEMA = {
+    **ASSESSMENT_SCHEMA,
+    "properties": {**ASSESSMENT_SCHEMA["properties"], "runbook_search": RUNBOOK_SEARCH_SCHEMA},
+    "required": [*ASSESSMENT_SCHEMA["required"], "runbook_search"],
+}
+
+
 def tools(*, include_current_check=False):
     from loghawk.api.services.investigation_raw_correlation import ANALYZE_RAW_LOGS_SCHEMA
-    from loghawk.api.services.investigation_current_status import CHECK_SCHEMA
+    from loghawk.api.services.investigation_current_status import CHECK_TOOL_SCHEMA
     check_tools = [{"type": "function", "function": {
         "name": "record_current_check",
-        "description": "Record whether the user's request requires current application outcomes (current status or remediation). Initially use pending when required, otherwise not_required with a reason. Update to attempted using exact collector call IDs from the recorded outcome ledger, or skipped with a specific supported reason. This records a checkpoint; it never runs a collector or establishes ongoing impact/recovery.",
-        "parameters": CHECK_SCHEMA}}] if include_current_check else []
+        "description": "Record whether the user's request requires current application outcomes (current status or remediation). Initially use pending when required, otherwise not_required with a reason. Update to attempted using collector_references: copy checkpoint_reference from the recorded outcome ledger, or declare each exact ID with id_type=call_id or run_id. Never use E labels or model tool-call IDs. Readiness, configuration and discovery do not qualify. Pending/not_required/skipped use collector_references=[]. Use skipped only with a specific supported reason. This records a checkpoint; it never runs a collector or establishes ongoing impact/recovery.",
+        "parameters": CHECK_TOOL_SCHEMA}}] if include_current_check else []
     return check_tools + [
         {"type": "function", "function": {
             "name": "analyze_raw_logs",
@@ -52,8 +65,8 @@ def tools(*, include_current_check=False):
             "parameters": SEARCH_SCHEMA}},
         {"type": "function", "function": {
             "name": "finish_investigation",
-            "description": f"Finish with a concise assessment of roughly 500-700 tokens: 3-5 key observations where supported, hypotheses, contradictions, missing evidence, conclusion and next steps. Cite primary supplied evidence labels, at most {LH_LLM_TOOL_MAX_EVIDENCE_REFERENCES_PER_CLAIM} distinct labels per claim. Observations require references. Preserve uncertainty and coverage limits. Call alone; the validated assessment is the final response.",
-            "parameters": ASSESSMENT_SCHEMA}},
+            "description": f"Finish with a concise assessment of roughly 500-700 tokens: 3-5 key observations where supported, hypotheses, contradictions, missing evidence, conclusion and next steps. Cite primary supplied evidence labels, at most {LH_LLM_TOOL_MAX_EVIDENCE_REFERENCES_PER_CLAIM} distinct labels per claim. Observations require references. Preserve uncertainty and coverage limits. Declare runbook_search.requested from the user question and explain why; this is workflow metadata, not evidence. When requested, perform a relevant search_knowledge call before finishing if budgets permit. Call alone; the validated assessment is the final response.",
+            "parameters": FINISH_SCHEMA}},
     ]
 
 

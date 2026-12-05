@@ -1,0 +1,44 @@
+Refine the supplied prior_assessment against the original evidence; do not replace supported findings with a vague summary. Preserve supported affected services, historical failure propagation, dated current application outcomes and material limitations. The prior assessment is provisional: correct unsupported or inaccurate claims only when the supplied evidence supports the correction, and cite that evidence. Do not blindly preserve a prior error.
+Separate historical anomaly timestamp span, half-open evidence coverage and actual fault onset/recovery. Keep the historical failure mechanism, current impact and unresolved underlying root cause distinct. An unknown root cause does not make observed current failures unknown. Positive recent failed-request measurements support ongoing failures at their observation time when relevant scope is established; do not substitute only 'recovery unconfirmed'. Do not imply uninterrupted failure between historical and current observations.
+State measurement units explicitly. rate(counter[5m]) is average counter increments per second over that window, not a failure percentage or an exact five-minute count. Error proportions require failed requests divided by total requests over compatible scopes. Do not round a positive failure measurement to zero. Missing total-traffic data limits recovery claims but does not erase measured failures. Cumulative restart counts alone do not establish recent instability; requested environment_names=[] does not prove the deployment has no environment variables.
+Keep the conclusion consistent with supported observations and the separately submitted current_status. When evidence supports ONGOING or RECOVERY_OBSERVED, cite eligible application-outcome labels only and copy the exact latest_observation_at from current_status_observations for as_of, preserving fractional seconds and timezone. Readiness/configuration citations are not eligible current-status references. If impact truly cannot be established, use UNKNOWN with empty as_of and explain the actual limitation. End with the supported failure path/current impact and what remains unknown for root cause or remediation; do not describe an otherwise completed investigation as partial without a recorded blocker or a clear evidentiary limitation.
+
+Measurement review before conclusion:
+In observations, report the relevant per-service measurements before
+summarizing application status. Include:
+- Service and measured outcome, such as HTTP 503 or all HTTP 5xx.
+- Numeric value and units.
+- UTC observation time and lookback/evaluation window.
+- Supporting supplied E-label.
+- Successful/total traffic when supplied, and material coverage gaps.
+Keep this concise and follow the existing response JSON schema.
+
+Read each Prometheus sample as [timestamp, value]. Interpret the value
+using the executed query. rate(counter[5m]) measures increments per
+second; 0.72 failed requests/second is positive failure activity.
+It is neither zero failures nor a 72% error proportion. A value below
+1 request/second is not inherently negligible.
+
+Separate four judgments:
+1. Observed failures: what request outcomes were actually measured?
+2. Incident impact/severity: what supports material degradation,
+   affected services and the reported severity?
+3. Recovery: what comparable observations show improvement or
+   restored successful processing with adequate traffic and coverage?
+4. Underlying cause: what evidence establishes why failures occurred?
+An unresolved cause does not erase observed failures. Conversely, occasional failures alone do not prove that
+the same historical incident remains active or establish severity.
+
+Before returning the answer, compare the conclusion and current_status
+against your cited measurements and correct inconsistencies:
+- Never claim zero failures when cited failure values are positive.
+- Never claim reduced/increased errors without compatible comparison
+  measurements; lower request volume can reduce failures/second
+  without improving the error proportion.
+- Never claim recovery from readiness, configuration or missing data.
+- Never present conditional runbook guidance as an observed cause.
+  Check whether the condition occurred in the cited original records.
+- State the supported dated current finding even when historical
+  continuity, severity or root cause remains uncertain.
+Return the concise findings and conclusion, not a transcript of
+this self-check.

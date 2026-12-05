@@ -84,6 +84,13 @@ def validate_response(value, draft, aliases, references, *, status_version=0, ob
         raise ValueError("A corrected review must explain the issues corrected.")
     if status_version:
         warnings = []
+        diagnostics = {
+            "submitted_current_status": json.loads(json.dumps(status_value)),
+            "eligible_evidence_labels": sorted(supplied),
+            "eligible_application_observations": (observations or {}).get("candidate_observations", []),
+            "validation_error": None, "fallback_applied": False,
+            "status_source": "model",
+        }
         try:
             candidate = validate_arguments(
                 current_status.CURRENT_STATUS_SCHEMA, status_value)
@@ -92,11 +99,16 @@ def validate_response(value, draft, aliases, references, *, status_version=0, ob
                 warnings.append("Cleared as_of for UNKNOWN current status.")
             result["current_status"] = current_status.validate_status(
                 candidate, aliases, references, observations or {})
-        except ValueError:
+        except ValueError as exc:
+            diagnostics.update(validation_error=str(exc), fallback_applied=True,
+                               status_source="server_fallback")
             result["current_status"] = current_status.unknown(
                 "The current-status response failed validation; "
                 "the separately validated assessment was retained.")
             warnings.append(
                 "Invalid current-status response replaced with UNKNOWN.")
+        diagnostics["accepted_current_status"] = result["current_status"]
+        diagnostics["normalization_warnings"] = warnings
+        result["current_status_validation"] = diagnostics
         result["validation_warnings"] = warnings
     return result

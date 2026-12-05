@@ -13,6 +13,7 @@ export const isRawCorrelationEvent = (event: CorrelationEvent) =>
   event.tool_type === "raw_correlation" || event.collector_name === "analyze_raw_logs";
 
 interface CurrentCheckEvent {
+  id: string;
   collector_name: string;
   tool_type?: string;
   status: string;
@@ -20,7 +21,10 @@ interface CurrentCheckEvent {
 }
 
 // A completed audit write is not a completed application-outcome check.
-export function currentCheckPresentation(event: CurrentCheckEvent) {
+export function currentCheckPresentation(
+  event: CurrentCheckEvent,
+  events: readonly CurrentCheckEvent[],
+) {
   if (event.tool_type !== "current_check" && event.collector_name !== "record_current_check") return null;
   const auditNote = event.status === "COMPLETED"
     ? "Audit event: COMPLETED — checkpoint saved."
@@ -43,6 +47,33 @@ export function currentCheckPresentation(event: CurrentCheckEvent) {
     not_required: { status: "Not required", summary: "This request was classified as not requiring a current application check." },
   };
   const checkpoint = typeof event.arguments?.status === "string" ? event.arguments.status : "";
+  if (checkpoint === "attempted") {
+    const ids = event.arguments?.collector_call_ids;
+    const references = Array.isArray(ids) && ids.length > 0 &&
+      ids.every((id): id is string => typeof id === "string") ? ids : [];
+    const byId = new Map(events.map(item => [item.id, item]));
+    const outcomes = references.map(id => byId.get(id));
+    const known = references.length > 0 && outcomes.every(item => item &&
+      item.tool_type === "collector" && ["COMPLETED", "FAILED"].includes(item.status));
+    if (!known) {
+      states.attempted = {
+        status: "Collection attempted — outcome unavailable",
+        summary: "A collection attempt was recorded, but its referenced execution outcomes are unavailable in this view.",
+      };
+    } else {
+      const successes = outcomes.filter(item => item?.status === "COMPLETED").length;
+      states.attempted = successes === outcomes.length ? {
+        status: "Collection completed",
+        summary: "Application outcomes were collected successfully. See the assessment for application status and observation time.",
+      } : successes === 0 ? {
+        status: "Collection failed",
+        summary: "The referenced application-outcome collector executions failed. These attempts do not establish application impact or recovery.",
+      } : {
+        status: "Collection partially completed",
+        summary: "Some referenced application-outcome collector executions succeeded and others failed. See their results and the assessment for coverage and application status.",
+      };
+    }
+  }
   const display = states[checkpoint] ?? {
     status: "Checkpoint recorded", summary: "A checkpoint was saved; its collection state is not available in this audit record.",
   };

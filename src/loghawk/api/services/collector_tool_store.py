@@ -650,6 +650,11 @@ def _raw_correlation_links(events, invocations, views) -> dict:
 def _activity_summary(event: dict) -> str:
     """Summarize bounded evidence metadata; never return collector payload fragments."""
     status, kind = event["status"], event["tool_type"]
+    if kind == "tool_batch":
+        return {"RUNNING": "Model tool-call batch received; validating before execution.",
+                "COMPLETED": "Batch accepted for processing. Inspect individual tool outcomes; this is not execution confirmation.",
+                "REJECTED": "Batch rejected; none of its tools executed. Expand for requested names, offered names and validation details."}.get(
+                    status, "Model tool-call batch audit; inspect its validation details.")
     if kind == "discovery_replay" and status == "COMPLETED":
         return "Saved collector contracts reused. No catalogue lookup or collector execution occurred."
     if kind == "skill_activation" and status == "COMPLETED":
