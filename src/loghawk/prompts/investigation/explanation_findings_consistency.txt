@@ -3,6 +3,48 @@ Separate historical anomaly timestamp span, half-open evidence coverage and actu
 State measurement units explicitly. rate(counter[5m]) is average counter increments per second over that window, not a failure percentage or an exact five-minute count. Error proportions require failed requests divided by total requests over compatible scopes. Do not round a positive failure measurement to zero. Missing total-traffic data limits recovery claims but does not erase measured failures. Cumulative restart counts alone do not establish recent instability; requested environment_names=[] does not prove the deployment has no environment variables.
 Keep the conclusion consistent with supported observations and the separately submitted current_status. When evidence supports ONGOING or RECOVERY_OBSERVED, cite eligible application-outcome labels only and copy the exact latest_observation_at from current_status_observations for as_of, preserving fractional seconds and timezone. Readiness/configuration citations are not eligible current-status references. If impact truly cannot be established, use UNKNOWN with empty as_of and explain the actual limitation. End with the supported failure path/current impact and what remains unknown for root cause or remediation; do not describe an otherwise completed investigation as partial without a recorded blocker or a clear evidentiary limitation.
 
+Current application status decision:
+Evaluate the supplied recent application outcomes in this order:
+
+1. ONGOING: relevant measurements establish current request failures
+   in the affected services. Report the observed scope and time.
+   An unknown underlying cause or unconfirmed recovery does not make
+   directly observed failures UNKNOWN. Do not imply continuity with
+   the historical incident unless evidence establishes it.
+
+2. RECOVERY_OBSERVED: comparable observations support restored
+   successful processing with adequate traffic and coverage.
+   Pod readiness, configuration and scrape success alone do not
+   establish recovery.
+
+3. UNKNOWN: application-outcome collection failed, is missing,
+   ambiguous, or cannot establish the relevant service impact.
+   Explain the specific evidence limitation. Do not choose UNKNOWN
+   merely because root cause, historical continuity or recovery
+   remains unverified.
+
+Worked example — illustrative only, not evidence for this request:
+An eligible application query reports:
+- payment-service: HTTP 200 = 0 requests/second;
+  HTTP 503 = 0.997 requests/second.
+- order-service: HTTP 200 = 0 requests/second;
+  HTTP 5xx = 1.018 requests/second.
+Decision: ONGOING failures in these services at the query's supplied
+observation time. Recovery is not established. Underlying cause may
+remain unverified. Ready pods do not override these measurements.
+Use this reasoning pattern, never copy the example's values,
+service names or references into an answer without matching evidence.
+
+Before returning current_status:
+- Ensure status agrees with the measurements described in reason.
+- For ONGOING/RECOVERY_OBSERVED, cite only eligible application-outcome
+  labels from current_status_observations.
+- Set as_of to the exact latest_observation_at among those cited
+  observations, preserving fractional seconds and timezone.
+- Do not include pod-readiness, configuration or historical labels
+  as current-status evidence.
+- For UNKNOWN, leave as_of empty.
+
 Measurement review before conclusion:
 In observations, report the relevant per-service measurements before
 summarizing application status. Include:
