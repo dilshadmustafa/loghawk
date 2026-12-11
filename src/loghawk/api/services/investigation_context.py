@@ -8,44 +8,45 @@ from loghawk.api.services import investigation_store as store, investigation_ass
 from loghawk.api.services import investigation_current_status as current_status
 from loghawk.database.database_layer import connect
 from loghawk.database.timestamps import normalize_incident_evidence_window, normalize_utc_interval, utc_now
-from loghawk.prompts.loader import prompt_snapshot
+from loghawk.prompts.resolver import prompt_snapshot
 from loghawk.skills import snapshot_skills
 from loghawk.api.services.collector_evidence import bounded_json, prepare_model_evidence
 
-def capture(key,userid,request_id,question,redact,conversation=None,skill_names=None,skill_snapshot=None):
+def capture(key,userid,request_id,question,redact,conversation=None,skill_names=None,skill_snapshot=None,prompt_set_snapshot=None):
     if skill_names is not None and skill_snapshot is not None:
         raise ValueError("Supply selected skill names or a prepared snapshot, not both.")
+    capture_prompt = lambda name: prompt_snapshot(name, prompt_set_snapshot)
     with connect("server") as db:
         inv=store.require(db,key,{"userid":userid},write=True)
         context={"investigation_id":key,"captured_at":utc_now(),"question":question,"conversation":conversation or [],
                  "problem":inv["problem"],"reported_context":json.loads(inv["reported_context_json"]),
                  "incidents":[],"evidence":[],"findings":[],"prompts":[
-                     prompt_snapshot("investigation/incident_context.txt"),
-                     prompt_snapshot("investigation/evidence_explanation.txt"),
-                     prompt_snapshot("investigation/evidence_driven_loop.txt"),
-                     prompt_snapshot("investigation/explanation_guardrails.txt")],
-                 "raw_correlation_prompt": prompt_snapshot("investigation/raw_log_correlation.txt"),
-                 "current_outcome_workflow_prompt": prompt_snapshot(
+                     capture_prompt("investigation/incident_context.txt"),
+                     capture_prompt("investigation/evidence_explanation.txt"),
+                     capture_prompt("investigation/evidence_driven_loop.txt"),
+                     capture_prompt("investigation/explanation_guardrails.txt")],
+                 "raw_correlation_prompt": capture_prompt("investigation/raw_log_correlation.txt"),
+                 "current_outcome_workflow_prompt": capture_prompt(
                      "collector_tools/current_outcome_workflow.txt"),
-                 "prometheus_argument_recovery_prompt": prompt_snapshot(
+                 "prometheus_argument_recovery_prompt": capture_prompt(
                      "collector_tools/prometheus_argument_recovery.txt"),
                  "raw_correlation_format_version": 4,
                  "raw_correlation_continuation_policy_version": 1,
                  "raw_correlation_interpretation_policy_version": 1,
-                 "raw_correlation_correction_prompt": prompt_snapshot(
+                 "raw_correlation_correction_prompt": capture_prompt(
                      "investigation/raw_log_correction.txt"),
                  "raw_correlation_correction_policy": {
                      "version": 1, "max_calls_per_batch": 1},
                  "raw_correlation_scheduling_version": 2,
                  "explanation_format_version": 2,
-                 "conclusion_review_prompt": prompt_snapshot("investigation/conclusion_review.txt"),
+                 "conclusion_review_prompt": capture_prompt("investigation/conclusion_review.txt"),
                  "current_status_policy": current_status.policy(),
                  "current_check_enforcement_version": 2,
                  "investigation_priority": "historical_evidence",
                  "current_check_skip_validation_version": 1,
                  "raw_continuation_recovery_version": 1,
                  "current_query_focus_version": 1,
-                 "current_query_focus_prompt": prompt_snapshot(
+                 "current_query_focus_prompt": capture_prompt(
                      "collector_tools/current_query_focus.txt")}
         links=list(db.execute("SELECT source_id,selection_json FROM rca_investigation_evidence WHERE investigation_id=?",(key,)).fetchall())
         for row in db.execute("SELECT i.* FROM rca_incidents i JOIN rca_investigation_incidents l ON i.id=l.incident_id WHERE l.investigation_id=? AND i.deleted_at IS NULL ORDER BY i.id",(key,)).fetchall():
@@ -94,7 +95,12 @@ def capture(key,userid,request_id,question,redact,conversation=None,skill_names=
                 for row in db.execute("SELECT * FROM rca_evidence_records WHERE source_id=? ORDER BY record_number",(source_id,)).fetchall():
                     if selection is None or row["record_number"] in selection:item["records"].append(store.decoded(row))
             context["evidence"].append(item)
+        # Instructions are authored configuration, not incident evidence. Preserve
+        # exact prompt text/hashes while redacting the incident evidence snapshot.
+        saved_instructions = {name: deepcopy(value) for name, value in context.items()
+                              if name == "prompts" or name.endswith("_prompt")}
         context=redact(context)
+        context.update(saved_instructions)
         # Bundled instructions are not incident evidence; retain exact content and hashes.
         context["skills"] = (deepcopy(skill_snapshot) if skill_snapshot is not None
                              else snapshot_skills([] if skill_names is None else skill_names))

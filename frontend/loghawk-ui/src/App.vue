@@ -22,7 +22,7 @@
         <section class="link-panel" :aria-label="activeGroup.label">
           <h2>{{ activeGroup.label }}</h2>
           <RouterLink
-            v-for="link in activeGroup.links"
+            v-for="link in visibleLinks"
             :key="link.to"
             :to="link.to"
           >{{ link.label }}</RouterLink>
@@ -91,12 +91,16 @@ const navGroups = [
   },
   { id: "rca", label: "AI Investigation", short: "RCA", links: [{ label: "Create Investigation", to: "/rca/investigations/new" }, { label: "List Investigations", to: "/rca/investigations" }, { label: "Create Incident", to: "/rca/incidents/new" }, { label: "List Incidents", to: "/rca/incidents" }, { label: "RCA Chat", to: "/rca/chat" }, { label: "RCA History", to: "/rca/history" }] },
   { id: "remediation", label: "AI Remediation", short: "REM", links: [{ label: "Create Remediation", to: "/remediations/new" }, { label: "List Remediation", to: "/remediations" }] },
+  { id: "prompt-sets", label: "AI Skills & Prompt Sets", short: "AI", links: [{ label: "Create Prompt Set", to: "/prompt-sets/new" }, { label: "List Prompt Sets", to: "/prompt-sets" }] },
   { id: "account", label: "Account", short: "A", links: [] },
 ];
 const selectedGroup = ref(groupForPath(route.path));
 const activeGroup = computed(() => navGroups.find((group) => group.id === selectedGroup.value) ?? navGroups[0]);
 
+const visibleLinks = computed(() => activeGroup.value.links.filter(link => link.to !== "/prompt-sets/new" || ["Administrator", "Power User"].includes(user.value?.role ?? "")));
+
 function groupForPath(path: string) {
+  if (path.startsWith("/prompt-sets")) return "prompt-sets";
   if (path.startsWith("/remediations")) return "remediation";
   if (path.startsWith("/rca/")) return "rca";
   if (path.startsWith("/rag/")) return "rag";

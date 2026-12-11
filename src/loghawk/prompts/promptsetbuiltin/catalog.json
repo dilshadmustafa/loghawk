@@ -1,0 +1,194 @@
+{
+  "format_version": 1,
+  "name": "PromptSetBuiltin",
+  "builtin": true,
+  "prompts": [
+    {
+      "path": "collector_tools/current_outcome_workflow.txt",
+      "title": "Current Application Workflow",
+      "purpose": "Guide collection and recording of recent application outcomes.",
+      "stage": "collector_tools",
+      "usage": "Investigation model; conditional current-check workflow",
+      "required_markers": []
+    },
+    {
+      "path": "collector_tools/current_query_focus.txt",
+      "title": "Current Query Focus",
+      "purpose": "Focus query selection under the captured current-outcome scheduling policy.",
+      "stage": "collector_tools",
+      "usage": "Investigation model; conditional scheduling policy",
+      "required_markers": []
+    },
+    {
+      "path": "collector_tools/discovery_recovery.txt",
+      "title": "Collector Discovery Recovery",
+      "purpose": "Recover from repeated collector discovery without useful progress.",
+      "stage": "collector_tools",
+      "usage": "Investigation model; conditional recovery",
+      "required_markers": []
+    },
+    {
+      "path": "collector_tools/empty_response_recovery.txt",
+      "title": "Empty Response Recovery",
+      "purpose": "Request a usable response after an empty model result.",
+      "stage": "collector_tools",
+      "usage": "Investigation model; conditional recovery",
+      "required_markers": []
+    },
+    {
+      "path": "collector_tools/evidence_explanation.txt",
+      "title": "Collector Evidence Explanation",
+      "purpose": "Explain saved collector results without executing further tools.",
+      "stage": "collector_tools",
+      "usage": "Reasoning model; explanation base instructions",
+      "required_markers": []
+    },
+    {
+      "path": "collector_tools/finish_recovery.txt",
+      "title": "Finish Recovery",
+      "purpose": "Request a final assessment after repeated narration.",
+      "stage": "collector_tools",
+      "usage": "Investigation model; conditional finish-only recovery",
+      "required_markers": []
+    },
+    {
+      "path": "collector_tools/narration_recovery.txt",
+      "title": "Narration Recovery",
+      "purpose": "Correct narration when the workflow requires a native tool call.",
+      "stage": "collector_tools",
+      "usage": "Investigation model; conditional recovery",
+      "required_markers": []
+    },
+    {
+      "path": "collector_tools/prometheus_argument_recovery.txt",
+      "title": "Prometheus Argument Recovery",
+      "purpose": "Correct rejected Prometheus arguments against supplied contracts.",
+      "stage": "collector_tools",
+      "usage": "Investigation model; conditional argument recovery",
+      "required_markers": []
+    },
+    {
+      "path": "collector_tools/requested_rag_recovery.txt",
+      "title": "Requested Runbook Search Recovery",
+      "purpose": "Address a requested runbook search omitted before finalization.",
+      "stage": "collector_tools",
+      "usage": "Investigation model; conditional recovery",
+      "required_markers": []
+    },
+    {
+      "path": "collector_tools/time_budget_finish.txt",
+      "title": "Time-Budget Finalization",
+      "purpose": "Produce an evidence-bounded assessment within protected finalization time.",
+      "stage": "collector_tools",
+      "usage": "Investigation model; conditional finalization",
+      "required_markers": []
+    },
+    {
+      "path": "collector_tools/tool_loop.txt",
+      "title": "Collector Tool Loop",
+      "purpose": "Guide collector discovery and tool selection in the assistant loop.",
+      "stage": "collector_tools",
+      "usage": "Investigation model; tool-loop base instructions",
+      "required_markers": []
+    },
+    {
+      "path": "collector_tools/unavailable_tool_recovery.txt",
+      "title": "Unavailable Tool Recovery",
+      "purpose": "Correct a rejected batch containing unavailable tool names.",
+      "stage": "collector_tools",
+      "usage": "Investigation model; conditional batch recovery",
+      "required_markers": []
+    },
+    {
+      "path": "investigation/conclusion_review.txt",
+      "title": "Conclusion and Evidence Review",
+      "purpose": "Review a saved assessment against its evidence on demand.",
+      "stage": "investigation",
+      "usage": "Reasoning model; on-demand conclusion review",
+      "required_markers": []
+    },
+    {
+      "path": "investigation/evidence_driven_loop.txt",
+      "title": "Investigation Loop",
+      "purpose": "Guide evidence collection and assessment.",
+      "stage": "investigation",
+      "usage": "Investigation model; loop and final-assessment instructions",
+      "required_markers": [
+        "[loop]",
+        "[explanation]"
+      ]
+    },
+    {
+      "path": "investigation/evidence_explanation.txt",
+      "title": "Investigation Evidence Explanation",
+      "purpose": "Explain supplied incident context and saved investigation evidence.",
+      "stage": "investigation",
+      "usage": "Reasoning model; investigation explanation",
+      "required_markers": []
+    },
+    {
+      "path": "investigation/explanation_findings_consistency.txt",
+      "title": "Explanation Findings Consistency",
+      "purpose": "Keep measurements, dated status and conclusions consistent with evidence.",
+      "stage": "investigation",
+      "usage": "Reasoning model; initial explanation and regeneration",
+      "required_markers": []
+    },
+    {
+      "path": "investigation/explanation_guardrails.txt",
+      "title": "Explanation Evidence Guardrails",
+      "purpose": "Preserve citation, coverage and correlation limitations in explanations.",
+      "stage": "investigation",
+      "usage": "Investigation and reasoning models; finalization and explanation",
+      "required_markers": []
+    },
+    {
+      "path": "investigation/incident_context.txt",
+      "title": "Incident Context Interpretation",
+      "purpose": "Interpret reported incident details and imported evidence with provenance.",
+      "stage": "investigation",
+      "usage": "Investigation and reasoning models; incident context",
+      "required_markers": []
+    },
+    {
+      "path": "investigation/raw_log_correction.txt",
+      "title": "Raw-Log Chain Correction",
+      "purpose": "Correct rejected raw-log correlation chains using validation feedback.",
+      "stage": "investigation",
+      "usage": "Raw-log correlation model; conditional correction",
+      "required_markers": []
+    },
+    {
+      "path": "investigation/raw_log_correlation.txt",
+      "title": "Raw-Log Correlation",
+      "purpose": "Correlate eligible saved raw events using supported identifiers.",
+      "stage": "investigation",
+      "usage": "Raw-log correlation model; correlation analysis",
+      "required_markers": []
+    },
+    {
+      "path": "investigation/workflow_metadata_guardrails.txt",
+      "title": "Workflow Metadata Boundaries",
+      "purpose": "Separate non-citable workflow notices from incident evidence.",
+      "stage": "investigation",
+      "usage": "Reasoning model; initial explanation and regeneration",
+      "required_markers": []
+    },
+    {
+      "path": "remediation/finish_plan.txt",
+      "title": "Remediation Plan Finalization",
+      "purpose": "Produce a structured reviewable plan within the remaining planning budget.",
+      "stage": "remediation",
+      "usage": "Remediation model; plan finalization",
+      "required_markers": []
+    },
+    {
+      "path": "remediation/planning.txt",
+      "title": "Remediation Planning",
+      "purpose": "Plan evidence-grounded remediation, rollback and verification without execution.",
+      "stage": "remediation",
+      "usage": "Remediation model; planning loop",
+      "required_markers": []
+    }
+  ]
+}

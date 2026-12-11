@@ -26,9 +26,15 @@ import AccountSettingsView from "../views/AccountSettingsView.vue";
 import UserManagementView from "../views/UserManagementView.vue";
 import { clearAuthToken, getAuthStatus, getAuthToken, getCurrentUser } from "../services/api";
 
+import PromptSetsView from "../views/PromptSetsView.vue";
+import PromptSetWorkspaceView from "../views/PromptSetWorkspaceView.vue";
+
 const router = createRouter({
   history: createWebHistory(),
   routes: [
+    { path: "/prompt-sets", component: PromptSetsView, meta: { requiresAuth: true } },
+    { path: "/prompt-sets/new", component: PromptSetWorkspaceView, meta: { requiresAuth: true, requiresPromptAuthor: true } },
+    { path: "/prompt-sets/:id", component: PromptSetWorkspaceView, meta: { requiresAuth: true } },
     { path: "/builtin-collectors", redirect: { path: "/builtin-tasks", query: { kind: "collector" } } },
     { path: "/builtin-tasks", name: "builtin-tasks", component: BuiltinTasksView, meta: { requiresAuth: true } },
     { path: "/rca/history", name: "rca-history", component: RcaHistoryView, meta: { requiresAuth: true } },
@@ -72,6 +78,7 @@ router.beforeEach(async (to) => {
   if (!getAuthToken()) return { name: "login", query: { redirect: to.fullPath } };
   try {
     const user = await getCurrentUser();
+    if (to.meta.requiresPromptAuthor && !["Administrator", "Power User"].includes(user.role)) return "/prompt-sets";
     if (to.meta.requiresAdmin && user.role !== "Administrator") return "/quick-run";
   } catch {
     clearAuthToken();

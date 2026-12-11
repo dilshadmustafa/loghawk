@@ -23,15 +23,38 @@ Evaluate the supplied recent application outcomes in this order:
    merely because root cause, historical continuity or recovery
    remains unverified.
 
+Read small request rates before deciding current status:
+1. Read the executed query, service and response-status labels together.
+   For the HTTP request counter, status 200 is success; status 503 is failure.
+   A status label alone is not a measured recent failure.
+2. Read the sample as [timestamp, value]. Parse a numeric string as a number.
+   If scientific notation is supplied, first convert it to decimal:
+   7.01e-3 = 0.00701. Both denote the same positive measurement.
+3. For a valid finite recent failure rate in the relevant service/scope,
+   compare the value with ZERO, not with one request/second:
+   - 0.00701 > 0: failures were observed over the query's lookback window.
+   - 0: measured zero for that returned series and measurement window.
+   - Missing/empty, non-finite or invalid values: inconclusive; not zero.
+   Do not round a positive value to zero or impose an invented threshold.
+4. Successful traffic and failed traffic can coexist. Positive HTTP 200
+   samples are successful traffic evidence; do not report them as missing.
+   They do not cancel positive HTTP 503 samples. Missing successful/total
+   traffic limits recovery or error-proportion claims, not observed failures.
+5. Report observed failures separately from severity, historical continuity
+   and underlying cause. A small positive rate does not establish severity
+   or prove that the same historical fault has persisted continuously.
+
 Worked example — illustrative only, not evidence for this request:
-An eligible application query reports:
-- payment-service: HTTP 200 = 0 requests/second;
-  HTTP 503 = 0.997 requests/second.
-- order-service: HTTP 200 = 0 requests/second;
-  HTTP 5xx = 1.018 requests/second.
-Decision: ONGOING failures in these services at the query's supplied
-observation time. Recovery is not established. Underlying cause may
-remain unverified. Ready pods do not override these measurements.
+An eligible recent application query reports, for the same service/window:
+- service-a: HTTP 200 = 0.9966 requests/second;
+  HTTP 503 = 0.00701 requests/second.
+0.00701 is greater than zero. Successful requests and failures coexist.
+Decision: ONGOING observed failures in service-a at the supplied observation
+time, with the query's lookback limitation. Recovery is not established.
+Incorrect: 'No failures', 'successful traffic is missing', or UNKNOWN solely
+because the failure rate is small or recovery has not been confirmed.
+The severity, historical continuity and underlying cause remain separate
+questions. Ready pods do not override these measurements.
 Use this reasoning pattern, never copy the example's values,
 service names or references into an answer without matching evidence.
 

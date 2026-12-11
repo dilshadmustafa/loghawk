@@ -1,16 +1,82 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter, onBeforeRouteUpdate } from "vue-router";
-import { ApiError, sendRcaMessage, stopRcaRequest, confirmRcaCollector, retryRcaExplanation, regenerateRcaExplanation, reviewRcaExplanation, getRcaProfiles, getRcaSkills, getRcaProgress, getCurrentUser, listInvestigations } from "../services/api";
+import { ApiError, sendRcaMessage, stopRcaRequest, confirmRcaCollector, retryRcaExplanation, regenerateRcaExplanation, reviewRcaExplanation, getRcaProfiles, getRcaSkills, getRcaProgress, getCurrentUser, listInvestigations, listPromptSets, getPromptSet } from "../services/api";
 import RcaLiveProgress from "../components/RcaLiveProgress.vue";
 import RcaRawCorrelationValidation from "../components/RcaRawCorrelationValidation.vue";
-import type { Investigation, RcaMessage, RcaAnswer, RcaExecutionSummary, RcaRawCorrelationReport, RcaMode, RcaProfile, RcaSkill, RcaLiveProgress as Progress } from "../types/api";
+import type { Investigation, RcaMessage, RcaAnswer, RcaExecutionSummary, RcaRawCorrelationReport, RcaMode, RcaProfile, RcaSkill, PromptSetSummary, RcaPromptSetSelection, RcaLiveProgress as Progress } from "../types/api";
 type ChatEntry = RcaMessage & { requestId?: string; execution?: RcaExecutionSummary; explanation?: RcaAnswer["explanation"] };
-type SavedRequest = { skillNames?: string[]; id: string; mode: RcaMode; model?: string; reasoningModel?: string; rawlogCorrelationModel?: string; startedAt: string; baseline: string; operationLabel: string; reviewArguments: boolean; redactEvidence: boolean; confirmationId?: string; explanationAttempts?: number; investigationId?: string };
+type SavedRequest = { promptSet?: RcaPromptSetSelection; promptSetSourceRequestId?: string; skillNames?: string[]; id: string; mode: RcaMode; model?: string; reasoningModel?: string; rawlogCorrelationModel?: string; startedAt: string; baseline: string; operationLabel: string; reviewArguments: boolean; redactEvidence: boolean; confirmationId?: string; explanationAttempts?: number; investigationId?: string };
 const route = useRoute(), router = useRouter();
 const investigationId = computed(() => typeof route.query.investigation === "string" ? route.query.investigation : "");
 const directEntry = ref(!investigationId.value);
 const chatStarted = ref(false);
+const promptSetOptions = ref<PromptSetSummary[]>([]);
+const selectedPromptSet = ref<RcaPromptSetSelection | null>(null);
+const builtinPromptSet = ref<RcaPromptSetSelection | null>(null);
+const requestPromptSet = ref<RcaPromptSetSelection | null>(null);
+const promptSetSourceRequestId = ref("");
+const promptSetSearch = ref(""); const promptSetError = ref("");
+const promptSetOffset = ref(0); const promptSetTotal = ref(0);
+const promptSetListBusy = ref(false); const promptSelectionBusy = ref(false);
+let promptSetListGeneration = 0; let promptSelectionGeneration = 0;
+let promptSetListController: AbortController | undefined;
+let promptSelectionController: AbortController | undefined;
+const promptSetsLocked = computed(() => !ready.value || chatStarted.value || busy.value || !!pending.value || uncertain.value);
+const shownPromptSet = computed(() => requestPromptSet.value ?? selectedPromptSet.value);
+const promptChoiceLabel = (item: PromptSetSummary) => item.name + (item.revision?.status === "READY"
+  ? ' · Ready · Revision ' + item.revision.number : ' · Earlier Ready revision');
+function selectionFromSummary(item: PromptSetSummary | undefined): RcaPromptSetSelection | null {
+  if (!item?.revision || item.revision.status !== "READY") return null;
+  return { id: item.id, name: item.name, revision_id: item.revision.id,
+    revision_number: item.revision.number, content_sha256: item.revision.content_sha256, builtin: item.builtin };
+}
+function savedPromptSet(value: unknown): RcaPromptSetSelection | null {
+  if (!value || typeof value !== "object") return null;
+  const item = value as Record<string, unknown>;
+  if (typeof item.id !== "string" || typeof item.name !== "string" || typeof item.revision_id !== "string"
+      || typeof item.revision_number !== "number" || typeof item.content_sha256 !== "string" || typeof item.builtin !== "boolean") return null;
+  return item as unknown as RcaPromptSetSelection;
+}
+async function loadPromptSetOptions(reset = true) {
+  if (promptSetsLocked.value) return;
+  if (reset) promptSetOffset.value = 0;
+  promptSetListController?.abort(); promptSetListController = new AbortController(); const current = ++promptSetListGeneration;
+  promptSetListBusy.value = true; promptSetError.value = "";
+  try {
+    const value = await listPromptSets(promptSetSearch.value, promptSetOffset.value, promptSetListController.signal);
+    if (disposed || current !== promptSetListGeneration) return;
+    promptSetOptions.value = value.items.filter(item => !!item.ready_revision_id);
+    promptSetTotal.value = value.total;
+  } catch (e) { if (!disposed && current === promptSetListGeneration && !(e instanceof DOMException && e.name === "AbortError")) promptSetError.value = e instanceof Error ? e.message : String(e); }
+  finally { if (current === promptSetListGeneration) promptSetListBusy.value = false; }
+}
+function promptSetPage(delta: number) { promptSetOffset.value = Math.max(0, promptSetOffset.value + delta * 24); void loadPromptSetOptions(false); }
+async function choosePromptSet(event: Event) {
+  if (promptSetsLocked.value) return;
+  const id = (event.target as HTMLSelectElement).value;
+  const option = promptSetOptions.value.find(item => item.id === id);
+  if (!option?.ready_revision_id) return;
+  promptSelectionController?.abort(); promptSelectionController = new AbortController(); const current = ++promptSelectionGeneration;
+  promptSelectionBusy.value = true; promptSetError.value = "";
+  try {
+    const value = await getPromptSet(id, option.ready_revision_id, promptSelectionController.signal);
+    if (disposed || current !== promptSelectionGeneration || chatStarted.value) return;
+    selectedPromptSet.value = selectionFromSummary(value);
+  } catch (e) { if (!disposed && current === promptSelectionGeneration && !(e instanceof DOMException && e.name === "AbortError")) promptSetError.value = e instanceof Error ? e.message : String(e); }
+  finally {
+    if (current === promptSelectionGeneration) {
+      promptSelectionBusy.value = false;
+      (event.target as HTMLSelectElement).value = selectedPromptSet.value?.id ?? "";
+    }
+  }
+}
+function resetPromptSet() {
+  promptSelectionController?.abort(); ++promptSelectionGeneration; promptSelectionBusy.value = false;
+  requestPromptSet.value = null; promptSetSourceRequestId.value = ""; promptSetSearch.value = "";
+  selectedPromptSet.value = builtinPromptSet.value;
+}
+
 const availableSkills = ref<RcaSkill[]>([]);
 const selectedSkillNames = ref<string[]>([]);
 const requestSkillNames = ref<string[]>([]);
@@ -132,6 +198,7 @@ function saveActive() {
   if (!storageKey || !activeId.value) return;
   const value: SavedRequest = { id: activeId.value, mode: requestMode.value, model: requestModel.value, reasoningModel: requestReasoningModel.value, startedAt: startedAt.value,
     rawlogCorrelationModel: requestRawlogCorrelationModel.value, skillNames: [...requestSkillNames.value],
+    promptSet: requestPromptSet.value ?? undefined, promptSetSourceRequestId: promptSetSourceRequestId.value || undefined,
     baseline, operationLabel: operationLabel.value, reviewArguments: reviewInputArgs.value, redactEvidence: redactEvidence.value,
     confirmationId, explanationAttempts, investigationId: requestInvestigationId.value };
   try { sessionStorage.setItem(storageKey, JSON.stringify(value)); } catch { /* Polling remains available in this page. */ }
@@ -161,12 +228,14 @@ function confirmNewChat() {
   directEntry.value = true; chatStarted.value = false; pickerOpen.value = false;
   selectedInvestigation.value = null; investigationSearch.value = "";
   selectedSkillNames.value = []; requestSkillNames.value = []; skillSearch.value = "";
+  resetPromptSet();
   newChatDialog.value?.close();
   void router.replace({ path: "/rca/chat", query: {} });
   void loadInvestigationOptions(0);
 }
 onBeforeRouteUpdate((to) => {
   if (busy.value || pending.value || uncertain.value) return false;
+  if (chatStarted.value) resetPromptSet();
   resetTracking(); messages.value = []; error.value = ""; argumentDraft.value = "";
   const nextInvestigationId = typeof to.query.investigation === "string"
     ? to.query.investigation : "";
@@ -181,6 +250,8 @@ onBeforeRouteUpdate((to) => {
 onBeforeUnmount(() => { disposed = true; ++operation; ++investigationListGeneration; if (investigationSearchTimer !== undefined) window.clearTimeout(investigationSearchTimer); stopPolling(); });
 const blockedReason = computed(() => {
   if (!ready.value) return "Loading investigation modes and session…";
+  if (promptSelectionBusy.value) return "Loading the selected Ready Prompt Set revision…";
+  if (!selectedPromptSet.value) return "No Ready Prompt Set is available. Reload the page or choose a Ready set.";
   if (busy.value) return "An investigation is running. Its recorded activity appears above.";
   if (uncertain.value) return "Waiting to reconcile the request with the server. Check RCA History for its recorded state.";
   if (pending.value) return "Choose Confirm & Execute or Cancel before sending another message.";
@@ -258,6 +329,11 @@ function receive(answer: RcaAnswer) {
 }
 function applySnapshot(value: Progress) {
   progress.value = value; checkedAt.value = Date.now();
+  const savedSelection = savedPromptSet(value.settings?.prompt_set);
+  if (savedSelection) {
+    requestPromptSet.value = savedSelection; selectedPromptSet.value = savedSelection;
+    promptSetSourceRequestId.value = savedSelection.source_request_id || value.request_id;
+  }
   const savedSkills = value.settings?.skill_names;
   requestSkillNames.value = Array.isArray(savedSkills) ? savedSkills.filter((name): name is string => typeof name === "string") : [];
   selectedSkillNames.value = [...requestSkillNames.value];
@@ -397,9 +473,13 @@ async function stopRca() {
 async function initialize() {
   ready.value = false; error.value = "";
   try {
-    const [available, user, skills] = await Promise.all([getRcaProfiles(), getCurrentUser(), getRcaSkills()]);
+    const [available, user, skills, promptSets] = await Promise.all([getRcaProfiles(), getCurrentUser(), getRcaSkills(), listPromptSets()]);
     if (disposed) return;
     availableSkills.value = skills.skills;
+    promptSetOptions.value = promptSets.items.filter(item => !!item.ready_revision_id);
+    promptSetTotal.value = promptSets.total;
+    builtinPromptSet.value = selectionFromSummary(promptSets.items.find(item => item.id === "promptsetbuiltin"));
+    selectedPromptSet.value = builtinPromptSet.value;
     profiles.value = available.profiles;
     availableModels.value = available.models || [];
     defaultModel.value = available.default_model || "";
@@ -423,6 +503,9 @@ async function initialize() {
     try { saved = JSON.parse(sessionStorage.getItem(storageKey) || "null") as SavedRequest | null; } catch { clearSaved(); }
     if (saved && /^[a-f0-9]{32}$/i.test(saved.id) && ["quality", "balanced", "performance"].includes(saved.mode)) {
       chatStarted.value = true;
+      requestPromptSet.value = savedPromptSet(saved.promptSet);
+      if (requestPromptSet.value) selectedPromptSet.value = requestPromptSet.value;
+      promptSetSourceRequestId.value = saved.promptSetSourceRequestId || requestPromptSet.value?.source_request_id || "";
       requestSkillNames.value = (saved.skillNames || []).filter(name => typeof name === "string");
       selectedSkillNames.value = [...requestSkillNames.value];
       mode.value = saved.mode;
@@ -440,10 +523,11 @@ async function initialize() {
     ready.value = true;
   } catch (e) { if (!disposed) error.value = e instanceof Error ? e.message : String(e); }
 }
+onBeforeUnmount(() => { ++promptSetListGeneration; ++promptSelectionGeneration; promptSetListController?.abort(); promptSelectionController?.abort(); });
 onMounted(() => { void initialize(); if (showInvestigationPicker.value) void loadInvestigationOptions(0); });
 
 async function send() {
-  if (!ready.value || busy.value || pending.value || uncertain.value || !draft.value.trim()) return;
+  if (!ready.value || busy.value || pending.value || uncertain.value || promptSelectionBusy.value || !selectedPromptSet.value || !draft.value.trim()) return;
   const startingChat = !chatStarted.value;
   if (showInvestigationPicker.value) {
     const selectedId = selectedInvestigation.value?.id || "";
@@ -471,7 +555,13 @@ async function send() {
   const history = messages.value.map(({ role, content }) => ({ role, content }));
   draft.value = "";
   const id = crypto.randomUUID().replaceAll("-", "");
-  confirmationId = ""; explanationAttempts = undefined; requestInvestigationId.value = investigationId.value;
+  const effectiveInvestigationId = currentInvestigationId.value;
+  const sourcePromptRequest = promptSetSourceRequestId.value || undefined;
+  if (!sourcePromptRequest) {
+    requestPromptSet.value = selectedPromptSet.value;
+    promptSetSourceRequestId.value = id;
+  }
+  confirmationId = ""; explanationAttempts = undefined; requestInvestigationId.value = effectiveInvestigationId;
   requestModel.value = selectedModel.value || defaultModel.value;
   requestReasoningModel.value = selectedReasoningModel.value || defaultReasoningModel.value;
   requestRawlogCorrelationModel.value = selectedRawlogCorrelationModel.value || defaultRawlogCorrelationModel.value;
@@ -479,15 +569,17 @@ async function send() {
   postInFlight = true;
   try {
     settle(await sendRcaMessage(
-      history, reviewInputArgs.value, redactEvidence.value, investigationId.value,
+      history, reviewInputArgs.value, redactEvidence.value, effectiveInvestigationId,
       mode.value, id, requestModel.value, requestReasoningModel.value,
       requestRawlogCorrelationModel.value || undefined, [...requestSkillNames.value],
+      requestPromptSet.value ?? undefined, sourcePromptRequest,
     ), current);
   }
   catch (e) {
     if (!isCurrent(current) || resolved) return;
     if (e instanceof ApiError && e.executionNotStarted) {
       resetTracking(); messages.value.pop(); draft.value = submitted;
+      if (!sourcePromptRequest) { chatStarted.value = false; requestPromptSet.value = null; promptSetSourceRequestId.value = ""; }
       error.value = e.message;
     } else {
       error.value = `The submission response could not be received: ${e instanceof Error ? e.message : String(e)}. Checking the saved request for its outcome.`;
@@ -657,6 +749,23 @@ async function decide(approved: boolean) {
       <p v-else>Loading server limits…</p>
     </fieldset>
     <button v-if="!ready && error" @click="initialize">Reload investigation modes</button>
+    <section class="prompt-set-selector" aria-labelledby="rca-prompt-set-title">
+      <label id="rca-prompt-set-title" for="rca-prompt-set">Prompt Set</label>
+      <div class="prompt-set-controls">
+        <select id="rca-prompt-set" :value="selectedPromptSet?.id ?? ''" :disabled="promptSetsLocked || promptSelectionBusy" @change="choosePromptSet">
+          <option v-if="selectedPromptSet && (promptSetsLocked || !promptSetOptions.some(item => item.id === selectedPromptSet?.id))" :value="selectedPromptSet.id">{{ selectedPromptSet.name }} · Ready · Revision {{ selectedPromptSet.revision_number }}</option>
+          <template v-if="!promptSetsLocked"><option v-for="item in promptSetOptions" :key="item.id" :value="item.id">{{ promptChoiceLabel(item) }}</option></template>
+        </select>
+        <RouterLink v-if="shownPromptSet" :to="{ path: '/prompt-sets/' + shownPromptSet.id, query: { revision: shownPromptSet.revision_id } }">View Prompt Set</RouterLink>
+      </div>
+      <p v-if="shownPromptSet" class="prompt-set-revision">{{ shownPromptSet.name }} · Ready revision {{ shownPromptSet.revision_number }}</p>
+      <p v-if="promptSelectionBusy" role="status">Loading Ready revision…</p>
+      <p v-else-if="chatStarted && requestPromptSet">This chat uses saved revision {{ requestPromptSet.revision_number }}. Use New Chat to change the Prompt Set.</p>
+      <p v-else-if="chatStarted">This older request has no complete Prompt Set snapshot. Its existing saved prompts remain in use; a new message captures the default set.</p>
+      <p v-else>Instructions for investigation, evidence analysis and explanations. Selection stays fixed after your first message.</p>
+      <p v-if="promptSetError" class="error" role="alert">{{ promptSetError }}</p>
+      <details v-if="!chatStarted"><summary>Find more Prompt Sets</summary><form class="actions" @submit.prevent="loadPromptSetOptions()"><label class="field">Search by name, description or owner<input v-model="promptSetSearch" maxlength="200" :disabled="promptSetsLocked" placeholder="Search Prompt Sets…" /></label><button class="btn" :disabled="promptSetsLocked || promptSetListBusy">Search</button></form><p v-if="promptSetListBusy" role="status">Loading Prompt Sets…</p><p v-else-if="!promptSetOptions.length">No Ready revisions on this results page. Search again or browse another page.</p><div class="actions"><button class="btn" :disabled="promptSetsLocked || promptSetListBusy || !promptSetOffset" @click="promptSetPage(-1)">Previous</button><span>{{ promptSetTotal }} matching sets; only Ready revisions are selectable.</span><button class="btn" :disabled="promptSetsLocked || promptSetListBusy || promptSetOffset + 24 >= promptSetTotal" @click="promptSetPage(1)">Next</button></div></details>
+    </section>
     <section
       v-if="availableModels.length || availableReasoningModels.length || rawlogCorrelationModels.length"
       class="model-routing"
@@ -871,7 +980,7 @@ async function decide(approved: boolean) {
       <label for="rca-message">Message</label>
       <textarea id="rca-message" v-model="draft" rows="4" :disabled="!ready || busy || !!pending || uncertain"
         placeholder="Help me investigate Kubernetes pod health…" />
-      <button type="submit" :disabled="!ready || busy || !!pending || uncertain || !draft.trim()" aria-describedby="rca-send-status">Send</button>
+      <button type="submit" :disabled="!ready || busy || !!pending || uncertain || promptSelectionBusy || !selectedPromptSet || !draft.trim()" aria-describedby="rca-send-status">Send</button>
       <p id="rca-send-status" role="status">{{ blockedReason }}</p>
     </form>
   </section>
@@ -950,4 +1059,8 @@ textarea { width: 100%; box-sizing: border-box; margin: .5rem 0; }
 .explanation-model-control { display: grid; gap: .3rem; min-width: min(16rem, 100%); font-weight: 700; }
 .explanation-model-control select { min-width: 16rem; max-width: 100%; padding: .55rem .7rem; color: #e8edf2; background: #17232d; border: 1px solid #51716f; border-radius: .45rem; font: inherit; }
 button { margin-right: .5rem; }
+</style>
+
+<style scoped>
+.prompt-set-selector{max-width:100%;padding:1rem;border:1px solid #405e68;border-radius:.65rem;background:#131f28}.prompt-set-selector>label{display:block;font-weight:700;margin-bottom:.5rem}.prompt-set-controls{display:flex;align-items:center;flex-wrap:wrap;gap:.8rem}.prompt-set-controls select{width:min(100%,34rem);min-width:0;padding:.65rem;color:#e8edf2;background:#17232d;border:1px solid #577d86;border-radius:.4rem}.prompt-set-selector p{font-size:.85rem;color:#aebbc7;line-height:1.5}.prompt-set-selector p.error{color:#ff9f9f}.prompt-set-selector summary{cursor:pointer;font-size:.85rem;color:#8fe5ce}.prompt-set-selector form,.prompt-set-selector details .actions{margin-top:.75rem}.prompt-set-selector select:focus-visible{outline:2px solid #6bd7bb;outline-offset:2px}
 </style>

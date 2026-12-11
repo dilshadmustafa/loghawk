@@ -6,7 +6,7 @@ description: >
   Use for current application impact or matching historical application evidence.
 compatibility: LogHawk Kind demo instrumentation; other applications require their own metric contract.
 metadata:
-  version: "1.3"
+  version: "1.4"
 ---
 
 # Prometheus application investigation
@@ -55,33 +55,49 @@ traffic and failures over matching scopes.
 
 ## Read the actual sample value
 
+Read the executed query and service/status labels before interpreting values.
+For demo_requests_total, status 200 denotes success and status 503 denotes
+failure. A status label by itself does not establish recent failed requests.
+
 A Prometheus sample is [evaluation_timestamp, "numeric_value"].
 The first element is time; the second element is the measurement.
-Read both. Numeric values may be encoded as strings.
+Parse numeric strings as numbers. If scientific notation is supplied,
+first convert it to decimal: 7.01e-3 = 0.00701. These are the same value.
 
-For the HTTP 5xx rate query:
-"0.9967" means approximately 0.9967 failed requests per second.
-"1.0353" means approximately 1.0353 failed requests per second.
-"0.0105" is also positive. None of these values means zero.
+For a valid finite recent HTTP 5xx rate in the relevant service/scope,
+compare the measurement with ZERO, not with one request/second:
+- 0.00701 > 0: failures were observed over the query's lookback window.
+- 0: measured zero for that returned series and measurement window.
+- Missing/empty, non-finite or invalid values: inconclusive; not zero.
 
-Do not round a positive value to zero before interpreting it.
-A rate is not a percentage: 0.9967 requests/second does not mean
-99.67% of requests failed.
+Do not round a positive value to zero or invent a negligible-error threshold.
+A rate is not a percentage: 0.00701 requests/second does not mean 0.701%
+of requests failed. Error proportions require compatible failed/total traffic.
 
 ## Worked interpretation example
 
 Illustration only—not investigation evidence:
 
-HTTP 5xx rates:
-- inventory-service: 0.0105 requests/second
-- order-service: 1.0353 requests/second
-- payment-service: 0.9967 requests/second
+The same service/status query and measurement window return:
+- service-a, HTTP 200: 0.9966 requests/second
+- service-a, HTTP 503: 0.00701 requests/second
 
-Correct: HTTP 5xx failures were observed in all three services
-over the preceding measurement window. Recovery is not established.
+0.00701 is greater than zero. Successful requests and failures coexist.
+Correct: ONGOING observed failures in service-a at the supplied observation
+time, with the query's lookback limitation. Recovery is not established.
+Incorrect: 'No failures', 'successful traffic is missing', or UNKNOWN solely
+because the failure rate is small or recovery has not been confirmed.
 
-Incorrect: Error rates are zero, all services are healthy,
-or the incident is resolved.
+Positive HTTP 200 samples are successful traffic evidence. They do not cancel
+positive HTTP 503 samples. If successful/total traffic is genuinely missing,
+that limits recovery and error-proportion claims; it does not erase observed
+failures. Evaluate every relevant service; a missing service limits coverage
+without erasing positive failure measurements for services that were observed.
+
+These measurements do not by themselves establish incident severity,
+uninterrupted failure since a historical incident or the underlying cause.
+Use the actual supplied values, services, times and citations in the answer;
+never copy this example as evidence for the request.
 
 ## Establish recovery with traffic evidence
 
@@ -96,8 +112,10 @@ sum by (service, status) (rate(demo_requests_total[5m]))
 Positive relevant 5xx rates support ongoing failures.
 Measured zero 5xx rates plus successful traffic and adequate coverage
 may support RECOVERY_OBSERVED.
-Empty results, missing services, failed queries, non-finite values
-or insufficient traffic leave status UNKNOWN.
+When relevant observed failures have not been established, empty results,
+missing services, failed queries, non-finite values or insufficient traffic
+leave status UNKNOWN for the unresolved scope. Do not let missing recovery
+evidence override positive relevant failed-request measurements.
 
 A five-minute rate describes that window, not every instant or
 continuous monitoring.

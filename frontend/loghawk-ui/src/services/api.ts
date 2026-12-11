@@ -223,11 +223,15 @@ export const sendRcaMessage = (
   reasoningModel?: string,
   rawlogCorrelationModel?: string,
   skillNames: string[] = [],
+  promptSet?: { id: string; revision_id: string },
+  promptSetSourceRequestId?: string,
 ) => request<import("../types/api").RcaAnswer>("/rca/chat", {
   method: "POST", body: JSON.stringify({
     messages, review_arguments: reviewArguments, redact_evidence: redactEvidence,
     investigation_id: investigationId || null, mode, model, reasoning_model: reasoningModel,
     rawlog_correlation_model: rawlogCorrelationModel, skill_names: skillNames,
+    prompt_set_id: promptSet?.id, prompt_set_revision_id: promptSet?.revision_id,
+    prompt_set_source_request_id: promptSetSourceRequestId,
     request_id: requestId,
   }),
 });
@@ -403,3 +407,18 @@ export const importIncidentS3 = (id: string, objects: IncidentS3File[], evidence
   request<{sources: {id: string; status: string; name: string; error?: string}[]}>( "/incidents/" + encodeURIComponent(id) + "/sources/s3", {
     method: "POST", body: JSON.stringify({objects, evidence_type: evidenceType, record_path: recordPath || null}),
   });
+
+export const getPromptSetCatalog = (signal?: AbortSignal) =>
+  request<import("../types/api").PromptSetCatalogResponse>("/prompt-sets/catalog", { signal });
+export const listPromptSets = (q = "", offset = 0, signal?: AbortSignal) =>
+  request<import("../types/api").PromptSetListing>(`/prompt-sets?${new URLSearchParams({ q, offset: String(offset), limit: "24" })}`, { signal });
+export const getPromptSet = (id: string, revisionId?: string, signal?: AbortSignal) =>
+  request<import("../types/api").PromptSetDetail>(`/prompt-sets/${encodeURIComponent(id)}${revisionId ? "?revision_id=" + encodeURIComponent(revisionId) : ""}`, { signal });
+export const createPromptSet = (body: { name: string; description: string; source_set_id: string; source_revision_id: string }) =>
+  request<import("../types/api").PromptSetDetail>("/prompt-sets", { method: "POST", body: JSON.stringify(body) });
+export const savePromptSetRevision = (id: string, body: { base_revision_id: string; prompts: Record<string, string>; description: string }) =>
+  request<import("../types/api").PromptSetDetail>(`/prompt-sets/${encodeURIComponent(id)}/revisions`, { method: "POST", body: JSON.stringify(body) });
+export const validatePromptSet = (prompts: Record<string, string>) =>
+  request<import("../types/api").PromptValidation>("/prompt-sets/validate", { method: "POST", body: JSON.stringify({ prompts }) });
+export const deletePromptSet = (id: string) =>
+  request<{ id: string; deleted_at: string; retained_revisions: boolean }>(`/prompt-sets/${encodeURIComponent(id)}`, { method: "DELETE" });

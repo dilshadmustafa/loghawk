@@ -22,7 +22,7 @@ from loghawk.api.services.collector_evidence import bounded_json
 from loghawk.api.services.collector_tool_service import redact, _input_tokens
 from loghawk.builtin_tasks.contracts import validate_arguments
 from loghawk.llm.client import get_llm_client
-from loghawk.prompts.loader import prompt_snapshot
+from loghawk.prompts.resolver import prompt_snapshot
 
 LOG = logging.getLogger(__name__)
 LIMIT_KEYS = (

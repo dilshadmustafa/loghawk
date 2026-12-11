@@ -12,6 +12,9 @@ router = APIRouter(dependencies=[Depends(require_webui_user)])
 class ChatRequest(BaseModel):
     messages: list[dict[str, str]] = Field(min_length=1)
     skill_names: list[str] = Field(default_factory=list, max_length=3)
+    prompt_set_id: str | None = Field(default=None, pattern=r"^(?:promptsetbuiltin|PromptSetBuiltin|[0-9a-f]{32})$")
+    prompt_set_revision_id: str | None = Field(default=None, pattern=r"^(?:builtin-[0-9a-f]{64}|[0-9a-f]{32})$")
+    prompt_set_source_request_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     review_arguments: StrictBool = False
     redact_evidence: StrictBool = True
     investigation_id: str | None = Field(default=None, max_length=64)
@@ -34,6 +37,8 @@ def chat(body: ChatRequest, user: dict = Depends(require_webui_user)) -> dict:
     try:
         return assistant_chat_service.chat(
             body.messages, user["userid"], origin_software="web", skill_names=body.skill_names,
+            prompt_set_id=body.prompt_set_id, prompt_set_revision_id=body.prompt_set_revision_id,
+            prompt_set_source_request_id=body.prompt_set_source_request_id,
             review_arguments=body.review_arguments, redact_evidence=body.redact_evidence,
             investigation_id=body.investigation_id, mode=body.mode, model=body.model,
             reasoning_model=body.reasoning_model,

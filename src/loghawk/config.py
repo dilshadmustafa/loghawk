@@ -210,6 +210,11 @@ def _tool_calling_positive_int(name: str, default: int) -> int:
     return value
 
 
+# UTF-8 prompt text authoring limits; distinct from model token budgets.
+LH_PROMPTSET_MAX_PROMPT_BYTES = _tool_calling_positive_int("LH_PROMPTSET_MAX_PROMPT_BYTES", 65536)
+LH_PROMPTSET_MAX_COLLECTION_BYTES = _tool_calling_positive_int("LH_PROMPTSET_MAX_COLLECTION_BYTES", 524288)
+
+
 LH_LLM_TOOL_CONTEXT_LENGTH = _tool_calling_positive_int("LH_LLM_TOOL_CONTEXT_LENGTH", 8192)
 LH_LLM_TOOL_MAX_TOKENS = _tool_calling_positive_int("LH_LLM_TOOL_MAX_TOKENS", 2048)
 LH_LLM_TOOL_MAX_MODEL_TURNS = _tool_calling_positive_int("LH_LLM_TOOL_MAX_MODEL_TURNS", 15)

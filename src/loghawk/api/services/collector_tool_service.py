@@ -23,13 +23,22 @@ from loghawk.builtin_tasks.loader import load_definitions
 from loghawk.builtin_tasks.contracts import validate_arguments, validate_schema
 from loghawk.llm import get_llm_client
 from loghawk.llm.client import _chat_model, EmptyToolResponseError
-from loghawk.prompts.loader import load_prompt
+from loghawk.prompts.resolver import load_prompt, metadata as prompt_set_metadata
+from loghawk.api.services import prompt_set_store
 from loghawk.skills import runtime as skill_runtime
 
 logger = logging.getLogger(__name__)
 
 AI_POLICIES = {"ai-assisted", "auto-approved"}
-SYSTEM = load_prompt("collector_tools/tool_loop.txt")
+def _request_prompt(context, name):
+    # Only pre-Prompt-Set requests may load uncaptured packaged instructions.
+    if "prompt_set_snapshot" in context:
+        snapshot = context["prompt_set_snapshot"]
+        if not isinstance(snapshot, dict):
+            raise ValueError("Saved Prompt Set is unavailable; no built-in prompt was substituted.")
+        return load_prompt(name, snapshot)
+    return load_prompt(name)
+
 
 
 def redact(value):
@@ -492,7 +501,7 @@ def _finish_requested_runbook_search(request_id, state, decision, *, forced=Fals
     if useful and not state.get("requested_rag_finish_feedback"):
         state["requested_rag_finish_feedback"] = True
         state["requested_rag_saved_assessment"] = deepcopy(decision)
-        raise ValueError(load_prompt("collector_tools/requested_rag_recovery.txt").strip())
+        raise ValueError(_request_prompt(state, "collector_tools/requested_rag_recovery.txt").strip())
     gap = ("Requested runbook search was not performed; the assessment uses collected "
            "incident evidence without retrieved runbook guidance.")
     if gap not in decision["missing_evidence"]:
@@ -2138,7 +2147,7 @@ def _prepare_loop_inputs(request_id, state, tools):
                 and isinstance(focus_prompt, dict) and isinstance(focus_prompt.get("text"), str)):
             messages[0]["content"] += "\n" + focus_prompt["text"]
         if _discovery_recovery_active(state):
-            messages[0]["content"] += "\n" + load_prompt("collector_tools/discovery_recovery.txt")
+            messages[0]["content"] += "\n" + _request_prompt(state, "collector_tools/discovery_recovery.txt")
         if snapshot:
             messages[0]["content"] += "\nCurrent server UTC time: " + store.now()
             messages[0]["content"] += "\nInvestigation scheduling (server state): " + _json({
@@ -2363,7 +2372,9 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
           investigation_id: str | None = None, mode: str | None = None,
           model: str | None = None, reasoning_model: str | None = None,
           rawlog_correlation_model: str | None = None,
-          request_id: str | None = None, skill_names: list[str] | None = None) -> dict:
+          request_id: str | None = None, skill_names: list[str] | None = None,
+          prompt_set_id: str | None = None, prompt_set_revision_id: str | None = None,
+          prompt_set_source_request_id: str | None = None) -> dict:
     if any(m.get("role") not in {"user", "assistant"} for m in messages):
         raise ValueError("Only user and assistant chat messages are accepted.")
     selected_skill_snapshot = skill_runtime.snapshot_skills([] if skill_names is None else skill_names)
@@ -2379,7 +2390,17 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
     history = [{"role": m["role"], "content": m.get("content", "")} for m in messages]
     while history and history[0]["role"] != "user":
         history.pop(0)
-    transcript = [{"role": "system", "content": SYSTEM}, *history]
+    request_id = request_id or uuid4().hex
+    try:
+        selected_prompt_set = prompt_set_store.resolve_for_request(
+            userid, set_id=prompt_set_id, revision_id=prompt_set_revision_id,
+            source_request_id=prompt_set_source_request_id, request_id=request_id,
+            origin_software=origin_software, investigation_id=investigation_id,
+        )
+    except ValueError as exc:
+        raise ContextBudgetError("Prompt Set could not be prepared: " + str(exc)) from exc
+    transcript = [{"role": "system", "content": load_prompt(
+        "collector_tools/tool_loop.txt", selected_prompt_set)}, *history]
     tools = _dispatcher_tools()
     while (len(transcript) > 21 or _input_tokens(transcript, tools, selected_model) > budget):
         if not _drop_oldest_turn(transcript):
@@ -2391,6 +2412,7 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
             break
     profile = rca_profiles.resolve_profile(mode)
     state = {"messages": transcript, "catalog": {}, "skills_snapshot": selected_skill_snapshot,
+             "prompt_set_snapshot": selected_prompt_set,
              "discovery_calls": 0, "execution_requests": 0, "queue": [],
              "model_turns": 0, "knowledge_searches": 0, "requested_rag_policy_version": 1,
              "execution_fingerprints": [], "knowledge_fingerprints": [], "evidence_aliases": {},
@@ -2413,6 +2435,9 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
                  config.LH_LLM_TOOL_TIMEOUT_SECONDS * 0.25) if investigation_id else 0}
     submission_hash = sha256(_json({"messages": messages, "review_arguments": review_arguments,
         "redact_evidence": redact_evidence, "investigation_id": investigation_id,
+        "prompt_set_selection": {"id": prompt_set_id, "revision_id": prompt_set_revision_id,
+                                 "source_request_id": prompt_set_source_request_id},
+        "prompt_set_content_sha256": selected_prompt_set["content_sha256"],
         "mode": profile["mode"], "model": selected_model,
         "reasoning_model": selected_reasoning_model,
         "rawlog_correlation_model": selected_rawlog_model,
@@ -2423,6 +2448,7 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
                      "mode": profile["mode"], "model": selected_model,
                      "skill_names": selected_skill_names,
                      "active_skills": skill_runtime.skill_metadata(selected_skill_snapshot),
+                     "prompt_set": prompt_set_metadata(selected_prompt_set),
                      "reasoning_model": selected_reasoning_model,
                      "rawlog_correlation_model": selected_rawlog_model,
                      "LH_LLM_RAWLOG_CORRELATION_MODEL": selected_rawlog_model,
@@ -2441,6 +2467,11 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
                   "model": selected_model, "reasoning_model": selected_reasoning_model,
                   "rawlog_correlation_model": selected_rawlog_model},
                  "REQUEST_SETTINGS", "RCA request privacy and input-review preferences.")
+    # One complete immutable control record per request. It is not collector
+    # evidence and never enters the model evidence payload or token budget.
+    store.record(request_id, {"name": "prompt_set_snapshot", "version": "1"},
+                 prompt_set_metadata(selected_prompt_set), "COMPLETED",
+                 _json(selected_prompt_set), tool_type="control")
     _publish_progress(request_id, state, "preparing_context")
     if selected_skill_names:
         try:
@@ -2461,6 +2492,7 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
             snapshot = investigation_context.capture(
                 investigation_id, userid, request_id, messages[-1].get("content", ""), redact,
                 conversation=messages, skill_snapshot=selected_skill_snapshot,
+                prompt_set_snapshot=selected_prompt_set,
             )
             state["investigation_context"] = snapshot
             state["original_question"] = messages[-1].get("content", "")
@@ -2988,7 +3020,7 @@ def _loop(request_id, state, userid):
                     state["empty_turn_recoveries"] = state.get("empty_turn_recoveries", 0) + 1
                     state["next_turn_is_empty_recovery"] = True
                     state["messages"].append({"role": "system", "content":
-                        load_prompt("collector_tools/empty_response_recovery.txt")})
+                        _request_prompt(state, "collector_tools/empty_response_recovery.txt")})
                     logger.info("Collector empty-response recovery: request_id=%s attempt=1", request_id)
                     continue
                 state["assistant_error"] = str(redact(str(exc)))
@@ -3050,7 +3082,7 @@ def _loop(request_id, state, userid):
                             state["messages"].append(message)
                             state["messages"].append({
                                 "role": "system",
-                                "content": load_prompt("collector_tools/finish_recovery.txt"),
+                                "content": _request_prompt(state, "collector_tools/finish_recovery.txt"),
                             })
                             continue
                         raise ValueError(
@@ -3061,7 +3093,7 @@ def _loop(request_id, state, userid):
                     state["messages"].append(message)
                     state["messages"].append({
                         "role": "system",
-                        "content": load_prompt("collector_tools/narration_recovery.txt"),
+                        "content": _request_prompt(state, "collector_tools/narration_recovery.txt"),
                     })
                     continue
                 store.save(request_id, {}, "COMPLETED")
@@ -3107,7 +3139,7 @@ def _loop(request_id, state, userid):
                                                   "content": feedback})
                     state["messages"].append({
                         "role": "system",
-                        "content": load_prompt("collector_tools/unavailable_tool_recovery.txt"),
+                        "content": _request_prompt(state, "collector_tools/unavailable_tool_recovery.txt"),
                     })
                     _publish_progress(request_id, state, "preparing_model_input", deadline=deadline,
                                       detail="Unavailable tool batch rejected; requesting one correction.")
@@ -3150,9 +3182,6 @@ def _loop(request_id, state, userid):
         return _reply(request_id, "FAILED", "Collector assistant stopped: " + str(redact(str(exc))))
 
 
-EXPLANATION_SYSTEM = load_prompt("collector_tools/evidence_explanation.txt")
-
-
 def _structured_time_budget_finish(request_id, state, userid, deadline):
     """Use one fresh, no-tools JSON turn to assess saved evidence before time expires."""
     if state["model_turns"] >= _limit(state, "MAX_MODEL_TURNS"):
@@ -3184,14 +3213,14 @@ def _structured_time_budget_finish(request_id, state, userid, deadline):
     aliases = assessment.assign_aliases(sorted(references), state.get("evidence_aliases"))
     state["evidence_aliases"] = aliases
     saved_guardrails = (snapshot["prompts"][3]["text"] if len(snapshot["prompts"]) > 3
-                        else load_prompt("investigation/explanation_guardrails.txt"))
+                        else _request_prompt(state, "investigation/explanation_guardrails.txt"))
     system = "\n".join((
         snapshot["prompts"][1]["text"].replace(
             "Reference actual incident/source record IDs and collector execution IDs.",
             "Cite only supplied E-labels."),
         snapshot["prompts"][2]["text"].partition("\n[explanation]\n")[2],
         saved_guardrails,
-        load_prompt("collector_tools/time_budget_finish.txt"),
+        _request_prompt(state, "collector_tools/time_budget_finish.txt"),
         "Output JSON schema:\n" + _json(assessment.ASSESSMENT_SCHEMA),
     ))
 
@@ -3302,7 +3331,7 @@ def _explanation_messages(context, execution, invocation_id=None):
     # Evidence snapshots stay immutable, including the prompts originally captured.
     skill_instructions, skill_data = skill_runtime.model_context(
         context.get("skill_activation"), include_contracts=False)
-    system = EXPLANATION_SYSTEM
+    system = _request_prompt(context, "collector_tools/evidence_explanation.txt")
     if snapshot:
         saved_prompt = snapshot["prompts"][1]["text"].replace(
             "Reference actual incident/source record IDs and collector execution IDs.",
@@ -3312,14 +3341,14 @@ def _explanation_messages(context, execution, invocation_id=None):
             system += "\n" + snapshot["prompts"][2]["text"].partition("\n[explanation]\n")[2]
             system += "\nOutput JSON schema:\n" + _json(_explanation_schema(context))
         saved_guardrails = (snapshot["prompts"][3]["text"] if len(snapshot["prompts"]) > 3
-                            else load_prompt("investigation/explanation_guardrails.txt"))
+                            else _request_prompt(context, "investigation/explanation_guardrails.txt"))
         system += "\n" + saved_guardrails
     if skill_data is not None:
         system += "\n" + skill_instructions
     # Apply workflow/evidence boundaries to retries too, without rewriting the
     # immutable investigation evidence or its originally captured prompts.
-    system += "\n" + load_prompt("investigation/workflow_metadata_guardrails.txt")
-    system += "\n" + load_prompt("investigation/explanation_findings_consistency.txt")
+    system += "\n" + _request_prompt(context, "investigation/workflow_metadata_guardrails.txt")
+    system += "\n" + _request_prompt(context, "investigation/explanation_findings_consistency.txt")
     original_prior = (assessment.model_assessment(context["assessment"], aliases)
                       if context.get("assessment") is not None else None)
     retained_prior = deepcopy(original_prior)
@@ -3479,6 +3508,8 @@ def _explanation_context(request_id, state):
     if state.get("skill_activation"):
         context["skill_activation"] = deepcopy(state["skill_activation"])
     context["raw_correlation_reports"] = state.get("raw_correlation_reports", [])
+    if "prompt_set_snapshot" in state:
+        context["prompt_set_snapshot"] = deepcopy(state["prompt_set_snapshot"])
     context["mode"] = state.get("mode", "configured")
     context["model"] = state.get("model", config.LH_LLM_TOOL_MODEL)
     context["reasoning_model"] = state.get("reasoning_model", config.LH_LLM_REASONING_MODEL)

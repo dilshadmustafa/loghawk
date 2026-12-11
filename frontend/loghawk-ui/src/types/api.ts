@@ -501,3 +501,42 @@ export interface Incident {
 }
 
 export interface RcaSkill { name: string; description: string; version: string }
+
+// Prompt-set authoring limits count UTF-8 bytes, independently of model tokens.
+export interface PromptSetLimits { max_prompt_bytes: number; max_collection_bytes: number }
+export interface PromptCatalogEntry { path: string; title: string; purpose: string; stage: string; usage: string; required_markers: string[] }
+export interface PromptCatalog { format_version: number; name: string; builtin: boolean; prompts: PromptCatalogEntry[] }
+export interface PromptValidation {
+  status: "READY" | "DRAFT"; total_bytes: number; limits: PromptSetLimits;
+  errors: { path: string; message: string }[];
+  prompts: { path: string; bytes: number; errors: string[]; sha256: string | null }[];
+}
+export interface PromptRevisionSummary {
+  id: string; number: number; status: "READY" | "DRAFT"; content_sha256: string;
+  created_by: string; created_at: string | null; base_revision_id?: string | null;
+}
+export interface PromptRevision extends PromptRevisionSummary { prompts: Record<string, string>; validation: PromptValidation }
+export interface PromptSetSummary {
+  id: string; name: string; description: string; userid: string; builtin: boolean;
+  head_revision_id: string; ready_revision_id: string | null;
+  created_at: string | null; updated_at: string | null; deleted_at: string | null;
+  cloned_from_set_id: string | null; cloned_from_revision_id: string | null;
+  revision: PromptRevisionSummary | null;
+  permissions: { can_edit: boolean; can_delete: boolean; can_clone: boolean };
+}
+export interface PromptSetDetail extends PromptSetSummary {
+  revision: PromptRevision; revisions: PromptRevisionSummary[];
+  revision_count: number; omitted_revision_count: number; catalog: PromptCatalog; limits: PromptSetLimits;
+  events?: { id: string; actor_userid: string; action: string; revision_id: string | null; created_at: string; details: Record<string, unknown> }[];
+  omitted_event_count?: number;
+}
+export interface PromptSetListing { items: PromptSetSummary[]; total: number; offset: number; limit: number; limits: PromptSetLimits }
+export interface PromptSetCatalogResponse {
+  catalog: PromptCatalog; limits: PromptSetLimits;
+  permissions: { can_create: boolean; can_validate: boolean; can_view: boolean };
+}
+
+export interface RcaPromptSetSelection {
+  id: string; name: string; revision_id: string; revision_number: number;
+  content_sha256: string; builtin: boolean; source_request_id?: string; captured_at?: string;
+}

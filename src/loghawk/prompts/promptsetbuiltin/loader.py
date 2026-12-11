@@ -8,8 +8,8 @@ from pathlib import PurePosixPath
 def load_prompt(name: str) -> str:
     path = PurePosixPath(name)
     if path.is_absolute() or ".." in path.parts or "\\" in name or ":" in name:
-        raise ValueError("Prompt path must be relative to loghawk.prompts")
-    text = files("loghawk.prompts").joinpath(*path.parts).read_text(encoding="utf-8")
+        raise ValueError("Prompt path must be relative to loghawk.prompts.promptsetbuiltin")
+    text = files("loghawk.prompts.promptsetbuiltin").joinpath(*path.parts).read_text(encoding="utf-8")
     if not text.strip():
         raise ValueError(f"Empty required prompt: {name}")
     return text
