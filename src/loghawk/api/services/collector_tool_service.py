@@ -1202,7 +1202,9 @@ def _correct_raw_chain(request_id, state, report, parsed, raw_response,
     data["event_index"] = raw_correlation.event_index(data["records"])
     labels = [row["evidence_ref"] for row in data["records"]]
     schema = raw_correlation.response_schema(4, allowed_labels=labels)
-    system = prompt["text"] + "\nOutput JSON schema:\n" + _json(schema)
+    raw_skill_instructions, raw_skill_data = skill_runtime.raw_log_model_context(state.get("rawlog_skills_snapshot"))
+    skill_suffix = "\n" + raw_skill_instructions if raw_skill_instructions else ""
+    system = prompt["text"] + skill_suffix + "\nOutput JSON schema:\n" + _json(schema)
     messages = [{"role": "system", "content": system},
                 {"role": "user", "content": _json(data)}]
     budget = context_length - max_tokens
@@ -1237,6 +1239,8 @@ def _correct_raw_chain(request_id, state, report, parsed, raw_response,
                 "original_batch_coverage": report["coverage"], "windows": report["windows"],
                 "visible_evidence_labels": labels,
                 "system_prompt_sha256": sha256(system.encode("utf-8")).hexdigest()}
+        if raw_skill_data is not None:
+            info["raw_log_skill_context"] = {**raw_skill_data, "instruction_chars": len(raw_skill_instructions)}
         metadata["context_preparation"] = info
         invocation_id = store.begin_invocation(request_id, "raw_log_correlation", {
             **redact_audit_metadata(store.settings_snapshot()),
@@ -1409,7 +1413,9 @@ def _analyze_raw_logs(request_id, state, arguments, deadline):
         format_version = snapshot.get("raw_correlation_format_version", 1)
         schema = raw_correlation.response_schema(format_version)
         report["format_version"] = format_version
-        system = prompt["text"] + "\nOutput JSON schema:\n" + _json(schema)
+        raw_skill_instructions, raw_skill_data = skill_runtime.raw_log_model_context(state.get("rawlog_skills_snapshot"))
+        skill_suffix = "\n" + raw_skill_instructions if raw_skill_instructions else ""
+        system = prompt["text"] + skill_suffix + "\nOutput JSON schema:\n" + _json(schema)
         prior = _prepared_correlations(state.get("raw_correlation_reports", []), aliases,
                                        max(768, min(6000, budget)))
         # Reserve most of the input budget for new original events.
@@ -1441,7 +1447,7 @@ def _analyze_raw_logs(request_id, state, arguments, deadline):
             data["prior_analysis"] = prior
             if format_version == 4:
                 data["event_index"] = raw_correlation.event_index(data["records"])
-            constrained_system = prompt["text"] + "\nOutput JSON schema:\n" + _json(schema_for(payload))
+            constrained_system = prompt["text"] + skill_suffix + "\nOutput JSON schema:\n" + _json(schema_for(payload))
             return [{"role": "system", "content": constrained_system}, {"role": "user", "content": _json(data)}]
         def fits(payload):
             remaining = min(_remaining(deadline), state["raw_correlation_remaining_seconds"] - (time.monotonic() - started))
@@ -1484,6 +1490,8 @@ def _analyze_raw_logs(request_id, state, arguments, deadline):
                         + [row["evidence_ref"] for row in carried],
                     "system_prompt_sha256": sha256(system.encode("utf-8")).hexdigest(),
                     "preparation_ms": round((time.monotonic() - started) * 1000, 3)}
+            if raw_skill_data is not None:
+                info["raw_log_skill_context"] = {**raw_skill_data, "instruction_chars": len(raw_skill_instructions)}
             metadata["context_preparation"] = info
             invocation_id = store.begin_invocation(request_id, "raw_log_correlation", {
                 **redact_audit_metadata(store.settings_snapshot()),
@@ -2374,11 +2382,19 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
           rawlog_correlation_model: str | None = None,
           request_id: str | None = None, skill_names: list[str] | None = None,
           prompt_set_id: str | None = None, prompt_set_revision_id: str | None = None,
-          prompt_set_source_request_id: str | None = None) -> dict:
+          prompt_set_source_request_id: str | None = None,
+          rawlog_correlation_skill_names: list[str] | None = None) -> dict:
     if any(m.get("role") not in {"user", "assistant"} for m in messages):
         raise ValueError("Only user and assistant chat messages are accepted.")
     selected_skill_snapshot = skill_runtime.snapshot_skills([] if skill_names is None else skill_names)
     selected_skill_names = [item["name"] for item in selected_skill_snapshot["skills"]]
+    try:
+        selected_raw_skills = skill_runtime.snapshot_skills(
+            [] if rawlog_correlation_skill_names is None else rawlog_correlation_skill_names,
+            category="raw_log_correlation")
+    except ValueError as exc:
+        raise ContextBudgetError("Raw-log skill selection could not be prepared: " + str(exc)) from exc
+    selected_raw_names = [item["name"] for item in selected_raw_skills["skills"]]
     selected_model = rca_profiles.resolve_model(model)
     selected_reasoning_model = rca_profiles.resolve_reasoning_model(reasoning_model)
     selected_rawlog_model = rca_profiles.resolve_rawlog_correlation_model(rawlog_correlation_model)
@@ -2413,6 +2429,7 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
     profile = rca_profiles.resolve_profile(mode)
     state = {"messages": transcript, "catalog": {}, "skills_snapshot": selected_skill_snapshot,
              "prompt_set_snapshot": selected_prompt_set,
+             "rawlog_skills_snapshot": selected_raw_skills,
              "discovery_calls": 0, "execution_requests": 0, "queue": [],
              "model_turns": 0, "knowledge_searches": 0, "requested_rag_policy_version": 1,
              "execution_fingerprints": [], "knowledge_fingerprints": [], "evidence_aliases": {},
@@ -2441,6 +2458,9 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
         "mode": profile["mode"], "model": selected_model,
         "reasoning_model": selected_reasoning_model,
         "rawlog_correlation_model": selected_rawlog_model,
+        **({"rawlog_correlation_skill_names": selected_raw_names,
+            "rawlog_skill_hashes": [item["package_sha256"] for item in selected_raw_skills["skills"]]}
+           if selected_raw_names else {}),
         **({"skill_names": selected_skill_names} if selected_skill_names else {})}).encode("utf-8")).hexdigest()
     request_id = store.create(userid, origin_software, request_id=request_id, submission_hash=submission_hash)
     settings = redact_audit_metadata(store.settings_snapshot())
@@ -2448,6 +2468,8 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
                      "mode": profile["mode"], "model": selected_model,
                      "skill_names": selected_skill_names,
                      "active_skills": skill_runtime.skill_metadata(selected_skill_snapshot),
+                     "rawlog_correlation_skill_names": selected_raw_names,
+                     "rawlog_correlation_skills": skill_runtime.skill_metadata(selected_raw_skills),
                      "prompt_set": prompt_set_metadata(selected_prompt_set),
                      "reasoning_model": selected_reasoning_model,
                      "rawlog_correlation_model": selected_rawlog_model,
@@ -2472,6 +2494,10 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
     store.record(request_id, {"name": "prompt_set_snapshot", "version": "1"},
                  prompt_set_metadata(selected_prompt_set), "COMPLETED",
                  _json(selected_prompt_set), tool_type="control")
+    if selected_raw_names:
+        store.record(request_id, {"name": "raw_log_skill_snapshot", "version": "1"},
+                     {"category": "raw_log_correlation", "selected_skills": skill_runtime.skill_metadata(selected_raw_skills)},
+                     "COMPLETED", _json(selected_raw_skills), tool_type="control")
     _publish_progress(request_id, state, "preparing_context")
     if selected_skill_names:
         try:
@@ -3508,6 +3534,10 @@ def _explanation_context(request_id, state):
     if state.get("skill_activation"):
         context["skill_activation"] = deepcopy(state["skill_activation"])
     context["raw_correlation_reports"] = state.get("raw_correlation_reports", [])
+    if "rawlog_skills_snapshot" in state:
+        # Preserve selection for history/retries; explanation does not receive
+        # these stage-specific instructions as its own skill activation.
+        context["rawlog_skills_snapshot"] = deepcopy(state["rawlog_skills_snapshot"])
     if "prompt_set_snapshot" in state:
         context["prompt_set_snapshot"] = deepcopy(state["prompt_set_snapshot"])
     context["mode"] = state.get("mode", "configured")

@@ -540,3 +540,6 @@ export interface RcaPromptSetSelection {
   id: string; name: string; revision_id: string; revision_number: number;
   content_sha256: string; builtin: boolean; source_request_id?: string; captured_at?: string;
 }
+
+export type RcaSkillCategory = "investigation" | "raw_log_correlation";
+export interface RcaSkills { skills: RcaSkill[] }

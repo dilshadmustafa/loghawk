@@ -19,6 +19,16 @@ MAX_CATALOG_BYTES = 16 * 1024
 MAX_CATALOG_SKILLS = 100
 MAX_REFERENCES = 64
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_COLLECTIONS = {
+    "investigation": "loghawk.skills.skillsbuiltin.investigation",
+    "raw_log_correlation": "loghawk.skills.skillsbuiltin.raw_log_correlation",
+}
+
+
+def _collection_root(category):
+    if not isinstance(category, str) or category not in _COLLECTIONS:
+        raise ValueError("Skill category must be investigation or raw_log_correlation.")
+    return files(_COLLECTIONS[category])
 
 
 class _SkillYamlLoader(yaml.SafeLoader):
@@ -74,8 +84,8 @@ def _read(resource, maximum, *, boundary):
     return text, len(raw)
 
 
-def _catalog_names():
-    base = files("loghawk.skills")
+def _catalog_names(category="investigation"):
+    base = _collection_root(category)
     text, _ = _read(base.joinpath("catalog.json"), MAX_CATALOG_BYTES, boundary=base)
     try:
         catalog = json.loads(text)
@@ -91,8 +101,8 @@ def _catalog_names():
     return names
 
 
-def _skill_root(name):
-    base = files("loghawk.skills")
+def _skill_root(name, category="investigation"):
+    base = _collection_root(category)
     root = base.joinpath("packages", _name(name))
     if isinstance(root, Path) and isinstance(base, Path):
         if not root.resolve().is_relative_to(base.resolve()):
@@ -100,8 +110,8 @@ def _skill_root(name):
     return root
 
 
-def _document(name):
-    root = _skill_root(name)
+def _document(name, category="investigation"):
+    root = _skill_root(name, category)
     text, size = _read(root.joinpath("SKILL.md"), MAX_SKILL_BYTES, boundary=root)
     lines = text.splitlines(keepends=True)
     if not lines or lines[0].strip() != "---":
@@ -142,8 +152,8 @@ def _document(name):
     }, size
 
 
-def _capability_sidecar(name):
-    root = _skill_root(name)
+def _capability_sidecar(name, category="investigation"):
+    root = _skill_root(name, category)
     resource = root.joinpath("loghawk.yaml")
     if not resource.is_file():
         return None, 0
@@ -157,33 +167,37 @@ def _capability_sidecar(name):
             "declaration": validate_capability_declaration(declaration)}, size
 
 
-def list_skills() -> list[dict]:
+def list_skills(*, category="investigation") -> list[dict]:
     """Return bounded, validated metadata; do not expose instructions or execute code."""
     result = []
-    for name in _catalog_names():
-        document, _ = _document(name)
-        _capability_sidecar(name)  # Validate metadata without exposing its full content.
+    for name in _catalog_names(category):
+        document, _ = _document(name, category)
+        _capability_sidecar(name, category)  # Validate metadata without exposing its full content.
         result.append({key: document[key] for key in ("name", "description", "version")})
     return result
 
 
-def snapshot_skills(names: list[str]) -> dict:
+def snapshot_skills(names: list[str], *, category="investigation") -> dict:
     """Freeze selected instructions and all bounded direct Markdown references."""
     if not isinstance(names, list):
         raise ValueError("Selected skill names must be a list.")
     selected = list(dict.fromkeys(_name(name) for name in names))
     if len(selected) > MAX_SELECTED_SKILLS:
         raise ValueError("At most three skills can be selected per request.")
+    if not isinstance(category, str) or category not in _COLLECTIONS:
+        raise ValueError("Skill category must be investigation or raw_log_correlation.")
     snapshot = {"format_version": 1, "skills": []}
+    if category != "investigation":
+        snapshot["category"] = category
     if not selected:
         return snapshot
-    available = set(_catalog_names())
+    available = set(_catalog_names(category))
     if any(name not in available for name in selected):
         raise ValueError("Selected skill is not in the bundled catalog.")
     total = 0
     for name in selected:
-        document, size = _document(name)
-        sidecar, sidecar_size = _capability_sidecar(name)
+        document, size = _document(name, category)
+        sidecar, sidecar_size = _capability_sidecar(name, category)
         total += size + sidecar_size
         if sidecar is not None:
             document["capability_contract"] = sidecar["declaration"]
@@ -191,7 +205,7 @@ def snapshot_skills(names: list[str]) -> dict:
                 key: value for key, value in sidecar.items() if key != "declaration"}
         if total > MAX_SNAPSHOT_BYTES:
             raise ValueError("Captured skill content exceeds 64 KiB.")
-        root = _skill_root(name)
+        root = _skill_root(name, category)
         folder = root.joinpath("references")
         references = []
         if folder.is_dir():

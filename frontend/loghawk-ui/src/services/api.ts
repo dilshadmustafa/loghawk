@@ -225,17 +225,20 @@ export const sendRcaMessage = (
   skillNames: string[] = [],
   promptSet?: { id: string; revision_id: string },
   promptSetSourceRequestId?: string,
+  rawlogCorrelationSkillNames: string[] = [],
 ) => request<import("../types/api").RcaAnswer>("/rca/chat", {
   method: "POST", body: JSON.stringify({
     messages, review_arguments: reviewArguments, redact_evidence: redactEvidence,
     investigation_id: investigationId || null, mode, model, reasoning_model: reasoningModel,
     rawlog_correlation_model: rawlogCorrelationModel, skill_names: skillNames,
+    rawlog_correlation_skill_names: rawlogCorrelationSkillNames,
     prompt_set_id: promptSet?.id, prompt_set_revision_id: promptSet?.revision_id,
     prompt_set_source_request_id: promptSetSourceRequestId,
     request_id: requestId,
   }),
 });
-export const getRcaSkills = () => request<{ skills: import("../types/api").RcaSkill[] }>("/rca/skills");
+export const getRcaSkills = (category: import("../types/api").RcaSkillCategory = "investigation") =>
+  request<import("../types/api").RcaSkills>(`/rca/skills?category=${encodeURIComponent(category)}`);
 export const getRcaProfiles = () => request<import("../types/api").RcaProfiles>("/rca/profiles");
 export const getRcaProgress = (requestId: string, signal?: AbortSignal) =>
   request<import("../types/api").RcaLiveProgress>(`/rca/chat/${encodeURIComponent(requestId)}/progress`, { signal });

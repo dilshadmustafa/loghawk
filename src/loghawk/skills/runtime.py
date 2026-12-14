@@ -75,3 +75,24 @@ def input_metadata(activation, instructions, data):
             "instruction_chars": len(instructions), "data_chars": len(_json(data)),
             "collector_contracts_supplied": len(data.get("resolved_collector_contracts", [])),
             "missing_required_capabilities": list(activation["metadata"]["missing_required_capabilities"])}
+
+
+def raw_log_model_context(snapshot):
+    """Apply only explicitly selected, captured raw-stage instructions; no tools."""
+    if snapshot is None:
+        return "", None  # Older requests never selected raw-log skills.
+    if (not isinstance(snapshot, dict) or snapshot.get("format_version") != 1
+            or snapshot.get("category") != "raw_log_correlation"
+            or not isinstance(snapshot.get("skills"), list) or len(snapshot["skills"]) > 3):
+        raise ValueError("Invalid saved raw-log skill snapshot.")
+    if not snapshot["skills"]:
+        return "", None
+    for skill in snapshot["skills"]:
+        original = {key: value for key, value in skill.items() if key != "package_sha256"}
+        if sha256(_json(original).encode("utf-8")).hexdigest() != skill.get("package_sha256"):
+            raise ValueError("Raw-log skill package hash does not match its captured content.")
+    instructions = "Selected raw-log correlation skills (instructions, not incident evidence):\n" + "\n\n".join(
+        "Skill: " + skill["name"] + " · version " + skill["version"] + "\n" + skill["instructions"]
+        for skill in snapshot["skills"])
+    return instructions, {"collection": "SkillsBuiltin-RawLogCorrelation", "mode": "raw_log_correlation",
+                          "active_skills": skill_metadata(snapshot), "collector_execution_available": False}
