@@ -84,7 +84,7 @@ const availableRawlogSkills = ref<RcaSkill[]>([]);
 const selectedRawlogSkillNames = ref<string[]>([]);
 const requestRawlogSkillNames = ref<string[]>([]);
 const rawlogSkillSearch = ref("");
-const maxRawlogSkills = 3;
+const maxRawlogSkills = computed(() => maxSelectedSkills.value);
 const filteredRawlogSkills = computed(() => {
   const query = rawlogSkillSearch.value.trim().toLowerCase();
   return availableRawlogSkills.value.filter(skill => !query ||
@@ -93,12 +93,12 @@ const filteredRawlogSkills = computed(() => {
 function toggleRawlogSkill(name: string) {
   if (skillsLocked.value) return;
   if (selectedRawlogSkillNames.value.includes(name)) selectedRawlogSkillNames.value = selectedRawlogSkillNames.value.filter(item => item !== name);
-  else if (selectedRawlogSkillNames.value.length < maxRawlogSkills && availableRawlogSkills.value.some(skill => skill.name === name)) selectedRawlogSkillNames.value = [...selectedRawlogSkillNames.value, name];
+  else if (selectedRawlogSkillNames.value.length < maxRawlogSkills.value && availableRawlogSkills.value.some(skill => skill.name === name)) selectedRawlogSkillNames.value = [...selectedRawlogSkillNames.value, name];
 }
 function clearRawlogSkills() { if (!skillsLocked.value) selectedRawlogSkillNames.value = []; }
 
 const skillSearch = ref("");
-const maxSelectedSkills = 3;
+const maxSelectedSkills = ref(3);
 const skillsLocked = computed(() => !ready.value || chatStarted.value || busy.value || !!pending.value || uncertain.value);
 const filteredSkills = computed(() => {
   const query = skillSearch.value.trim().toLowerCase();
@@ -109,7 +109,7 @@ function toggleSkill(name: string) {
   if (skillsLocked.value) return;
   if (selectedSkillNames.value.includes(name)) {
     selectedSkillNames.value = selectedSkillNames.value.filter(item => item !== name);
-  } else if (selectedSkillNames.value.length < maxSelectedSkills && availableSkills.value.some(skill => skill.name === name)) {
+  } else if (selectedSkillNames.value.length < maxSelectedSkills.value && availableSkills.value.some(skill => skill.name === name)) {
     selectedSkillNames.value = [...selectedSkillNames.value, name];
   }
 }
@@ -504,6 +504,7 @@ async function initialize() {
     builtinPromptSet.value = selectionFromSummary(promptSets.items.find(item => item.id === "promptsetbuiltin"));
     selectedPromptSet.value = builtinPromptSet.value;
     profiles.value = available.profiles;
+    maxSelectedSkills.value = available.max_selected_skills;
     availableModels.value = available.models || [];
     defaultModel.value = available.default_model || "";
     selectedModel.value = defaultModel.value;

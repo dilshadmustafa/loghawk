@@ -15,6 +15,42 @@ The platform supports private/local deployments on consumer-grade systems with 1
 
 > **Core design principle:** **AI decides and explains; deterministic workflows execute, verify and, when necessary, roll back.**
 
+### Your domain. Your evidence. Your investigation.
+
+**LogHawk is evolving into an adaptable, evidence-driven investigation platform.**
+Prompt Set authoring and upcoming custom Skill authoring will let teams shape how
+AI investigates their data—using their terminology, procedures and specialist
+knowledge.
+
+Beyond IT operations, this approach could support **medical report review,
+financial reconciliation, insurance claims analysis, manufacturing quality
+investigations, supply-chain troubleshooting, compliance reviews and research
+analysis**.
+
+**Bring your domain expertise into the investigation, and review findings with
+supporting evidence, contradictions, missing information and explicit
+uncertainties.**
+
+**Available today:** Prompt Set authoring and selectable packaged Skills.
+**Coming soon:** custom Skill authoring and management through the Web UI.
+
+#### Potential applications
+
+| Field | How LogHawk could be adapted |
+| --- | --- |
+| **Healthcare and medical report review** | Compare extracted medical reports and laboratory results over time, highlight inconsistencies, and organize supporting evidence for qualified clinical review. |
+| **Finance and payment operations** | Investigate transaction anomalies, reconciliation discrepancies and payment failures across records from multiple systems. |
+| **Manufacturing and quality assurance** | Examine equipment events, inspection results and production records to investigate defects and potential failure relationships. |
+| **Insurance claims review** | Assemble claim timelines, compare supporting records, and identify discrepancies or missing documentation for reviewer assessment. |
+| **Supply chain and logistics** | Investigate delivery delays, inventory discrepancies and supplier issues using shipment histories and operational records. |
+| **Compliance and internal audit** | Compare operational evidence against internal policies, document exceptions, and produce findings linked to their supporting records. |
+| **Research and laboratory operations** | Compare experimental records, protocols and observations to investigate inconsistent results and identify evidence gaps. |
+
+These are potential adaptations, requiring suitable data preparation,
+domain-specific Skills, integrations and validation. Healthcare applications
+support qualified professional review; they do not establish a diagnosis or
+treatment recommendation.
+
 ### Project Goals
 
 The long-term goal is to move LogHawk through:
@@ -2433,7 +2469,7 @@ These collectors do not expose events, container termination reasons, resource u
 
 #### Select and track a skill in RCA Chat
 
-1. Below **Model routing**, open **Investigation skills → Choose skills**. Search by name or description and select up to **three skills** using the checklist. Selected skills appear as chips; remove one with its **×** button or use **Clear selection — use General RCA**. No selection is the default. Choose **Prometheus Investigation** only for the matching Kind-demo instrumentation profile. Combined skill instructions and evidence share the model context budget; three selections are not a guarantee that the complete prompt fits.
+1. Below **Model routing**, open **Investigation skills → Choose skills**. Search by name or description and select up to the configured **`LH_SKILLS_MAX_SELECTED`** limit (default **3**) using the checklist. Selected skills appear as chips; remove one with its **×** button or use **Clear selection — use General RCA**. No selection is the default. Choose **Prometheus Investigation** only for the matching Kind-demo instrumentation profile. Combined skill instructions and evidence share the model context budget; staying within the selection limit does not guarantee that the complete prompt fits.
 2. Send the message. All selections stay fixed until **New Chat**, and reconnection restores the complete selected list. Each follow-up creates a fresh RCA request with the same selected skill names and captures their installed versions for that request.
 3. The server freezes the instructions, version, package hash, reference contents and metric contract, then resolves eligible collectors matching the selected skill capabilities. Their exact IDs, versions, execution policies and complete argument schemas are supplied to the investigation model. No `prometheus-discover` call is required or permitted.
 4. The model chooses and requests relevant collectors. Existing validation, permissions, confirmation, review and execution limits still apply. Activation does not execute a collector or consume a collector execution. Missing required capabilities are reported explicitly; no discovery fallback is used.
@@ -2740,7 +2776,8 @@ remediation tasks, rollback tasks or verification collectors.
    The selection freezes that request's evidence and RCA basis; attachments added
    later do not silently change this plan.
 3. Optionally add a title, goals, constraints and follow-up instructions. Choose
-   the **Remediation model**, then start planning.
+   the **Remediation model** and optionally choose **Remediation skills** beside it,
+   then start planning.
 4. Follow **Planning activity** for model calls, task discovery, evidence reads,
    runbook searches, limits and failure details. You can navigate away and reopen
    the saved plan from **List Remediation**.
@@ -2778,6 +2815,66 @@ Redaction is enabled by default and applies to saved planning evidence, instruct
 task descriptions/defaults, proposed values and diagnostics. Redacted values remain
 unresolved; they do not become usable credentials. Disabling redaction for this plan
 cannot restore values already removed from its saved RCA source.
+
+**Optional remediation skills**
+
+In **Create Remediation** or **Refine this plan**, use the searchable
+**Remediation skills** checklist beside the model selector. No skills are selected
+by default. Selected skills appear as removable chips; selection is locked while
+submitting or planning. On smaller screens, the controls stack vertically.
+
+The **SkillsBuiltin-Remediation** collection is stored under
+`src/loghawk/skills/skillsbuiltin/remediation/` and currently contains:
+
+| Skill | Planning guidance |
+| --- | --- |
+| `kind-demo-payment-fault-remediation` | Inspect the exact registered disable/restore task contracts; require evidenced target UID, image, original expiry and scenario; preserve previous state and propose an explicit rollback. |
+| `kind-demo-recovery-verification` | Propose post-change configuration, rollout, per-service traffic and freshness checks using the registered recovery collector. Missing measurements and zero traffic do not establish recovery. |
+
+These skills target the `kind-loghawk` / `loghawk-demo` payment fault simulation.
+The paired tasks are `kind-demo-disable-payment-fault` and
+`kind-demo-restore-payment-fault`; their default `dry_run=true` previews the change.
+Rollback deliberately restores the lab fault only within its original unexpired
+deadline. `kind-demo-application-recovery` is a read-only collector returning
+measurements; it does not decide recovery. None of these tasks or collectors is
+executed by the planning UI. Historical RCA evidence alone cannot establish the
+current fault configuration or supply an unknown post-remediation completion time.
+Keep such inputs unresolved until evidenced.
+
+Each new plan freezes its selected skill instructions, versions and package hashes
+in revision settings. An AI revision captures the explicitly selected installed
+versions again. API revisions that omit `skill_names` inherit the base snapshot;
+`skill_names=[]` explicitly selects none for an AI revision. Saving reviewed JSON
+edits preserves the base revision's captured skills without a model call. Older
+plans without skill settings continue with no additional skills. Review the saved
+names, versions and SHA-256 hashes in **Source & model usage**; model invocation
+metadata records `context_preparation.remediation_skill_context`.
+
+**Configurable skill selection limit**
+
+```ini
+# Maximum selected skills per category for new requests/plans.
+LH_SKILLS_MAX_SELECTED=3
+```
+
+This positive integer applies separately to **Investigation skills**, **Raw-log
+correlation skills** and **Remediation skills**. For example, `5` permits up to five
+in each category, rather than five shared across the categories. API validation,
+skill capture and UI selection counters use the server setting. Saved snapshots
+retain their captured selection limit; changing it does not remove existing saved
+selections. Snapshots created before this setting retain their original limit of 3.
+
+The existing per-skill 24 KiB and combined snapshot 64 KiB limits still apply.
+Selected instructions also consume the relevant model's input budget. Remediation
+planning retains selected instructions during context reduction; if they cannot
+fit with the task schema and minimum source projection, the attempt fails with
+instructions to select fewer skills, shorten instructions or increase
+`LH_LLM_REMEDIATION_CONTEXT_LENGTH`. Extra skills do not increase model turns,
+timeouts or available execution permissions.
+
+Restart the API server after changing `.env` or applying this integration, then
+refresh the Web UI. No database migration or additional package installation is
+required.
 
 **Planner configuration**
 
@@ -3497,7 +3594,7 @@ Restart the API server to load the Prompt Set runtime/API changes. The earlier p
 
 In **AI Investigation > RCA Chat**, **Raw-log correlation skills** appears to the right of **Investigation skills**. The two cards stack on smaller screens. Both use searchable checklists and selected chips. Raw-log skills have their own limit of three, independently of the three investigation skills. Search by name or description, select checkboxes, remove chips with **×**, or choose **Clear selection — use standard prompts**. No raw-log skill is selected by default. Empty selection leaves the existing Prompt Set correlation/correction instructions in use; it does not disable correlation.
 
-The built-in **Raw-log Correlation v1.0** skill belongs to **SkillsBuiltin-RawLogCorrelation**, stored under `src/loghawk/skills/skillsbuiltin/raw_log_correlation/`. Its catalog names `packages/raw-log-correlation/SKILL.md`. The shared loader accepts an explicit category, keeping `investigation` as the default for existing callers. The skills API uses `/api/v1/rca/skills?category=raw_log_correlation` for the separate list. Chat sends `rawlog_correlation_skill_names`, an optional array of up to three cataloged names; missing or empty means none. Skill names from the wrong category are rejected. Skills are instruction-only and grant no execution capability.
+The built-in **Raw-log Correlation v1.0** skill belongs to **SkillsBuiltin-RawLogCorrelation**, stored under `src/loghawk/skills/skillsbuiltin/raw_log_correlation/`. Its catalog names `packages/raw-log-correlation/SKILL.md`. The shared loader accepts an explicit category, keeping `investigation` as the default for existing callers. The skills API uses `/api/v1/rca/skills?category=raw_log_correlation` for the separate list. Chat sends `rawlog_correlation_skill_names`, an optional array of cataloged names bounded by `LH_SKILLS_MAX_SELECTED` (default 3); missing or empty means none. Skill names from the wrong category are rejected. Skills are instruction-only and grant no execution capability.
 
 Choices lock after the first message. **New Chat** clears both skill selections. Active-request restoration in the same browser tab restores the saved raw-log selection, including names that no longer appear in the installed catalog. Each new request snapshots its explicitly selected skill instructions, versions and hashes. Follow-up requests retain the chosen names and capture the installed versions for that new request, as investigation skills do. Within a request, raw-log correlation and any bounded correction use its captured copies. Older requests without a raw-log skill snapshot retain their existing behavior. Selecting the skill does not create raw evidence or add model calls when eligible saved raw records are unavailable.
 

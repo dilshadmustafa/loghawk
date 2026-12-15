@@ -10,13 +10,12 @@ from loghawk.builtin_tasks.contracts import validate_arguments
 CURRENT_STATUS_SCHEMA = {
     "type": "object", "properties": {
         "status": {"type": "string", "enum": ["ONGOING", "RECOVERY_OBSERVED", "UNKNOWN"]},
-        "as_of": {"type": "string", "maxLength": 80},
         "references": {"type": "array", "maxItems": 10,
                        "items": {"type": "string", "minLength": 2, "maxLength": 200}},
         "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
         "limitations": {"type": "array", "maxItems": 8,
                         "items": {"type": "string", "minLength": 1, "maxLength": 500}},
-    }, "required": ["status", "as_of", "references", "reason", "limitations"],
+    }, "required": ["status", "references", "reason", "limitations"],
     "additionalProperties": False,
 }
 
@@ -503,28 +502,26 @@ def observation_context(snapshot, execution, aliases, messages, reviewed_at):
             "reviewed_at": upper.isoformat(timespec="microseconds"),
             "candidate_observations": [{"reference": label, "latest_observation_at": point}
                                        for label, point in sorted(candidates.items())],
-            "notice": "Candidates establish supplied timestamps, not application impact. Inspect outcomes and traffic. Use UNKNOWN if inconclusive; as_of must equal the latest observation among cited candidates. Not continuous monitoring."}
+            "notice": "Candidates establish supplied timestamps, not application impact. Inspect outcomes and traffic. Use UNKNOWN if inconclusive. Return status, references, reason and limitations; do not return as_of. LogHawk derives the displayed time from the latest cited application observation. Not continuous monitoring."}
 
 
 def validate_status(value, aliases, references, observations):
-    result = validate_arguments(CURRENT_STATUS_SCHEMA, value)
+    # Older saved prompts may still ask the model to copy as_of. Its value is
+    # not authoritative; preserve the submitted object in the separate audit.
+    payload = {key: item for key, item in value.items() if key != "as_of"} if isinstance(value, dict) else value
+    result = validate_arguments(CURRENT_STATUS_SCHEMA, payload)
     supplied = {label: ref for ref, label in aliases.items() if ref in references}
     labels = list(dict.fromkeys(result["references"]))
     if any(label not in supplied for label in labels):
         raise ValueError("Current status cites evidence not supplied in this attempt.")
-    if result["status"] == "UNKNOWN":
-        if result["as_of"]:
-            raise ValueError("UNKNOWN current status must leave as_of empty; explain dated observations in reason.")
-    else:
+    result["as_of"] = ""
+    if result["status"] != "UNKNOWN":
         candidates = {item["reference"]: _instant(item["latest_observation_at"])
                       for item in observations.get("candidate_observations", [])}
-        if not labels or any(label not in candidates for label in labels):
+        if not labels or any(candidates.get(label) is None for label in labels):
             raise ValueError("An ongoing/recovery claim needs recent supplied application-outcome candidates, not configuration, readiness or historical evidence alone.")
-        point = _instant(result["as_of"])
         latest = max(candidates[label] for label in labels)
-        if point is None or point != latest:
-            raise ValueError("Current status as_of must equal the latest supplied observation among its cited candidates, with an explicit timezone.")
-        result["as_of"] = point.isoformat(timespec="microseconds")
+        result["as_of"] = latest.isoformat(timespec="microseconds")
     result["references"] = [supplied[label] for label in labels]
     return result
 

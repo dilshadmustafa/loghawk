@@ -23,9 +23,10 @@ request processing with sufficient traffic/coverage for the affected services;
 zero traffic, an empty result or success in an unrelated service is not recovery.
 Configuration, expiration, pod readiness, scrape success and incident metadata
 alone are insufficient. No current check requested/performed or inconclusive
-outcomes means UNKNOWN, with as_of="" and a specific reason/gap.
-For ONGOING/RECOVERY_OBSERVED, cite only relevant candidate_observations references
-and copy as_of exactly from the latest_observation_at among those cited candidates.
+outcomes means UNKNOWN, with a specific reason/gap.
+For ONGOING/RECOVERY_OBSERVED, cite only relevant candidate_observations references.
+Return status, references, reason and limitations; do not return as_of. LogHawk
+supplies the observation time from the latest eligible cited application observation.
 The recency boundary is fixed at five minutes before request capture; observations
 after it are still dated as-of, never proof the issue continues through review or
 execution time. Historical older events cannot establish current impact. Mention

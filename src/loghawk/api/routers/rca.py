@@ -5,14 +5,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, StrictBool
 from loghawk.api.routers.auth import require_webui_user
 from loghawk.skills import list_skills
+from loghawk.skills.loader import MAX_SELECTED_SKILLS
 from loghawk.api.services import assistant_chat_service, collector_tool_service, collector_tool_store, rca_profiles
 
 router = APIRouter(dependencies=[Depends(require_webui_user)])
 
 class ChatRequest(BaseModel):
     messages: list[dict[str, str]] = Field(min_length=1)
-    skill_names: list[str] = Field(default_factory=list, max_length=3)
-    rawlog_correlation_skill_names: list[str] = Field(default_factory=list, max_length=3)
+    skill_names: list[str] = Field(default_factory=list, max_length=MAX_SELECTED_SKILLS)
+    rawlog_correlation_skill_names: list[str] = Field(default_factory=list, max_length=MAX_SELECTED_SKILLS)
     prompt_set_id: str | None = Field(default=None, pattern=r"^(?:promptsetbuiltin|PromptSetBuiltin|[0-9a-f]{32})$")
     prompt_set_revision_id: str | None = Field(default=None, pattern=r"^(?:builtin-[0-9a-f]{64}|[0-9a-f]{32})$")
     prompt_set_source_request_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")

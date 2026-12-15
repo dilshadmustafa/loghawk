@@ -210,6 +210,10 @@ def _tool_calling_positive_int(name: str, default: int) -> int:
     return value
 
 
+# Maximum selected skills per category for new requests; saved snapshots retain their limit.
+LH_SKILLS_MAX_SELECTED = _tool_calling_positive_int("LH_SKILLS_MAX_SELECTED", 3)
+
+
 # UTF-8 prompt text authoring limits; distinct from model token budgets.
 LH_PROMPTSET_MAX_PROMPT_BYTES = _tool_calling_positive_int("LH_PROMPTSET_MAX_PROMPT_BYTES", 65536)
 LH_PROMPTSET_MAX_COLLECTION_BYTES = _tool_calling_positive_int("LH_PROMPTSET_MAX_COLLECTION_BYTES", 524288)

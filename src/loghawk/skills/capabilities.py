@@ -79,12 +79,20 @@ def validate_capability_declaration(value):
     return result
 
 
+def snapshot_selection_valid(snapshot):
+    """Read the captured selection limit, preserving older three-skill snapshots."""
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("skills"), list):
+        return False
+    limit = snapshot.get("max_selected_skills", 3)
+    return type(limit) is int and limit >= 1 and len(snapshot["skills"]) <= limit
+
+
 def resolve_capabilities(skill_snapshot, eligible_collectors):
     """Project all eligible matches without executing, auto-selecting or granting access."""
     if (not isinstance(skill_snapshot, dict) or type(skill_snapshot.get("format_version")) is not int
             or skill_snapshot["format_version"] != 1
             or not isinstance(skill_snapshot.get("skills"), list)
-            or len(skill_snapshot["skills"]) > 3):
+            or not snapshot_selection_valid(skill_snapshot)):
         raise ValueError("Expected a bounded skill snapshot with format_version=1.")
     if not isinstance(eligible_collectors, dict):
         raise ValueError("Expected the server's eligible collector catalog.")

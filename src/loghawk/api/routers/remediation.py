@@ -10,6 +10,7 @@ from loghawk.api.routers.auth import require_authenticated_user
 from loghawk.api.services import remediation_context as context
 from loghawk.api.services import remediation_service as service
 from loghawk.api.services import remediation_store as store
+from loghawk.skills.loader import MAX_SELECTED_SKILLS
 
 
 router = APIRouter()
@@ -28,6 +29,7 @@ class CreatePlan(BaseModel):
     instructions: str = Field(default="", max_length=12000)
     model: ModelName | None = None
     redact_evidence: bool = True
+    skill_names: list[ModelName] = Field(default_factory=list, max_length=MAX_SELECTED_SKILLS)
 
 
 class RevisePlan(BaseModel):
@@ -37,6 +39,7 @@ class RevisePlan(BaseModel):
     instructions: str = Field(default="", max_length=12000)
     model: ModelName | None = None
     edited_plan: dict[str, Any] | None = None
+    skill_names: list[ModelName] | None = Field(default=None, max_length=MAX_SELECTED_SKILLS)
 
 
 def call(function, *args, **kwargs):

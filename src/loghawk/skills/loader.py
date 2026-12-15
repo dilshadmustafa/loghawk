@@ -8,9 +8,11 @@ import re
 
 import yaml
 
+from loghawk import config
+
 from .capabilities import validate_capability_declaration
 
-MAX_SELECTED_SKILLS = 3
+MAX_SELECTED_SKILLS = config.LH_SKILLS_MAX_SELECTED
 MAX_SKILL_BYTES = 24 * 1024
 MAX_REFERENCE_BYTES = 16 * 1024
 MAX_CAPABILITY_BYTES = 8 * 1024
@@ -22,12 +24,13 @@ _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _COLLECTIONS = {
     "investigation": "loghawk.skills.skillsbuiltin.investigation",
     "raw_log_correlation": "loghawk.skills.skillsbuiltin.raw_log_correlation",
+    "remediation": "loghawk.skills.skillsbuiltin.remediation",
 }
 
 
 def _collection_root(category):
     if not isinstance(category, str) or category not in _COLLECTIONS:
-        raise ValueError("Skill category must be investigation or raw_log_correlation.")
+        raise ValueError("Skill category must be investigation, raw_log_correlation or remediation.")
     return files(_COLLECTIONS[category])
 
 
@@ -183,10 +186,10 @@ def snapshot_skills(names: list[str], *, category="investigation") -> dict:
         raise ValueError("Selected skill names must be a list.")
     selected = list(dict.fromkeys(_name(name) for name in names))
     if len(selected) > MAX_SELECTED_SKILLS:
-        raise ValueError("At most three skills can be selected per request.")
+        raise ValueError(f"At most {MAX_SELECTED_SKILLS} skills can be selected per category.")
     if not isinstance(category, str) or category not in _COLLECTIONS:
-        raise ValueError("Skill category must be investigation or raw_log_correlation.")
-    snapshot = {"format_version": 1, "skills": []}
+        raise ValueError("Skill category must be investigation, raw_log_correlation or remediation.")
+    snapshot = {"format_version": 1, "max_selected_skills": MAX_SELECTED_SKILLS, "skills": []}
     if category != "investigation":
         snapshot["category"] = category
     if not selected:

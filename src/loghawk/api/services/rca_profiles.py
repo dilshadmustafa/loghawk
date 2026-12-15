@@ -139,5 +139,6 @@ def available_profiles() -> dict:
             "limited_by_configuration": resolved["limits"] != preset_limits,
         })
     return {"default_mode": DEFAULT_MODE, "profiles": profiles,
+            "max_selected_skills": config.LH_SKILLS_MAX_SELECTED,
             **available_models(), **available_reasoning_models(),
             **available_rawlog_correlation_models()}

@@ -268,6 +268,166 @@
       "execution_policy": "ai-assisted",
       "approved": true,
       "enabled": true
+    },
+    {
+      "name": "kind-demo-disable-payment-fault",
+      "version": "1",
+      "display_name": "Disable Kind demo payment fault",
+      "description": "Scoped lab remediation for context kind-loghawk, namespace loghawk-demo, deployment payment-service, container app. Change only DEMO_PERSISTENT_FAULT_MODE from error to normal, preserving the original expiry and scenario. Requires current target/configuration evidence, expected UID/image and a future original deadline. Defaults to dry-run; checks ownership and atomic concurrency, records before-state, waits at most 30 seconds for rollout, and reports partial changes. Does not verify application recovery. Pair with kind-demo-restore-payment-fault using captured original values. Manual execution only; a remediation plan is not approval.",
+      "arguments_schema": {
+        "type": "object",
+        "properties": {
+          "expected_deployment_uid": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "description": "Exact current/captured payment deployment UID; do not invent or substitute an ID."
+          },
+          "expected_image": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Exact current/captured app image. This task never changes the image."
+          },
+          "expected_fault_until_utc": {
+            "type": "string",
+            "minLength": 20,
+            "maxLength": 40,
+            "description": "Exact original DEMO_PERSISTENT_FAULT_UNTIL_UTC literal with explicit timezone. Must still be in the future; never renew or extend it."
+          },
+          "expected_fault_scenario": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "description": "Exact original DEMO_PERSISTENT_FAULT_SCENARIO literal from deployment evidence or the captured before-state."
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": true,
+            "description": "True validates and previews only. False requests the reviewed mode change; planning itself executes nothing."
+          },
+          "rollout_timeout_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30,
+            "default": 30,
+            "description": "Bounded deployment rollout wait. A timeout after patch does not undo the change or establish recovery."
+          }
+        },
+        "required": [
+          "expected_deployment_uid",
+          "expected_image",
+          "expected_fault_until_utc",
+          "expected_fault_scenario"
+        ],
+        "additionalProperties": false
+      },
+      "task_kind": "remediation",
+      "artifact_type": "python",
+      "source_file": "remediation_tasks/kind_demo_payment_fault.py",
+      "execution_policy": "manual",
+      "approved": true,
+      "enabled": true
+    },
+    {
+      "name": "kind-demo-restore-payment-fault",
+      "version": "1",
+      "display_name": "Restore Kind demo payment fault",
+      "description": "Scoped lab rollback for context kind-loghawk, namespace loghawk-demo, deployment payment-service, container app. Intentionally reintroduces the simulated failure by changing only DEMO_PERSISTENT_FAULT_MODE from normal to error. Requires the captured original UID, image, expiry and scenario; refuses expired or changed deadlines and never extends fault duration. Defaults to dry-run; checks ownership and atomic concurrency, records before-state, waits at most 30 seconds for rollout, and reports partial changes. Does not establish application health. Manual execution only; restoring the lab fault requires explicit operator authorization.",
+      "arguments_schema": {
+        "type": "object",
+        "properties": {
+          "expected_deployment_uid": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "description": "Exact current/captured payment deployment UID; do not invent or substitute an ID."
+          },
+          "expected_image": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Exact current/captured app image. This task never changes the image."
+          },
+          "expected_fault_until_utc": {
+            "type": "string",
+            "minLength": 20,
+            "maxLength": 40,
+            "description": "Exact original DEMO_PERSISTENT_FAULT_UNTIL_UTC literal with explicit timezone. Must still be in the future; never renew or extend it."
+          },
+          "expected_fault_scenario": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "description": "Exact original DEMO_PERSISTENT_FAULT_SCENARIO literal from deployment evidence or the captured before-state."
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": true,
+            "description": "True validates and previews only. False requests the reviewed mode change; planning itself executes nothing."
+          },
+          "rollout_timeout_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30,
+            "default": 30,
+            "description": "Bounded deployment rollout wait. A timeout after patch does not undo the change or establish recovery."
+          }
+        },
+        "required": [
+          "expected_deployment_uid",
+          "expected_image",
+          "expected_fault_until_utc",
+          "expected_fault_scenario"
+        ],
+        "additionalProperties": false
+      },
+      "task_kind": "rollback",
+      "artifact_type": "python",
+      "source_file": "rollback_tasks/kind_demo_payment_fault.py",
+      "execution_policy": "manual",
+      "approved": true,
+      "enabled": true
+    },
+    {
+      "name": "kind-demo-application-recovery",
+      "version": "1",
+      "display_name": "Kind demo application recovery evidence",
+      "description": "Read-only verification for context kind-loghawk, namespace loghawk-demo and the expected payment-service deployment UID. Reports explicit persistent fault settings, rollout state, and scoped demo_requests_total increases and sample freshness for order-service, payment-service and inventory-service. Fixed queries only. increase values are extrapolated count estimates. Missing/invalid series remain unavailable, not zero. For post-remediation verification copy the successful remediation task completed_at into not_before_utc; the full lookback must follow it. Does not wait for a window or decide recovery. The reviewed plan specifies traffic, freshness and acceptable error predicates. Deployment readiness alone does not establish request success.",
+      "task_kind": "collector",
+      "artifact_type": "python",
+      "source_file": "collector_tasks/kind_demo_application_recovery.py",
+      "execution_policy": "ai-assisted",
+      "approved": true,
+      "enabled": true,
+      "arguments_schema": {
+        "type": "object",
+        "properties": {
+          "expected_deployment_uid": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "description": "Exact payment-service deployment UID from current/captured evidence; collection stops if target identity differs."
+          },
+          "not_before_utc": {
+            "type": "string",
+            "maxLength": 40,
+            "default": "",
+            "description": "For post-remediation verification copy the successful remediation task completed_at with its explicit timezone. Empty means post-change timing is unverified. Never invent a future or historical cutoff."
+          },
+          "window_seconds": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 900,
+            "default": 300,
+            "description": "Lookback for fixed request-counter increase query. The entire window must follow not_before_utc for post-change-only evidence; this collector does not wait."
+          }
+        },
+        "required": [
+          "expected_deployment_uid"
+        ],
+        "additionalProperties": false
+      }
     }
   ]
 }

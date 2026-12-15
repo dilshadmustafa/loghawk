@@ -92,13 +92,10 @@ def validate_response(value, draft, aliases, references, *, status_version=0, ob
             "status_source": "model",
         }
         try:
-            candidate = validate_arguments(
-                current_status.CURRENT_STATUS_SCHEMA, status_value)
-            if candidate["status"] == "UNKNOWN" and candidate["as_of"]:
-                candidate["as_of"] = ""
-                warnings.append("Cleared as_of for UNKNOWN current status.")
             result["current_status"] = current_status.validate_status(
-                candidate, aliases, references, observations or {})
+                status_value, aliases, references, observations or {})
+            if isinstance(status_value, dict) and "as_of" in status_value:
+                warnings.append("Ignored legacy model-supplied as_of; LogHawk derives observation time from cited evidence.")
         except ValueError as exc:
             diagnostics.update(validation_error=str(exc), fallback_applied=True,
                                status_source="server_fallback")
@@ -107,6 +104,9 @@ def validate_response(value, draft, aliases, references, *, status_version=0, ob
                 "the separately validated assessment was retained.")
             warnings.append(
                 "Invalid current-status response replaced with UNKNOWN.")
+        diagnostics["as_of_source"] = (
+            "latest_cited_application_observation"
+            if result["current_status"]["status"] != "UNKNOWN" else "none_for_unknown")
         diagnostics["accepted_current_status"] = result["current_status"]
         diagnostics["normalization_warnings"] = warnings
         result["current_status_validation"] = diagnostics

@@ -5,7 +5,7 @@ from hashlib import sha256
 import json
 
 from .loader import snapshot_skills
-from .capabilities import resolve_capabilities
+from .capabilities import resolve_capabilities, snapshot_selection_valid
 
 
 def _json(value):
@@ -83,7 +83,7 @@ def raw_log_model_context(snapshot):
         return "", None  # Older requests never selected raw-log skills.
     if (not isinstance(snapshot, dict) or snapshot.get("format_version") != 1
             or snapshot.get("category") != "raw_log_correlation"
-            or not isinstance(snapshot.get("skills"), list) or len(snapshot["skills"]) > 3):
+            or not snapshot_selection_valid(snapshot)):
         raise ValueError("Invalid saved raw-log skill snapshot.")
     if not snapshot["skills"]:
         return "", None
@@ -96,3 +96,31 @@ def raw_log_model_context(snapshot):
         for skill in snapshot["skills"])
     return instructions, {"collection": "SkillsBuiltin-RawLogCorrelation", "mode": "raw_log_correlation",
                           "active_skills": skill_metadata(snapshot), "collector_execution_available": False}
+
+
+def remediation_model_context(snapshot):
+    """Prepare explicitly selected frozen planning instructions; execute nothing."""
+    if snapshot is None:
+        return "", None
+    if (not isinstance(snapshot, dict) or snapshot.get("format_version") != 1
+            or snapshot.get("category") != "remediation"
+            or not snapshot_selection_valid(snapshot)):
+        raise ValueError("Invalid saved remediation skill snapshot.")
+    blocks = []
+    for skill in snapshot["skills"]:
+        if not isinstance(skill, dict):
+            raise ValueError("Invalid saved remediation skill package.")
+        original = {key: value for key, value in skill.items() if key != "package_sha256"}
+        if sha256(_json(original).encode("utf-8")).hexdigest() != skill.get("package_sha256"):
+            raise ValueError("Remediation skill package hash does not match its captured content.")
+        blocks.append("Skill: " + skill["name"] + " · version " + skill["version"]
+                      + "\n" + skill["instructions"])
+        for reference in skill.get("references", []):
+            blocks.append("Supporting instructions: " + skill["name"] + "/"
+                          + reference["path"] + "\n" + reference["content"])
+    if not blocks:
+        return "", None
+    return ("Selected remediation skills (instructions, not incident evidence):\n"
+            + "\n\n".join(blocks),
+            {"collection": "SkillsBuiltin-Remediation", "mode": "remediation_planning",
+             "active_skills": skill_metadata(snapshot), "task_execution_available": False})

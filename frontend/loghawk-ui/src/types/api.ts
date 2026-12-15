@@ -186,6 +186,7 @@ export interface RcaProfile {
   limited_by_configuration: boolean;
 }
 export interface RcaProfiles {
+  max_selected_skills: number;
   default_mode: RcaMode;
   profiles: RcaProfile[];
   models: string[];
@@ -446,6 +447,7 @@ export interface IncidentEvidenceSource extends InvestigationSource {
 export type RemediationStatus = "QUEUED" | "PLANNING" | "READY_FOR_REVIEW" | "NEEDS_INPUT" | "FAILED" | "INTERRUPTED";
 export interface RemediationProfiles {
   models: string[]; default_model: string; limits: Record<string, number>;
+  available_skills: RcaSkill[]; max_selected_skills: number;
 }
 export interface RemediationSource {
   request_id: string; status: string; created_at: string; has_assessment: boolean;
@@ -478,7 +480,12 @@ export interface RemediationEvent {
 export interface RemediationRevision {
   id: string; number: number; status: RemediationStatus; created_at: string; started_at: string | null;
   completed_at: string | null; heartbeat_at: string | null; stop_reason: string | null; instructions: string;
-  settings: { model: string; limits: Record<string, number>; redact_evidence: boolean; [key: string]: unknown };
+  settings: {
+    model: string; limits: Record<string, number>; redact_evidence: boolean;
+    skill_names?: string[];
+    skills?: { name: string; version: string; package_sha256: string }[];
+    [key: string]: unknown;
+  };
   source_snapshot?: Record<string, unknown>; model_plan: RemediationPlan | null; plan: RemediationPlan | null;
 }
 export interface RemediationDetail {

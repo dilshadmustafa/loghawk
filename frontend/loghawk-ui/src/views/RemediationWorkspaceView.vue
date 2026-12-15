@@ -4,6 +4,7 @@ import { useRoute, useRouter } from "vue-router";
 import { ApiError, createRemediation, getRemediation, getRemediationProfiles, getRemediationProgress, getRemediationSources, listInvestigations, reviseRemediation } from "../services/api";
 import RemediationStepCard from "../components/RemediationStepCard.vue";
 import RemediationLiveProgress from "../components/RemediationLiveProgress.vue";
+import RemediationSkillPicker from "../components/RemediationSkillPicker.vue";
 import type { Investigation, RemediationDetail, RemediationPlan, RemediationProfiles, RemediationSource } from "../types/api";
 
 const route = useRoute(), router = useRouter();
@@ -20,6 +21,9 @@ const investigationsBusy = ref(false), investigationError = ref(""), investigati
 const sources = ref<RemediationSource[]>([]), sourcesBusy = ref(false), sourcesError = ref("");
 const sourcesNext = ref<number | null>(null), sourceRequestId = ref(""), explanationAttemptId = ref("");
 const title = ref(""), instructions = ref(""), model = ref(""), redactEvidence = ref(true);
+const selectedSkillNames = ref<string[]>([]);
+const savedSkillNames = computed(() => detail.value?.revision.settings.skill_names || []);
+const skillSelectionChanged = computed(() => JSON.stringify(selectedSkillNames.value) !== JSON.stringify(savedSkillNames.value));
 const followup = ref(""), draftPlan = ref<RemediationPlan | null>(null), editingStep = ref(-1), stepJson = ref(""), editError = ref("");
 type CreateBody = Parameters<typeof createRemediation>[0];
 type RevisionBody = Parameters<typeof reviseRemediation>[1];
@@ -43,6 +47,7 @@ const createLocked = computed(() => saving.value || !!pendingCreate.value);
 const canStart = computed(() => !!profiles.value && !!selectedInvestigation.value && !!sourceRequestId.value && !!model.value && (!!activeSource.value?.has_assessment || !!explanationAttemptId.value));
 const statusLabel = (value: string) => ({ QUEUED: "Queued", PLANNING: "Planning", READY_FOR_REVIEW: "Ready for review", NEEDS_INPUT: "Needs input", FAILED: "Failed", INTERRUPTED: "Interrupted" } as Record<string, string>)[value] || value;
 const date = (value: string) => new Date(value).toLocaleString();
+const skillLabel = (name: string) => name.split("-").map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
 const pretty = (value: unknown) => JSON.stringify(value, null, 2);
 const message = (e: unknown) => e instanceof Error ? e.message : String(e);
 const newSubmissionId = () => crypto.randomUUID().replaceAll("-", "");
@@ -90,14 +95,15 @@ async function poll(current: number) {
   } finally { window.clearTimeout(timeout); }
 }
 async function loadPage(preserveEdits = false) {
-  const selectedRevision = preserveEdits && (draftPlan.value || followup.value || pendingRevision.value)
+  const preserveSkillSelection = preserveEdits && (skillSelectionChanged.value || !!pendingCreate.value || !!pendingRevision.value);
+  const selectedRevision = preserveEdits && (draftPlan.value || followup.value || pendingRevision.value || skillSelectionChanged.value)
     ? pendingRevision.value?.base_revision_id || loadedRevisionId.value || revisionId.value : revisionId.value;
   const current = ++generation; stopPolling(); loadController?.abort();
   loadController = new AbortController(); const signal = loadController.signal;
   loading.value = true; connectionMessage.value = "";
   if (!preserveEdits || (!pendingCreate.value && !pendingRevision.value)) error.value = "";
   detail.value = null;
-  if (!preserveEdits) { draftPlan.value = null; editingStep.value = -1; pendingCreate.value = null; pendingRevision.value = null; followup.value = ""; loadedRevisionId.value = ""; }
+  if (!preserveEdits) { selectedSkillNames.value = []; draftPlan.value = null; editingStep.value = -1; pendingCreate.value = null; pendingRevision.value = null; followup.value = ""; loadedRevisionId.value = ""; }
   try {
     const results = await Promise.allSettled([getRemediationProfiles(signal), planId.value ? getRemediation(planId.value, selectedRevision, signal) : Promise.resolve(null)]);
     if (!isCurrent(current)) return;
@@ -109,7 +115,11 @@ async function loadPage(preserveEdits = false) {
     else { profiles.value = null; error.value = `Model settings could not be loaded: ${message(profileResult.reason)}`; }
     const planResult = results[1];
     if (planResult.status === "rejected") throw planResult.reason;
-    if (planResult.value) { applyProgress(planResult.value); if (active.value) schedulePoll(current); }
+    if (planResult.value) {
+      applyProgress(planResult.value);
+      if (!preserveSkillSelection) selectedSkillNames.value = [...savedSkillNames.value];
+      if (active.value) schedulePoll(current);
+    }
     else { void loadInvestigations(0); }
   } catch (e) { if (isCurrent(current)) error.value = message(e); }
   finally { if (isCurrent(current)) loading.value = false; }
@@ -148,7 +158,7 @@ function chooseSource() {
 async function startPlanning() {
   if (saving.value || (!pendingCreate.value && !canStart.value)) return;
   pendingCreate.value ??= { submission_id: newSubmissionId(), investigation_id: selectedInvestigation.value!.id, source_request_id: sourceRequestId.value,
-    explanation_attempt_id: explanationAttemptId.value || null, title: title.value.trim(), instructions: instructions.value.trim(), model: model.value, redact_evidence: redactEvidence.value };
+    explanation_attempt_id: explanationAttemptId.value || null, title: title.value.trim(), instructions: instructions.value.trim(), model: model.value, redact_evidence: redactEvidence.value, skill_names: [...selectedSkillNames.value] };
   saving.value = true; error.value = ""; const current = generation;
   try {
     const result = await createRemediation(pendingCreate.value);
@@ -161,7 +171,10 @@ async function startPlanning() {
   } finally { if (!disposed) saving.value = false; }
 }
 function ensureDraft() {
-  if (!draftPlan.value && detail.value?.revision.model_plan) draftPlan.value = JSON.parse(JSON.stringify(detail.value.revision.model_plan)) as RemediationPlan;
+  if (!draftPlan.value && detail.value?.revision.model_plan) {
+    draftPlan.value = JSON.parse(JSON.stringify(detail.value.revision.model_plan)) as RemediationPlan;
+    selectedSkillNames.value = [...savedSkillNames.value];
+  }
   return draftPlan.value;
 }
 function editStep(index: number) {
@@ -187,10 +200,10 @@ function excludeStep(index: number) {
 function discardDraft() { draftPlan.value = null; editingStep.value = -1; editError.value = ""; }
 async function saveRevision(edited = false) {
   if (!detail.value || saving.value || (!pendingRevision.value && !canEdit.value)) return;
-  if (!pendingRevision.value && !edited && !followup.value.trim()) return;
+  if (!pendingRevision.value && !edited && !followup.value.trim() && !skillSelectionChanged.value) return;
   pendingRevision.value ??= { submission_id: newSubmissionId(), base_revision_id: detail.value.revision.id,
-    instructions: followup.value.trim() || "Reviewed plan edits", model: model.value,
-    ...(edited && draftPlan.value ? { edited_plan: draftPlan.value } : {}) };
+    instructions: followup.value.trim() || (edited ? "Reviewed plan edits" : "Replan using the selected remediation skills."), model: model.value,
+    ...(edited && draftPlan.value ? { edited_plan: draftPlan.value } : { skill_names: [...selectedSkillNames.value] }) };
   saving.value = true; error.value = ""; const current = generation;
   try {
     const result = await reviseRemediation(detail.value.id, pendingRevision.value);
@@ -235,7 +248,10 @@ onBeforeUnmount(() => { disposed = true; ++generation; ++searchGeneration; ++sou
         </div>
         <label class="field">Plan title <span class="optional">Optional</span><input v-model="title" maxlength="200" placeholder="For example, restore reliable payment processing" /></label>
         <label class="field">Objective and operational constraints <span class="optional">Optional</span><textarea v-model="instructions" rows="4" maxlength="12000" placeholder="Describe the desired outcome, permitted targets, maintenance window or changes to avoid…"></textarea></label>
-        <div class="model-row"><label class="field">Remediation model<select v-model="model"><option v-for="option in profiles?.models || []" :key="option" :value="option">{{ option }}</option></select></label><p class="muted">Finds suitable tasks and proposes actions, rollback steps and recovery checks.</p></div>
+        <div class="planning-controls">
+          <div class="model-control"><label class="field">Remediation model<select v-model="model"><option v-for="option in profiles?.models || []" :key="option" :value="option">{{ option }}</option></select></label><p class="muted">Finds suitable tasks and proposes actions, rollback steps and recovery checks.</p></div>
+          <RemediationSkillPicker v-model="selectedSkillNames" :skills="profiles?.available_skills || []" :maximum="profiles?.max_selected_skills || 3" :disabled="createLocked || !profiles" />
+        </div>
         <label class="checkbox"><input v-model="redactEvidence" type="checkbox" /> Redact sensitive values in saved records and AI input</label><p class="muted source-help">When enabled, sensitive values in planning evidence, arguments and diagnostics are masked before saving or sharing with the model.</p>
       </fieldset>
       <div class="actions"><button class="btn primary" type="submit" :disabled="saving || (!pendingCreate && !canStart)">{{ saving ? "Starting planning…" : pendingCreate ? "Retry submission" : "Start planning" }}</button><span class="muted">Creates a plan for review.</span></div>
@@ -256,16 +272,23 @@ onBeforeUnmount(() => { disposed = true; ++generation; ++searchGeneration; ++sou
         </template>
         <section v-else-if="!active" class="card"><h2>No validated plan saved</h2><p>{{ detail.revision.stop_reason || 'Review planning activity for details, then refine this plan.' }}</p><button class="btn" @click="tab = 'activity'">View activity</button></section>
         <section v-else class="card"><h2>Building your plan</h2><p class="muted">Proposed actions will appear here when the planning attempt finishes. You can leave this page and return through List Remediation.</p></section>
-        <section v-if="detail.can_modify && !active && latestRevision?.id === detail.revision.id" class="card refine"><h2>Refine this plan</h2><label class="field">Instructions for the next revision<textarea v-model="followup" :disabled="saving || !!pendingRevision" rows="3" maxlength="12000" placeholder="Explain what should change, or provide missing information…"></textarea></label><label class="field refinement-model">Remediation model<select v-model="model" :disabled="saving || !!pendingRevision"><option v-for="option in profiles?.models || []" :key="option" :value="option">{{ option }}</option></select></label><div class="actions"><button class="btn primary" :disabled="saving || (!pendingRevision && (!followup.trim() || !!draftPlan || !profiles))" @click="saveRevision()">{{ saving ? 'Saving revision…' : pendingRevision ? 'Retry submission' : 'Create revised plan' }}</button><span class="muted">Uses the same saved RCA basis.</span></div></section>
+        <section v-if="detail.can_modify && !active && latestRevision?.id === detail.revision.id" class="card refine"><h2>Refine this plan</h2><label class="field">Instructions for the next revision<textarea v-model="followup" :disabled="saving || !!pendingRevision" rows="3" maxlength="12000" placeholder="Explain what should change, or provide missing information…"></textarea></label><div class="planning-controls">
+          <label class="field model-control">Remediation model<select v-model="model" :disabled="saving || !!pendingRevision"><option v-for="option in profiles?.models || []" :key="option" :value="option">{{ option }}</option></select></label>
+          <RemediationSkillPicker v-model="selectedSkillNames" :skills="profiles?.available_skills || []" :maximum="profiles?.max_selected_skills || 3" :disabled="!canEdit || !!draftPlan || !profiles" />
+        </div><p v-if="draftPlan" class="muted source-help">Reviewed JSON edits retain the base revision’s captured skills. Create an AI revision to change skills.</p><div class="actions"><button class="btn primary" :disabled="saving || (!pendingRevision && ((!followup.trim() && !skillSelectionChanged) || !!draftPlan || !profiles))" @click="saveRevision()">{{ saving ? 'Saving revision…' : pendingRevision ? 'Retry submission' : 'Create revised plan' }}</button><span class="muted">Uses the same saved RCA basis.</span></div></section>
         <p v-if="latestRevision?.id !== detail.revision.id" class="muted">This is an earlier revision. <RouterLink :to="`/remediations/${detail.id}`">Open the latest revision</RouterLink> to make changes.</p>
       </section>
       <RemediationLiveProgress v-if="tab === 'activity' && !active && !connectionMessage" :detail="detail" :checked-at="checkedAt" :connection-message="connectionMessage" />
-      <section v-if="tab === 'source'" class="card source-details"><h2>Saved RCA basis</h2><p class="muted">This snapshot preserves the selected RCA result and its evidence when planning started.</p><details><summary>Source snapshot and evidence references</summary><pre>{{ pretty(detail.revision.source_snapshot) }}</pre></details><h2>Model settings and usage</h2><p>Model: <strong>{{ detail.revision.settings.model }}</strong></p><details><summary>Settings recorded for this revision</summary><pre>{{ pretty(detail.revision.settings) }}</pre></details><article v-for="event in detail.events.filter(item => item.kind === 'model')" :key="event.id" class="model-event"><h3>{{ event.title }} · {{ event.status }}</h3><p class="muted">{{ date(event.created_at) }}</p><details><summary>Invocation settings, usage and diagnostics</summary><pre>{{ pretty(event.details) }}</pre></details></article></section>
+      <section v-if="tab === 'source'" class="card source-details"><h2>Saved RCA basis</h2><p class="muted">This snapshot preserves the selected RCA result and its evidence when planning started.</p><details><summary>Source snapshot and evidence references</summary><pre>{{ pretty(detail.revision.source_snapshot) }}</pre></details><h2>Remediation skills used by this revision</h2>
+        <div v-if="detail.revision.settings.skills?.length" class="saved-skills"><table><thead><tr><th>Skill</th><th>Version</th><th>Package SHA-256</th></tr></thead><tbody><tr v-for="skill in detail.revision.settings.skills" :key="skill.name"><td>{{ skillLabel(skill.name) }}</td><td>{{ skill.version }}</td><td><code>{{ skill.package_sha256 }}</code></td></tr></tbody></table></div>
+        <p v-else class="muted">No additional remediation skills were selected for this revision.</p>
+        <p class="muted source-help">Saved skill instructions are planning guidance. They do not establish incident facts or authorize task execution.</p>
+        <h2>Model settings and usage</h2><p>Model: <strong>{{ detail.revision.settings.model }}</strong></p><details><summary>Settings recorded for this revision</summary><pre>{{ pretty(detail.revision.settings) }}</pre></details><article v-for="event in detail.events.filter(item => item.kind === 'model')" :key="event.id" class="model-event"><h3>{{ event.title }} · {{ event.status }}</h3><p class="muted">{{ date(event.created_at) }}</p><details><summary>Invocation settings, usage and diagnostics</summary><pre>{{ pretty(event.details) }}</pre></details></article></section>
       <section v-if="tab === 'revisions'" class="card"><h2>Saved revisions</h2><div class="revision-list"><RouterLink v-for="revision in detail.revisions" :key="revision.id" :to="{ path: `/remediations/${detail.id}`, query: { revision: revision.id } }" class="revision-link" :class="{ current: revision.id === detail.revision.id }"><strong>Revision {{ revision.number }}</strong><span class="pill">{{ statusLabel(revision.status) }}</span><span>{{ date(revision.created_at) }}</span></RouterLink></div></section>
     </template>
   </section>
 </template>
 
 <style scoped>
-.remediation-workspace{max-width:1350px}.view-header{flex-wrap:wrap}.setup{display:grid;gap:1.2rem}.setup fieldset{border:0;margin:0;padding:0;display:grid;gap:1rem;min-width:0}.section-label{font-size:1.05rem;font-weight:700;margin-bottom:1rem}.field{margin:.25rem 0}.field textarea{width:100%;color:#e8edf2;background:#17232d;border:1px solid #344553;border-radius:.45rem;padding:.7rem;font:inherit;resize:vertical}.optional{color:#839aa7;font-size:.75rem}.investigation-picker{max-width:800px}.investigation-picker>label{display:block;font-size:.9rem;font-weight:700;margin-bottom:.4rem}.picker-trigger{width:100%;display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.8rem;color:#e8edf2;background:#17232d;border:1px solid #51716f;border-radius:.5rem;text-align:left;cursor:pointer}.picker-menu{padding:.8rem;margin-top:.5rem;border:1px solid #51716f;border-radius:.5rem;background:#101c24}.picker-options{display:grid;gap:.4rem;max-height:340px;overflow:auto;margin-top:.7rem}.picker-option{display:flex;align-items:center;justify-content:space-between;gap:.8rem;text-align:left;padding:.75rem;color:#e8edf2;background:#17232d;border:1px solid #344553;border-radius:.4rem;cursor:pointer}.picker-option[aria-pressed=true]{border-color:#8fe5ce;background:#203e3a}.picker-option small{display:block;color:#aebbc7;margin-top:.3rem}.source-choice{display:grid;gap:.6rem}.source-help{font-size:.85rem;line-height:1.6;margin:.2rem 0}.model-row{display:flex;align-items:center;flex-wrap:wrap;gap:1.2rem}.model-row .field,.refinement-model{width:min(330px,100%)}.model-row p{max-width:500px;font-size:.85rem}.checkbox{display:flex;gap:.55rem;align-items:center}.checkbox input{accent-color:#6bd7bb}.plan-context>div{display:flex;flex-wrap:wrap;gap:.8rem;align-items:center;margin-bottom:.7rem}.plan-context p{font-size:.85rem;margin-bottom:0}.ready{background:#203e3a;color:#8fe5ce}.tabs{display:flex;gap:.4rem;flex-wrap:wrap;padding-bottom:.7rem;border-bottom:1px solid #344553}.tabs .selected{background:#203e3a;border-color:#538b7d;color:#8fe5ce}.refresh{margin-left:auto}.plan-content{display:grid;gap:1rem}.plan-summary{white-space:pre-wrap;line-height:1.6}.needs-input{color:#f1ca84}.draft-banner{border-color:#bb9856;background:#27271e}.draft-banner h2{color:#f1ca84}.step-editor textarea{font-family:ui-monospace,monospace;font-size:.8rem}.refine{display:grid;gap:.7rem}.alternative,.model-event{border-top:1px solid #304550;padding-top:.6rem;margin-top:.8rem}.alternative h3,.model-event h3{font-size:1rem}.revision-list{display:grid;gap:.6rem}.revision-link{display:flex;flex-wrap:wrap;gap:1rem;padding:.8rem;border:1px solid #344553;border-radius:.45rem;text-decoration:none}.revision-link.current{border-color:#6bd7bb;background:#203e3a}.retry-load{justify-self:start}details{margin:.8rem 0}summary{cursor:pointer;color:#a9dacc;line-height:1.6}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:600px;overflow:auto;font-size:.8rem;background:#0b151c;padding:.8rem;border-radius:.4rem}button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid #8fe5ce;outline-offset:3px}button:disabled{cursor:not-allowed}fieldset:disabled{opacity:.7}@media(max-width:700px){.card{padding:.85rem}.picker-option{align-items:flex-start}.model-row{display:grid;gap:.4rem}.tabs .refresh{margin-left:0}}
+.remediation-workspace{max-width:1350px}.view-header{flex-wrap:wrap}.setup{display:grid;gap:1.2rem}.setup fieldset{border:0;margin:0;padding:0;display:grid;gap:1rem;min-width:0}.section-label{font-size:1.05rem;font-weight:700;margin-bottom:1rem}.field{margin:.25rem 0}.field textarea{width:100%;color:#e8edf2;background:#17232d;border:1px solid #344553;border-radius:.45rem;padding:.7rem;font:inherit;resize:vertical}.optional{color:#839aa7;font-size:.75rem}.investigation-picker{max-width:800px}.investigation-picker>label{display:block;font-size:.9rem;font-weight:700;margin-bottom:.4rem}.picker-trigger{width:100%;display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.8rem;color:#e8edf2;background:#17232d;border:1px solid #51716f;border-radius:.5rem;text-align:left;cursor:pointer}.picker-menu{padding:.8rem;margin-top:.5rem;border:1px solid #51716f;border-radius:.5rem;background:#101c24}.picker-options{display:grid;gap:.4rem;max-height:340px;overflow:auto;margin-top:.7rem}.picker-option{display:flex;align-items:center;justify-content:space-between;gap:.8rem;text-align:left;padding:.75rem;color:#e8edf2;background:#17232d;border:1px solid #344553;border-radius:.4rem;cursor:pointer}.picker-option[aria-pressed=true]{border-color:#8fe5ce;background:#203e3a}.picker-option small{display:block;color:#aebbc7;margin-top:.3rem}.source-choice{display:grid;gap:.6rem}.source-help{font-size:.85rem;line-height:1.6;margin:.2rem 0}.planning-controls{display:grid;grid-template-columns:minmax(220px,330px) minmax(0,1fr);align-items:start;gap:1rem}.model-control{min-width:0}.model-control p{font-size:.85rem;line-height:1.6}.saved-skills{overflow-x:auto}.saved-skills table{width:100%;border-collapse:collapse;text-align:left}.saved-skills th,.saved-skills td{padding:.65rem;border-bottom:1px solid #344553;vertical-align:top}.saved-skills code{overflow-wrap:anywhere;font-size:.75rem}.checkbox{display:flex;gap:.55rem;align-items:center}.checkbox input{accent-color:#6bd7bb}.plan-context>div{display:flex;flex-wrap:wrap;gap:.8rem;align-items:center;margin-bottom:.7rem}.plan-context p{font-size:.85rem;margin-bottom:0}.ready{background:#203e3a;color:#8fe5ce}.tabs{display:flex;gap:.4rem;flex-wrap:wrap;padding-bottom:.7rem;border-bottom:1px solid #344553}.tabs .selected{background:#203e3a;border-color:#538b7d;color:#8fe5ce}.refresh{margin-left:auto}.plan-content{display:grid;gap:1rem}.plan-summary{white-space:pre-wrap;line-height:1.6}.needs-input{color:#f1ca84}.draft-banner{border-color:#bb9856;background:#27271e}.draft-banner h2{color:#f1ca84}.step-editor textarea{font-family:ui-monospace,monospace;font-size:.8rem}.refine{display:grid;gap:.7rem}.alternative,.model-event{border-top:1px solid #304550;padding-top:.6rem;margin-top:.8rem}.alternative h3,.model-event h3{font-size:1rem}.revision-list{display:grid;gap:.6rem}.revision-link{display:flex;flex-wrap:wrap;gap:1rem;padding:.8rem;border:1px solid #344553;border-radius:.45rem;text-decoration:none}.revision-link.current{border-color:#6bd7bb;background:#203e3a}.retry-load{justify-self:start}details{margin:.8rem 0}summary{cursor:pointer;color:#a9dacc;line-height:1.6}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:600px;overflow:auto;font-size:.8rem;background:#0b151c;padding:.8rem;border-radius:.4rem}button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid #8fe5ce;outline-offset:3px}button:disabled{cursor:not-allowed}fieldset:disabled{opacity:.7}@media(max-width:700px){.card{padding:.85rem}.picker-option{align-items:flex-start}.planning-controls{grid-template-columns:1fr;gap:.7rem}.tabs .refresh{margin-left:0}}
 </style>

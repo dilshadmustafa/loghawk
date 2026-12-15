@@ -23,6 +23,8 @@ from loghawk.api.services.collector_tool_service import redact, _input_tokens
 from loghawk.builtin_tasks.contracts import validate_arguments
 from loghawk.llm.client import get_llm_client
 from loghawk.prompts.resolver import prompt_snapshot
+from loghawk.skills.loader import list_skills, snapshot_skills, MAX_SELECTED_SKILLS
+from loghawk.skills.runtime import remediation_model_context, skill_metadata
 
 LOG = logging.getLogger(__name__)
 LIMIT_KEYS = (
@@ -35,16 +37,22 @@ LIMIT_KEYS = (
 def profiles():
     models = list(config.LH_LLM_REMEDIATION_MODEL_LIST) or [config.LH_LLM_REMEDIATION_MODEL]
     return {"models": models, "default_model": models[0],
-            "limits": {key: getattr(config, "LH_LLM_REMEDIATION_" + key) for key in LIMIT_KEYS}}
+            "limits": {key: getattr(config, "LH_LLM_REMEDIATION_" + key) for key in LIMIT_KEYS},
+            "available_skills": list_skills(category="remediation"),
+            "max_selected_skills": MAX_SELECTED_SKILLS}
 
 
-def _settings(model, redaction):
+def _settings(model, redaction, skill_snapshot=None):
     profile = profiles()
     selected = model or profile["default_model"]
     if selected not in profile["models"]:
         raise ValueError("Select a configured remediation model. Refresh the available models.")
+    remediation_model_context(skill_snapshot)
     return {"model": selected, "provider": config.LH_LLM_PROVIDER,
-            "limits": profile["limits"], "redact_evidence": bool(redaction)}
+            "limits": profile["limits"], "redact_evidence": bool(redaction),
+            "skill_snapshot": deepcopy(skill_snapshot),
+            "skills": skill_metadata(skill_snapshot or {}),
+            "skill_names": [skill["name"] for skill in (skill_snapshot or {}).get("skills", [])]}
 
 
 def _prompts():
@@ -82,7 +90,8 @@ def create(body, user):
     existing = store.existing_submission(body["submission_id"], fingerprint, user)
     if existing:
         return existing
-    settings = _settings(body.get("model"), body["redact_evidence"])
+    skills = snapshot_skills(body.get("skill_names", []), category="remediation")
+    settings = _settings(body.get("model"), body["redact_evidence"], skills)
     snapshot = context.capture(body["investigation_id"], body["source_request_id"],
                                body.get("explanation_attempt_id"), user, body["redact_evidence"])
     if not snapshot.get("provisional_assessment") and not snapshot.get("selected_explanation"):
@@ -105,7 +114,19 @@ def revise(plan_id, body, user):
     base = store.private_revision(plan_id, body["base_revision_id"], user)
     if base["status"] in store.ACTIVE:
         raise store.Conflict("Wait for the selected planning revision to finish.")
-    settings = _settings(body.get("model"), base["settings"]["redact_evidence"])
+    selected = body.get("skill_names")
+    base_snapshot = base["settings"].get("skill_snapshot")
+    base_names = [skill["name"] for skill in (base_snapshot or {}).get("skills", [])]
+    if body.get("edited_plan") is not None:
+        if selected is not None and selected != base_names:
+            raise ValueError("Reviewed edits retain the base revision's skills. "
+                             "Generate an AI revision to change skills.")
+        skills = deepcopy(base_snapshot)
+    elif selected is None:
+        skills = deepcopy(base_snapshot)
+    else:
+        skills = snapshot_skills(selected, category="remediation")
+    settings = _settings(body.get("model"), base["settings"]["redact_evidence"], skills)
     clean = redact if settings["redact_evidence"] else deepcopy
     planning = deepcopy(base.get("planning_evidence") or {})
     source = _working_source(base["source_snapshot"], planning)
@@ -202,6 +223,9 @@ def _prepare(revision, source, groups, toolset, counts, final, feedback):
     prompt = revision["prompt_snapshot"]["planning"]["text"]
     if final:
         prompt += "\n\n" + revision["prompt_snapshot"]["finish_plan"]["text"]
+    skill_text, skill_data = remediation_model_context(revision["settings"].get("skill_snapshot"))
+    if skill_text:
+        prompt += "\n\n" + skill_text
     while True:
         projection = context.prepare(source, base_limit)
         instructions = {"instructions": revision["instructions"],
@@ -209,6 +233,8 @@ def _prepare(revision, source, groups, toolset, counts, final, feedback):
                         "previous_proposal": _small(revision["model_plan"], ceiling) if revision.get("model_plan") else None,
                         "source": projection, "budgets_used": counts, "limits": limits,
                         "last_feedback": feedback}
+        if skill_data:
+            instructions["remediation_skills"] = skill_data
         messages = [{"role": "system", "content": prompt},
                     {"role": "user", "content": store.encode(instructions)}]
         for group in retained:
@@ -222,6 +248,9 @@ def _prepare(revision, source, groups, toolset, counts, final, feedback):
                 "reserved_output_tokens": limits["MAX_TOKENS"], "context_length_tokens": limits["CONTEXT_LENGTH"],
                 "source_limit_chars": base_limit, "dropped_tool_batches": len(groups)-len(retained),
                 "visible_evidence_labels": projection["visible_evidence_labels"],
+                "remediation_skill_context": {
+                    "active_skills": (skill_data or {}).get("active_skills", []),
+                    "instruction_chars": len(skill_text)},
             }
         if len(retained) > 1:
             retained.pop(0)  # Entire assistant batch plus all its replies; never split tool pairs.
@@ -231,7 +260,7 @@ def _prepare(revision, source, groups, toolset, counts, final, feedback):
             retained.pop(0)
         else:
             raise ValueError("The remediation prompt cannot fit with its task schema and source inventory. "
-                             "Increase LH_LLM_REMEDIATION_CONTEXT_LENGTH or shorten the instructions.")
+                             "Increase LH_LLM_REMEDIATION_CONTEXT_LENGTH, shorten the instructions or select fewer skills.")
 
 
 def run_revision(revision_id):
