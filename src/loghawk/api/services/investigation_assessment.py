@@ -52,7 +52,23 @@ def tools(*, include_current_check=False):
     from loghawk.api.services.investigation_current_status import CHECK_TOOL_SCHEMA
     check_tools = [{"type": "function", "function": {
         "name": "record_current_check",
-        "description": "Record whether the user's request requires current application outcomes (current status or remediation). Initially use pending when required, otherwise not_required with a reason. Update to attempted using collector_references: copy checkpoint_reference from the recorded outcome ledger, or declare each exact ID with id_type=call_id or run_id. Never use E labels or model tool-call IDs. Readiness, configuration and discovery do not qualify. Pending/not_required/skipped use collector_references=[]. Use skipped only with a specific supported reason. This records a checkpoint; it never runs a collector or establishes ongoing impact/recovery.",
+        "description": (
+            "Record whether the user's request requires current application outcomes "
+            "(current status or remediation). Initially use pending once when required, "
+            "otherwise not_required with a reason. Before attempted, obtain an actual "
+            "application-outcome execution: reuse an eligible result already collected, "
+            "or request execution using a supplied contract; discover the collector "
+            "contract only if missing. Update attempted using collector_references: "
+            "copy checkpoint_reference from the recorded outcome ledger, or declare "
+            "each exact ID with id_type=call_id or run_id. Never use E labels or model "
+            "tool-call IDs. Readiness, configuration and discovery do not qualify. "
+            "After rejection, correct the reference to an existing qualifying execution "
+            "or request the missing outcome collection; do not resubmit readiness "
+            "references or unchanged pending. Pending/not_required/skipped use "
+            "collector_references=[]. Use skipped only with a specific supported "
+            "reason. This records a checkpoint; it never runs a collector or "
+            "establishes ongoing impact/recovery."
+        ),
         "parameters": CHECK_TOOL_SCHEMA}}] if include_current_check else []
     return check_tools + [
         {"type": "function", "function": {

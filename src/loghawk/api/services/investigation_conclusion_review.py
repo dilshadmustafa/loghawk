@@ -34,8 +34,8 @@ REVIEW_SCHEMA = {
 
 def response_schema(status_version=0):
     schema = json.loads(json.dumps(REVIEW_SCHEMA))
-    if status_version == 1:
-        schema["properties"]["current_status"] = current_status.CURRENT_STATUS_SCHEMA
+    if status_version in {1, 2}:
+        schema["properties"]["current_status"] = current_status.status_schema(status_version)
         schema["required"].append("current_status")
     elif status_version != 0:
         raise ValueError("Unsupported saved current-status format.")
@@ -91,22 +91,27 @@ def validate_response(value, draft, aliases, references, *, status_version=0, ob
             "validation_error": None, "fallback_applied": False,
             "status_source": "model",
         }
-        try:
-            result["current_status"] = current_status.validate_status(
+        if status_version == 2:
+            result["current_status"], branch_diagnostics, warnings = current_status.validate_decisions(
                 status_value, aliases, references, observations or {})
-            if isinstance(status_value, dict) and "as_of" in status_value:
-                warnings.append("Ignored legacy model-supplied as_of; LogHawk derives observation time from cited evidence.")
-        except ValueError as exc:
-            diagnostics.update(validation_error=str(exc), fallback_applied=True,
-                               status_source="server_fallback")
-            result["current_status"] = current_status.unknown(
-                "The current-status response failed validation; "
-                "the separately validated assessment was retained.")
-            warnings.append(
-                "Invalid current-status response replaced with UNKNOWN.")
-        diagnostics["as_of_source"] = (
-            "latest_cited_application_observation"
-            if result["current_status"]["status"] != "UNKNOWN" else "none_for_unknown")
+            diagnostics.update(branch_diagnostics)
+        else:
+            try:
+                result["current_status"] = current_status.validate_status(
+                    status_value, aliases, references, observations or {})
+                if isinstance(status_value, dict) and "as_of" in status_value:
+                    warnings.append("Ignored legacy model-supplied as_of; LogHawk derives observation time from cited evidence.")
+            except ValueError as exc:
+                diagnostics.update(validation_error=str(exc), fallback_applied=True,
+                                   status_source="server_fallback")
+                result["current_status"] = current_status.unknown(
+                    "The current-status response failed validation; "
+                    "the separately validated assessment was retained.")
+                warnings.append(
+                    "Invalid current-status response replaced with UNKNOWN.")
+            diagnostics["as_of_source"] = (
+                "latest_cited_application_observation"
+                if result["current_status"]["status"] != "UNKNOWN" else "none_for_unknown")
         diagnostics["accepted_current_status"] = result["current_status"]
         diagnostics["normalization_warnings"] = warnings
         result["current_status_validation"] = diagnostics

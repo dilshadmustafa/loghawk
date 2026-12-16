@@ -45,19 +45,23 @@ omitted_chains, omitted_claims, omitted_reports and omitted_gap_items describe
 what could not fit this model view. Never report omitted relationships as absent
 from saved evidence. Preserve reviewed/remaining coverage and material uncertainty.
 
-Separate historical incident findings from current application status. If recent
-application observations were not collected or cannot establish current impact,
-state UNKNOWN. A reported ongoing incident, Stage C end_time, active configuration,
-fault expiry, pod readiness or successful scrape alone establishes neither ongoing
-request failures nor recovery. Ground ongoing/recovery claims in dated application
-observations and preserve insufficient traffic, partial service coverage and collection
-gaps. A historical-only request need not trigger a live check.
+Separate historical findings, measured current outcomes and whether the investigated
+incident persists. Configuration, fault expiry, pod readiness, successful scrape
+or incident metadata alone establishes neither current impact nor recovery.
+A historical-only request need not trigger a live check.
 
-When the supplied output schema contains assessment and current_status, return
-both in that wrapper. Judge current status from current_status_observations and
-supplied recent application outcomes. Return status, references, reason and
-limitations; do not return as_of. LogHawk supplies the observation time from the
-latest eligible cited application observation. Use UNKNOWN if outcomes do not
-establish ongoing impact or recovery; historical evidence alone cannot do so.
+When the schema contains assessment and current_status, return both.
+If current_status includes application_outcomes, report measured failures, measured
+zero in the covered scope, or unknown outcomes independently from the outer incident
+status. Relate current outcomes to the investigated failure mechanism before claiming
+ONGOING or RECOVERY_OBSERVED. Positive failures alone do not prove that relationship.
+Do not label failures background merely because small. Preserve observed failures
+even when the incident relationship or root cause remains unknown.
+Known application_outcomes cites only recent candidate_observations; known incident
+status needs at least one such candidate and supplied relationship evidence.
+If application_outcomes is absent, preserve the legacy single application-impact
+status contract and candidate-only citations. Follow the supplied schema.
+Return reason, references and limitations; do not return as_of in either decision.
+The server dates decisions from eligible cited application observations.
 This generation is not a separate conclusion review. Do not claim that review ran.
 Include every E-label mentioned in a claim text in that claim's references array. Use only labels supplied in this input. A saved record omitted from this input is not validated support for this assessment; do not invent labels or rely on remembered citations.

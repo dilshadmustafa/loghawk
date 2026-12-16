@@ -12,11 +12,14 @@ def chat(chat_messages: list[dict], userid: str, *, origin_software: str,
          request_id: str | None = None, skill_names: list[str] | None = None,
          prompt_set_id: str | None = None, prompt_set_revision_id: str | None = None,
          prompt_set_source_request_id: str | None = None,
-         rawlog_correlation_skill_names: list[str] | None = None) -> dict:
+         rawlog_correlation_skill_names: list[str] | None = None,
+         skill_selections: list[dict] | None = None,
+         rawlog_correlation_skill_selections: list[dict] | None = None) -> dict:
     if any(value is not None for value in (prompt_set_id, prompt_set_revision_id, prompt_set_source_request_id)) and not config.LH_LLM_TOOL_CALLING_ENABLED:
         raise HTTPException(status_code=422, detail="Enable LLM tool calling to use a saved Prompt Set.",
                             headers={"X-LogHawk-Execution": "not-started"})
-    if (skill_names or rawlog_correlation_skill_names) and not config.LH_LLM_TOOL_CALLING_ENABLED:
+    if (skill_names or rawlog_correlation_skill_names or skill_selections is not None
+            or rawlog_correlation_skill_selections is not None) and not config.LH_LLM_TOOL_CALLING_ENABLED:
         raise HTTPException(status_code=422, detail="Enable LLM tool calling to activate investigation skills.",
                             headers={"X-LogHawk-Execution": "not-started"})
     if investigation_id and not config.LH_LLM_TOOL_CALLING_ENABLED:
@@ -33,6 +36,8 @@ def chat(chat_messages: list[dict], userid: str, *, origin_software: str,
                 rawlog_correlation_model=rawlog_correlation_model, request_id=request_id,
                 skill_names=skill_names, prompt_set_id=prompt_set_id,
                 rawlog_correlation_skill_names=rawlog_correlation_skill_names,
+                skill_selections=skill_selections,
+                rawlog_correlation_skill_selections=rawlog_correlation_skill_selections,
                 prompt_set_revision_id=prompt_set_revision_id,
                 prompt_set_source_request_id=prompt_set_source_request_id,
             )

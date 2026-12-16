@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter, onBeforeRouteUpdate } from "vue-router";
-import { ApiError, sendRcaMessage, stopRcaRequest, confirmRcaCollector, retryRcaExplanation, regenerateRcaExplanation, reviewRcaExplanation, getRcaProfiles, getRcaSkills, getRcaProgress, getCurrentUser, listInvestigations, listPromptSets, getPromptSet } from "../services/api";
+import { ApiError, sendRcaMessage, stopRcaRequest, confirmRcaCollector, retryRcaExplanation, regenerateRcaExplanation, reviewRcaExplanation, getRcaProfiles, getRcaProgress, getCurrentUser, listInvestigations, listPromptSets, getPromptSet } from "../services/api";
 import RcaLiveProgress from "../components/RcaLiveProgress.vue";
+import SkillPicker from "../components/SkillPicker.vue";
+import { restoreSkillSelection, savedSkillNames, selectionPairs } from "../services/skillWorkspace";
 import RcaRawCorrelationValidation from "../components/RcaRawCorrelationValidation.vue";
-import type { Investigation, RcaMessage, RcaAnswer, RcaExecutionSummary, RcaRawCorrelationReport, RcaMode, RcaProfile, RcaSkill, PromptSetSummary, RcaPromptSetSelection, RcaLiveProgress as Progress } from "../types/api";
+import type { Investigation, RcaMessage, RcaAnswer, RcaExecutionSummary, RcaRawCorrelationReport, RcaMode, RcaProfile, SelectedSkill, SkillSelection, PromptSetSummary, RcaPromptSetSelection, RcaLiveProgress as Progress } from "../types/api";
 type ChatEntry = RcaMessage & { requestId?: string; execution?: RcaExecutionSummary; explanation?: RcaAnswer["explanation"] };
-type SavedRequest = { promptSet?: RcaPromptSetSelection; promptSetSourceRequestId?: string; skillNames?: string[]; rawlogSkillNames?: string[]; id: string; mode: RcaMode; model?: string; reasoningModel?: string; rawlogCorrelationModel?: string; startedAt: string; baseline: string; operationLabel: string; reviewArguments: boolean; redactEvidence: boolean; confirmationId?: string; explanationAttempts?: number; investigationId?: string };
+type SavedRequest = { skillSelections?: SkillSelection[]; skillMetadata?: SelectedSkill[]; rawlogSkillSelections?: SkillSelection[]; rawlogSkillMetadata?: SelectedSkill[]; promptSet?: RcaPromptSetSelection; promptSetSourceRequestId?: string; skillNames?: string[]; rawlogSkillNames?: string[]; id: string; mode: RcaMode; model?: string; reasoningModel?: string; rawlogCorrelationModel?: string; startedAt: string; baseline: string; operationLabel: string; reviewArguments: boolean; redactEvidence: boolean; confirmationId?: string; explanationAttempts?: number; investigationId?: string };
 const route = useRoute(), router = useRouter();
 const investigationId = computed(() => typeof route.query.investigation === "string" ? route.query.investigation : "");
 const directEntry = ref(!investigationId.value);
@@ -77,46 +79,15 @@ function resetPromptSet() {
   selectedPromptSet.value = builtinPromptSet.value;
 }
 
-const availableSkills = ref<RcaSkill[]>([]);
-const selectedSkillNames = ref<string[]>([]);
+const selectedSkills = ref<SelectedSkill[] | null>([]);
+const requestSkills = ref<SelectedSkill[] | null>([]);
 const requestSkillNames = ref<string[]>([]);
-const availableRawlogSkills = ref<RcaSkill[]>([]);
-const selectedRawlogSkillNames = ref<string[]>([]);
+const selectedRawlogSkills = ref<SelectedSkill[] | null>([]);
+const requestRawlogSkills = ref<SelectedSkill[] | null>([]);
 const requestRawlogSkillNames = ref<string[]>([]);
-const rawlogSkillSearch = ref("");
-const maxRawlogSkills = computed(() => maxSelectedSkills.value);
-const filteredRawlogSkills = computed(() => {
-  const query = rawlogSkillSearch.value.trim().toLowerCase();
-  return availableRawlogSkills.value.filter(skill => !query ||
-    (skill.name.replaceAll("-", " ") + " " + skill.description).toLowerCase().includes(query));
-});
-function toggleRawlogSkill(name: string) {
-  if (skillsLocked.value) return;
-  if (selectedRawlogSkillNames.value.includes(name)) selectedRawlogSkillNames.value = selectedRawlogSkillNames.value.filter(item => item !== name);
-  else if (selectedRawlogSkillNames.value.length < maxRawlogSkills.value && availableRawlogSkills.value.some(skill => skill.name === name)) selectedRawlogSkillNames.value = [...selectedRawlogSkillNames.value, name];
-}
-function clearRawlogSkills() { if (!skillsLocked.value) selectedRawlogSkillNames.value = []; }
-
-const skillSearch = ref("");
+const skillSelectionBusy = ref(false), rawlogSkillSelectionBusy = ref(false);
 const maxSelectedSkills = ref(3);
 const skillsLocked = computed(() => !ready.value || chatStarted.value || busy.value || !!pending.value || uncertain.value);
-const filteredSkills = computed(() => {
-  const query = skillSearch.value.trim().toLowerCase();
-  return availableSkills.value.filter(skill => !query ||
-    (skill.name.replaceAll("-", " ") + " " + skill.description).toLowerCase().includes(query));
-});
-function toggleSkill(name: string) {
-  if (skillsLocked.value) return;
-  if (selectedSkillNames.value.includes(name)) {
-    selectedSkillNames.value = selectedSkillNames.value.filter(item => item !== name);
-  } else if (selectedSkillNames.value.length < maxSelectedSkills.value && availableSkills.value.some(skill => skill.name === name)) {
-    selectedSkillNames.value = [...selectedSkillNames.value, name];
-  }
-}
-function clearSkills() {
-  if (!skillsLocked.value) selectedSkillNames.value = [];
-}
-const skillLabel = (name: string) => name.split("-").map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
 const showInvestigationPicker = computed(() => directEntry.value && !chatStarted.value);
 const pickerOpen = ref(false);
 const investigationOptions = ref<Investigation[]>([]);
@@ -216,6 +187,8 @@ function saveActive() {
   const value: SavedRequest = { id: activeId.value, mode: requestMode.value, model: requestModel.value, reasoningModel: requestReasoningModel.value, startedAt: startedAt.value,
     rawlogCorrelationModel: requestRawlogCorrelationModel.value, skillNames: [...requestSkillNames.value],
     rawlogSkillNames: [...requestRawlogSkillNames.value],
+    ...(requestSkills.value === null ? {} : { skillSelections: selectionPairs(requestSkills.value), skillMetadata: [...requestSkills.value] }),
+    ...(requestRawlogSkills.value === null ? {} : { rawlogSkillSelections: selectionPairs(requestRawlogSkills.value), rawlogSkillMetadata: [...requestRawlogSkills.value] }),
     promptSet: requestPromptSet.value ?? undefined, promptSetSourceRequestId: promptSetSourceRequestId.value || undefined,
     baseline, operationLabel: operationLabel.value, reviewArguments: reviewInputArgs.value, redactEvidence: redactEvidence.value,
     confirmationId, explanationAttempts, investigationId: requestInvestigationId.value };
@@ -245,8 +218,8 @@ function confirmNewChat() {
   resetTracking(); messages.value = []; error.value = ""; argumentDraft.value = "";
   directEntry.value = true; chatStarted.value = false; pickerOpen.value = false;
   selectedInvestigation.value = null; investigationSearch.value = "";
-  selectedSkillNames.value = []; requestSkillNames.value = []; skillSearch.value = "";
-  selectedRawlogSkillNames.value = []; requestRawlogSkillNames.value = []; rawlogSkillSearch.value = "";
+  selectedSkills.value = []; requestSkills.value = []; requestSkillNames.value = [];
+  selectedRawlogSkills.value = []; requestRawlogSkills.value = []; requestRawlogSkillNames.value = [];
   resetPromptSet();
   newChatDialog.value?.close();
   void router.replace({ path: "/rca/chat", query: {} });
@@ -270,6 +243,7 @@ onBeforeUnmount(() => { disposed = true; ++operation; ++investigationListGenerat
 const blockedReason = computed(() => {
   if (!ready.value) return "Loading investigation modes and session…";
   if (promptSelectionBusy.value) return "Loading the selected Ready Prompt Set revision…";
+  if (skillSelectionBusy.value || rawlogSkillSelectionBusy.value) return "Loading the selected Ready Skill revision…";
   if (!selectedPromptSet.value) return "No Ready Prompt Set is available. Reload the page or choose a Ready set.";
   if (busy.value) return "An investigation is running. Its recorded activity appears above.";
   if (uncertain.value) return "Waiting to reconcile the request with the server. Check RCA History for its recorded state.";
@@ -353,12 +327,13 @@ function applySnapshot(value: Progress) {
     requestPromptSet.value = savedSelection; selectedPromptSet.value = savedSelection;
     promptSetSourceRequestId.value = savedSelection.source_request_id || value.request_id;
   }
-  const savedRawSkills = value.settings?.rawlog_correlation_skill_names;
-  requestRawlogSkillNames.value = Array.isArray(savedRawSkills) ? savedRawSkills.filter((name): name is string => typeof name === "string") : [];
-  selectedRawlogSkillNames.value = [...requestRawlogSkillNames.value];
-  const savedSkills = value.settings?.skill_names;
-  requestSkillNames.value = Array.isArray(savedSkills) ? savedSkills.filter((name): name is string => typeof name === "string") : [];
-  selectedSkillNames.value = [...requestSkillNames.value];
+  requestRawlogSkillNames.value = savedSkillNames(value.settings?.rawlog_correlation_skill_names);
+  requestRawlogSkills.value = restoreSkillSelection(value.settings?.rawlog_correlation_skill_selections,
+    value.settings?.rawlog_correlation_skills, "raw_log_correlation");
+  selectedRawlogSkills.value = requestRawlogSkills.value === null ? null : [...requestRawlogSkills.value];
+  requestSkillNames.value = savedSkillNames(value.settings?.skill_names);
+  requestSkills.value = restoreSkillSelection(value.settings?.skill_selections, value.settings?.active_skills, "investigation");
+  selectedSkills.value = requestSkills.value === null ? null : [...requestSkills.value];
   const savedMode = value.settings?.mode;
   const savedModel = value.settings?.model;
   if (typeof savedModel === "string" && savedModel) {
@@ -495,10 +470,8 @@ async function stopRca() {
 async function initialize() {
   ready.value = false; error.value = "";
   try {
-    const [available, user, skills, promptSets, rawlogSkills] = await Promise.all([getRcaProfiles(), getCurrentUser(), getRcaSkills(), listPromptSets(), getRcaSkills("raw_log_correlation")]);
+    const [available, user, promptSets] = await Promise.all([getRcaProfiles(), getCurrentUser(), listPromptSets()]);
     if (disposed) return;
-    availableSkills.value = skills.skills;
-    availableRawlogSkills.value = rawlogSkills.skills;
     promptSetOptions.value = promptSets.items.filter(item => !!item.ready_revision_id);
     promptSetTotal.value = promptSets.total;
     builtinPromptSet.value = selectionFromSummary(promptSets.items.find(item => item.id === "promptsetbuiltin"));
@@ -530,10 +503,12 @@ async function initialize() {
       requestPromptSet.value = savedPromptSet(saved.promptSet);
       if (requestPromptSet.value) selectedPromptSet.value = requestPromptSet.value;
       promptSetSourceRequestId.value = saved.promptSetSourceRequestId || requestPromptSet.value?.source_request_id || "";
-      requestSkillNames.value = (saved.skillNames || []).filter(name => typeof name === "string");
-      requestRawlogSkillNames.value = (saved.rawlogSkillNames || []).filter(name => typeof name === "string");
-      selectedRawlogSkillNames.value = [...requestRawlogSkillNames.value];
-      selectedSkillNames.value = [...requestSkillNames.value];
+      requestSkillNames.value = savedSkillNames(saved.skillNames);
+      requestRawlogSkillNames.value = savedSkillNames(saved.rawlogSkillNames);
+      requestSkills.value = restoreSkillSelection(saved.skillSelections, saved.skillMetadata, "investigation");
+      requestRawlogSkills.value = restoreSkillSelection(saved.rawlogSkillSelections, saved.rawlogSkillMetadata, "raw_log_correlation");
+      selectedSkills.value = requestSkills.value === null ? null : [...requestSkills.value];
+      selectedRawlogSkills.value = requestRawlogSkills.value === null ? null : [...requestRawlogSkills.value];
       mode.value = saved.mode;
       if (saved.model) { selectedModel.value = saved.model; requestModel.value = saved.model; }
       if (saved.reasoningModel) { selectedReasoningModel.value = saved.reasoningModel; requestReasoningModel.value = saved.reasoningModel; }
@@ -553,7 +528,7 @@ onBeforeUnmount(() => { ++promptSetListGeneration; ++promptSelectionGeneration; 
 onMounted(() => { void initialize(); if (showInvestigationPicker.value) void loadInvestigationOptions(0); });
 
 async function send() {
-  if (!ready.value || busy.value || pending.value || uncertain.value || promptSelectionBusy.value || !selectedPromptSet.value || !draft.value.trim()) return;
+  if (!ready.value || busy.value || pending.value || uncertain.value || promptSelectionBusy.value || skillSelectionBusy.value || rawlogSkillSelectionBusy.value || !selectedPromptSet.value || !draft.value.trim()) return;
   const startingChat = !chatStarted.value;
   if (showInvestigationPicker.value) {
     const selectedId = selectedInvestigation.value?.id || "";
@@ -572,8 +547,10 @@ async function send() {
     chatStarted.value = true;
   }
   if (startingChat) {
-    requestSkillNames.value = [...selectedSkillNames.value];
-    requestRawlogSkillNames.value = [...selectedRawlogSkillNames.value];
+    requestSkills.value = selectedSkills.value === null ? null : [...selectedSkills.value];
+    requestRawlogSkills.value = selectedRawlogSkills.value === null ? null : [...selectedRawlogSkills.value];
+    if (requestSkills.value !== null) requestSkillNames.value = [];
+    if (requestRawlogSkills.value !== null) requestRawlogSkillNames.value = [];
   }
   chatStarted.value = true;
   const submitted = draft.value.trim();
@@ -601,6 +578,8 @@ async function send() {
       requestRawlogCorrelationModel.value || undefined, [...requestSkillNames.value],
       requestPromptSet.value ?? undefined, sourcePromptRequest,
       [...requestRawlogSkillNames.value],
+      requestSkills.value === null ? undefined : selectionPairs(requestSkills.value),
+      requestRawlogSkills.value === null ? undefined : selectionPairs(requestRawlogSkills.value),
     ), current);
   }
   catch (e) {
@@ -825,76 +804,14 @@ async function decide(approved: boolean) {
       </div>
     </section>
     <div class="skill-selectors">
-    <section class="skill-selector" aria-labelledby="investigation-skills-title">
-      <div class="skill-heading">
-        <h2 id="investigation-skills-title">Investigation skills</h2>
-        <span aria-live="polite">{{ selectedSkillNames.length }} / {{ maxSelectedSkills }} selected</span>
-      </div>
-      <div v-if="selectedSkillNames.length" class="skill-chips" aria-label="Selected investigation skills">
-        <span v-for="name in selectedSkillNames" :key="name" class="skill-chip">
-          {{ skillLabel(name) }}
-          <small v-if="!availableSkills.some(skill => skill.name === name)">saved selection</small>
-          <button v-if="!chatStarted" type="button" :disabled="skillsLocked" :aria-label="'Remove ' + skillLabel(name)" @click="toggleSkill(name)">×</button>
-        </span>
-      </div>
-      <p v-else class="skill-help">General RCA · No additional skills selected.</p>
-      <details v-if="!chatStarted" class="skill-menu">
-        <summary>Choose skills…</summary>
-        <fieldset :disabled="skillsLocked">
-          <legend class="skill-help">Select up to {{ maxSelectedSkills }} skills</legend>
-          <label for="rca-skill-search">Search skills</label>
-          <input id="rca-skill-search" v-model="skillSearch" type="search" placeholder="Search by skill name or description…" />
-          <div class="skill-options">
-            <label v-for="skill in filteredSkills" :key="skill.name" class="skill-option">
-              <input type="checkbox" :checked="selectedSkillNames.includes(skill.name)"
-                :disabled="selectedSkillNames.length >= maxSelectedSkills && !selectedSkillNames.includes(skill.name)"
-                @change="toggleSkill(skill.name)" />
-              <span><strong>{{ skillLabel(skill.name) }}</strong> · v{{ skill.version }}<small>{{ skill.description }}</small></span>
-            </label>
-          </div>
-          <p v-if="!filteredSkills.length" class="skill-help">No skills match this search.</p>
-          <p v-if="selectedSkillNames.length >= maxSelectedSkills" class="skill-help">Selection limit reached. Remove a skill to choose another.</p>
-          <button type="button" class="btn" :disabled="!selectedSkillNames.length" @click="clearSkills">Clear selection — use General RCA</button>
-        </fieldset>
-      </details>
-      <p class="skill-help">Selected instructions and evidence share the model's context budget.</p>
-      <p v-if="chatStarted" class="skill-help">Use New Chat to change investigation skills.</p>
-    </section>
-    <section class="skill-selector rawlog-skill-selector" aria-labelledby="rawlog-skills-title">
-      <div class="skill-heading">
-        <h2 id="rawlog-skills-title">Raw-log correlation skills</h2>
-        <span aria-live="polite">{{ selectedRawlogSkillNames.length }} / {{ maxRawlogSkills }} selected</span>
-      </div>
-      <div v-if="selectedRawlogSkillNames.length" class="skill-chips" aria-label="Selected raw-log correlation skills">
-        <span v-for="name in selectedRawlogSkillNames" :key="name" class="skill-chip">
-          {{ skillLabel(name) }}
-          <small v-if="!availableRawlogSkills.some(skill => skill.name === name)">saved selection</small>
-          <button v-if="!chatStarted" type="button" :disabled="skillsLocked" :aria-label="'Remove raw-log skill ' + skillLabel(name)" @click="toggleRawlogSkill(name)">×</button>
-        </span>
-      </div>
-      <p v-else class="skill-help">Standard prompts · No additional skills selected.</p>
-      <details v-if="!chatStarted" class="skill-menu">
-        <summary>Choose raw-log skills…</summary>
-        <fieldset :disabled="skillsLocked">
-          <legend class="skill-help">Select up to {{ maxRawlogSkills }} raw-log skills</legend>
-          <label for="rca-rawlog-skill-search">Search raw-log skills</label>
-          <input id="rca-rawlog-skill-search" v-model="rawlogSkillSearch" type="search" placeholder="Search by skill name or description…" />
-          <div class="skill-options">
-            <label v-for="skill in filteredRawlogSkills" :key="skill.name" class="skill-option">
-              <input type="checkbox" :checked="selectedRawlogSkillNames.includes(skill.name)"
-                :disabled="selectedRawlogSkillNames.length >= maxRawlogSkills && !selectedRawlogSkillNames.includes(skill.name)"
-                @change="toggleRawlogSkill(skill.name)" />
-              <span><strong>{{ skillLabel(skill.name) }}</strong> · v{{ skill.version }}<small>{{ skill.description }}</small></span>
-            </label>
-          </div>
-          <p v-if="!filteredRawlogSkills.length" class="skill-help">No raw-log skills match this search.</p>
-          <p v-if="selectedRawlogSkillNames.length >= maxRawlogSkills" class="skill-help">Selection limit reached. Remove a skill to choose another.</p>
-          <button type="button" class="btn" :disabled="!selectedRawlogSkillNames.length" @click="clearRawlogSkills">Clear selection — use standard prompts</button>
-        </fieldset>
-      </details>
-      <p class="skill-help">Optional guidance for raw-log correlation and correction only. Used when eligible saved raw-log records are available; selected instructions share the raw-log model's context budget.</p>
-      <p v-if="chatStarted" class="skill-help">Use New Chat to change raw-log correlation skills.</p>
-    </section>
+      <SkillPicker v-model="selectedSkills" category="investigation" title="Investigation skills"
+        :maximum="maxSelectedSkills" :disabled="skillsLocked" :legacy-names="requestSkillNames"
+        locked-message="Use New Chat to change investigation skills." @busy="skillSelectionBusy = $event" />
+      <SkillPicker v-model="selectedRawlogSkills" category="raw_log_correlation" title="Raw-log correlation skills"
+        :maximum="maxSelectedSkills" :disabled="skillsLocked" :legacy-names="requestRawlogSkillNames"
+        locked-message="Use New Chat to change raw-log correlation skills." @busy="rawlogSkillSelectionBusy = $event">
+        <p class="skill-help">Optional guidance for raw-log correlation and correction only. Used when eligible saved raw-log records are available.</p>
+      </SkillPicker>
     </div>
     <label>
       <input type="checkbox" v-model="reviewInputArgs" :disabled="busy || !!pending || uncertain" />

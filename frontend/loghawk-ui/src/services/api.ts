@@ -226,12 +226,17 @@ export const sendRcaMessage = (
   promptSet?: { id: string; revision_id: string },
   promptSetSourceRequestId?: string,
   rawlogCorrelationSkillNames: string[] = [],
+  skillSelections?: import("../types/api").SkillSelection[],
+  rawlogCorrelationSkillSelections?: import("../types/api").SkillSelection[],
 ) => request<import("../types/api").RcaAnswer>("/rca/chat", {
   method: "POST", body: JSON.stringify({
     messages, review_arguments: reviewArguments, redact_evidence: redactEvidence,
     investigation_id: investigationId || null, mode, model, reasoning_model: reasoningModel,
-    rawlog_correlation_model: rawlogCorrelationModel, skill_names: skillNames,
-    rawlog_correlation_skill_names: rawlogCorrelationSkillNames,
+    rawlog_correlation_model: rawlogCorrelationModel,
+    ...(skillSelections === undefined ? { skill_names: skillNames } : { skill_selections: skillSelections }),
+    ...(rawlogCorrelationSkillSelections === undefined
+      ? { rawlog_correlation_skill_names: rawlogCorrelationSkillNames }
+      : { rawlog_correlation_skill_selections: rawlogCorrelationSkillSelections }),
     prompt_set_id: promptSet?.id, prompt_set_revision_id: promptSet?.revision_id,
     prompt_set_source_request_id: promptSetSourceRequestId,
     request_id: requestId,
@@ -298,6 +303,7 @@ export const getRemediationSources = (investigationId: string, offset = 0, signa
 export const createRemediation = (body: {
   submission_id: string; investigation_id: string; source_request_id: string; explanation_attempt_id: string | null;
   title: string; instructions: string; model: string | null; redact_evidence: boolean; skill_names?: string[];
+  skill_selections?: import("../types/api").SkillSelection[];
 }) => request<import("../types/api").RemediationDetail>("/remediations", { method: "POST", body: JSON.stringify(body) });
 export const listRemediations = (query: URLSearchParams, signal?: AbortSignal) =>
   request<{ items: import("../types/api").RemediationListItem[]; next_offset: number | null }>(
@@ -308,6 +314,7 @@ export const getRemediationProgress = (id: string, revisionId = "", signal?: Abo
   request<import("../types/api").RemediationDetail>(`/remediations/${encodeURIComponent(id)}/progress${revisionId ? `?revision_id=${encodeURIComponent(revisionId)}` : ""}`, { signal });
 export const reviseRemediation = (id: string, body: {
   submission_id: string; base_revision_id: string; instructions: string; model?: string; skill_names?: string[];
+  skill_selections?: import("../types/api").SkillSelection[];
   edited_plan?: import("../types/api").RemediationPlan;
 }) => request<import("../types/api").RemediationDetail>(`/remediations/${encodeURIComponent(id)}/revisions`, { method: "POST", body: JSON.stringify(body) });
 
@@ -425,3 +432,26 @@ export const validatePromptSet = (prompts: Record<string, string>) =>
   request<import("../types/api").PromptValidation>("/prompt-sets/validate", { method: "POST", body: JSON.stringify({ prompts }) });
 export const deletePromptSet = (id: string) =>
   request<{ id: string; deleted_at: string; retained_revisions: boolean }>(`/prompt-sets/${encodeURIComponent(id)}`, { method: "DELETE" });
+
+
+export const getSkillCatalog = (signal?: AbortSignal) =>
+  request<import("../types/api").SkillCatalog>("/skills/catalog", { signal });
+export const listSkills = (category: import("../types/api").SkillCategory, q = "", offset = 0,
+  origin: import("../types/api").SkillOrigin = "all", status = "", signal?: AbortSignal, readyOnly = false) =>
+  request<import("../types/api").SkillListing>(`/skills?${new URLSearchParams({ category, q, offset: String(offset), limit: "24", origin, ...(status ? { status } : {}), ...(readyOnly ? { ready_only: "true" } : {}) })}`, { signal });
+export const getSkill = (id: string, revisionId?: string, signal?: AbortSignal) =>
+  request<import("../types/api").SkillDetail>(`/skills/${encodeURIComponent(id)}${revisionId ? "?revision_id=" + encodeURIComponent(revisionId) : ""}`, { signal });
+export const buildSkillDocument = (metadata: import("../types/api").SkillMetadata, instructions: string, signal?: AbortSignal) =>
+  request<{ path: string; text: string }>("/skills/build-document", { method: "POST", body: JSON.stringify({ metadata, instructions }), signal });
+export const inspectSkill = (body: import("../types/api").SkillPackageInput, signal?: AbortSignal) =>
+  request<import("../types/api").SkillInspection>("/skills/inspect", { method: "POST", body: JSON.stringify(body), signal });
+export const validateSkill = (body: import("../types/api").SkillPackageInput, signal?: AbortSignal) =>
+  request<import("../types/api").SkillValidation>("/skills/validate", { method: "POST", body: JSON.stringify(body), signal });
+export const createSkill = (body: import("../types/api").SkillPackageInput) =>
+  request<import("../types/api").SkillDetail>("/skills", { method: "POST", body: JSON.stringify(body) });
+export const cloneSkill = (id: string, name: string, sourceRevisionId?: string) =>
+  request<import("../types/api").SkillDetail>(`/skills/${encodeURIComponent(id)}/clone`, { method: "POST", body: JSON.stringify({ name, source_revision_id: sourceRevisionId }) });
+export const saveSkillRevision = (id: string, baseRevisionId: string, resources: Record<string, string>) =>
+  request<import("../types/api").SkillDetail>(`/skills/${encodeURIComponent(id)}/revisions`, { method: "POST", body: JSON.stringify({ base_revision_id: baseRevisionId, resources }) });
+export const deleteSkill = (id: string) =>
+  request<{ id: string; deleted_at: string; retained_revisions: boolean }>(`/skills/${encodeURIComponent(id)}`, { method: "DELETE" });

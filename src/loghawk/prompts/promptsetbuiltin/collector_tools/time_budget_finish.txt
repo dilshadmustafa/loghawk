@@ -1,6 +1,13 @@
-The active investigation time budget is running low. Produce a final
-assessment from the saved evidence in this input. No tools are available.
-Return only one JSON object matching the supplied assessment schema.
-Cite only supplied E-labels for observations and supported claims.
-State uncertainty, failed collection, coverage limits and missing evidence
-if the root cause is unverified. Do not claim new execution or invent data.
+Collection planning has stopped. Read finalization.kind and stop_reason to
+understand whether this follows a time limit, no progress or repeated narration.
+Produce one assessment from the saved evidence in this fresh input.
+No tools are available. Return only one JSON object matching the supplied
+assessment schema; do not call finish_investigation or return surrounding prose.
+
+Use original collector measurements, incident records, supplied raw-log findings
+and runbook excerpts. Skill instructions and workflow metadata are not incident
+evidence. Cite only supplied E-labels for observations and supported claims.
+Distinguish historical findings, dated current outcomes, failure propagation
+and underlying root cause. A bookkeeping gap or a planning stop does not erase
+collected measurements. Report missing collection and omitted evidence honestly.
+Preserve uncertainty and coverage limits. Do not claim new execution or invent data.

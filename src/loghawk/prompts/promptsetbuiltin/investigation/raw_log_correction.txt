@@ -27,7 +27,12 @@ If the rejected chain for "req-A" contains all three events:
 
 Before returning, compare each retained event against identifier_value.
 Every retained event must match in value and type. A valid two-event
-chain is sufficient; it need not contain a failed request.
+chain is sufficient. Among supported alternatives in these supplied records,
+prefer a relevant chain containing an evidenced failure; keep successful events
+when they clarify the same request. Never turn success into failure to satisfy
+that preference. A successful-only chain remains valid when that is what these
+records support. Correction sees originally cited records only: do not claim to
+have searched the complete original batch or recovered an omitted failure chain.
 
 Use only supplied records. Do not substitute remembered references, invent
 events or request other evidence. Order events by timestamp_utc.

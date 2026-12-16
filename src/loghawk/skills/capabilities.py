@@ -90,7 +90,7 @@ def snapshot_selection_valid(snapshot):
 def resolve_capabilities(skill_snapshot, eligible_collectors):
     """Project all eligible matches without executing, auto-selecting or granting access."""
     if (not isinstance(skill_snapshot, dict) or type(skill_snapshot.get("format_version")) is not int
-            or skill_snapshot["format_version"] != 1
+            or skill_snapshot["format_version"] not in {1, 2}
             or not isinstance(skill_snapshot.get("skills"), list)
             or not snapshot_selection_valid(skill_snapshot)):
         raise ValueError("Expected a bounded skill snapshot with format_version=1.")
@@ -101,9 +101,10 @@ def resolve_capabilities(skill_snapshot, eligible_collectors):
     for skill in skill_snapshot["skills"]:
         if not isinstance(skill, dict) or not isinstance(skill.get("name"), str):
             raise ValueError("Invalid skill snapshot entry.")
-        if skill["name"] in seen_skills:
-            raise ValueError("Skill snapshots must not repeat skill names.")
-        seen_skills.add(skill["name"])
+        identity = skill.get("skill_id", skill["name"])
+        if not isinstance(identity, str) or identity in seen_skills:
+            raise ValueError("Skill snapshots must not repeat Skill identities.")
+        seen_skills.add(identity)
         declaration = validate_capability_declaration(skill.get("capability_contract", {"version": 1}))
         requirements.append((skill, declaration))
     requested = {capability for _, declaration in requirements
@@ -140,6 +141,8 @@ def resolve_capabilities(skill_snapshot, eligible_collectors):
     for skill, declaration in requirements:
         row = {"name": skill["name"], "version": skill.get("version"),
                "package_sha256": skill.get("package_sha256")}
+        row.update({key: skill[key] for key in ("skill_id", "revision_id", "revision_number", "userid", "builtin")
+                    if key in skill})
         for field in ("required_capabilities", "optional_capabilities"):
             row[field] = [{"capability": capability,
                            "status": "AVAILABLE" if matches[capability] else "UNAVAILABLE",

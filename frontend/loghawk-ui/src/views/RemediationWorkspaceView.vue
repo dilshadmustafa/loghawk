@@ -5,7 +5,8 @@ import { ApiError, createRemediation, getRemediation, getRemediationProfiles, ge
 import RemediationStepCard from "../components/RemediationStepCard.vue";
 import RemediationLiveProgress from "../components/RemediationLiveProgress.vue";
 import RemediationSkillPicker from "../components/RemediationSkillPicker.vue";
-import type { Investigation, RemediationDetail, RemediationPlan, RemediationProfiles, RemediationSource } from "../types/api";
+import type { Investigation, RemediationDetail, RemediationPlan, RemediationProfiles, RemediationSource, SelectedSkill } from "../types/api";
+import { restoreSkillSelection, savedSkillNames, selectionKey, selectionPairs, skillRevisionLink } from "../services/skillWorkspace";
 
 const route = useRoute(), router = useRouter();
 const planId = computed(() => typeof route.params.id === "string" ? route.params.id : "");
@@ -21,9 +22,11 @@ const investigationsBusy = ref(false), investigationError = ref(""), investigati
 const sources = ref<RemediationSource[]>([]), sourcesBusy = ref(false), sourcesError = ref("");
 const sourcesNext = ref<number | null>(null), sourceRequestId = ref(""), explanationAttemptId = ref("");
 const title = ref(""), instructions = ref(""), model = ref(""), redactEvidence = ref(true);
-const selectedSkillNames = ref<string[]>([]);
-const savedSkillNames = computed(() => detail.value?.revision.settings.skill_names || []);
-const skillSelectionChanged = computed(() => JSON.stringify(selectedSkillNames.value) !== JSON.stringify(savedSkillNames.value));
+const selectedSkills = ref<SelectedSkill[] | null>([]);
+const skillSelectionBusy = ref(false);
+const legacySkillNames = computed(() => savedSkillNames(detail.value?.revision.settings.skill_names));
+const savedSkills = computed(() => restoreSkillSelection(detail.value?.revision.settings.skill_selections, detail.value?.revision.settings.skills, "remediation"));
+const skillSelectionChanged = computed(() => selectionKey(selectedSkills.value) !== selectionKey(savedSkills.value));
 const followup = ref(""), draftPlan = ref<RemediationPlan | null>(null), editingStep = ref(-1), stepJson = ref(""), editError = ref("");
 type CreateBody = Parameters<typeof createRemediation>[0];
 type RevisionBody = Parameters<typeof reviseRemediation>[1];
@@ -44,7 +47,7 @@ const references = computed(() => {
 });
 const visiblePlan = computed(() => detail.value?.revision.plan);
 const createLocked = computed(() => saving.value || !!pendingCreate.value);
-const canStart = computed(() => !!profiles.value && !!selectedInvestigation.value && !!sourceRequestId.value && !!model.value && (!!activeSource.value?.has_assessment || !!explanationAttemptId.value));
+const canStart = computed(() => !skillSelectionBusy.value && selectedSkills.value !== null && !!profiles.value && !!selectedInvestigation.value && !!sourceRequestId.value && !!model.value && (!!activeSource.value?.has_assessment || !!explanationAttemptId.value));
 const statusLabel = (value: string) => ({ QUEUED: "Queued", PLANNING: "Planning", READY_FOR_REVIEW: "Ready for review", NEEDS_INPUT: "Needs input", FAILED: "Failed", INTERRUPTED: "Interrupted" } as Record<string, string>)[value] || value;
 const date = (value: string) => new Date(value).toLocaleString();
 const skillLabel = (name: string) => name.split("-").map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
@@ -58,10 +61,12 @@ let pollFailures = 0;
 
 function stopPolling() { if (pollTimer !== undefined) window.clearTimeout(pollTimer); pollTimer = undefined; pollController?.abort(); }
 function isCurrent(current: number) { return !disposed && current === generation; }
-function applyProgress(next: RemediationDetail) {
+function applyProgress(next: RemediationDetail, preserveSelection = false) {
   const previous = detail.value;
+  const keepSelection = preserveSelection || (previous?.revision.id === next.revision.id && skillSelectionChanged.value);
   if (previous?.revision.id === next.revision.id && !next.revision.source_snapshot) next.revision.source_snapshot = previous.revision.source_snapshot;
   detail.value = next; loadedRevisionId.value = next.revision.id; checkedAt.value = Date.now();
+  if (!keepSelection) selectedSkills.value = savedSkills.value === null ? null : [...savedSkills.value];
 }
 function schedulePoll(current: number, delay = 2500) {
   if (!isCurrent(current)) return;
@@ -103,7 +108,7 @@ async function loadPage(preserveEdits = false) {
   loading.value = true; connectionMessage.value = "";
   if (!preserveEdits || (!pendingCreate.value && !pendingRevision.value)) error.value = "";
   detail.value = null;
-  if (!preserveEdits) { selectedSkillNames.value = []; draftPlan.value = null; editingStep.value = -1; pendingCreate.value = null; pendingRevision.value = null; followup.value = ""; loadedRevisionId.value = ""; }
+  if (!preserveEdits) { selectedSkills.value = []; draftPlan.value = null; editingStep.value = -1; pendingCreate.value = null; pendingRevision.value = null; followup.value = ""; loadedRevisionId.value = ""; }
   try {
     const results = await Promise.allSettled([getRemediationProfiles(signal), planId.value ? getRemediation(planId.value, selectedRevision, signal) : Promise.resolve(null)]);
     if (!isCurrent(current)) return;
@@ -116,8 +121,7 @@ async function loadPage(preserveEdits = false) {
     const planResult = results[1];
     if (planResult.status === "rejected") throw planResult.reason;
     if (planResult.value) {
-      applyProgress(planResult.value);
-      if (!preserveSkillSelection) selectedSkillNames.value = [...savedSkillNames.value];
+      applyProgress(planResult.value, preserveSkillSelection);
       if (active.value) schedulePoll(current);
     }
     else { void loadInvestigations(0); }
@@ -158,7 +162,7 @@ function chooseSource() {
 async function startPlanning() {
   if (saving.value || (!pendingCreate.value && !canStart.value)) return;
   pendingCreate.value ??= { submission_id: newSubmissionId(), investigation_id: selectedInvestigation.value!.id, source_request_id: sourceRequestId.value,
-    explanation_attempt_id: explanationAttemptId.value || null, title: title.value.trim(), instructions: instructions.value.trim(), model: model.value, redact_evidence: redactEvidence.value, skill_names: [...selectedSkillNames.value] };
+    explanation_attempt_id: explanationAttemptId.value || null, title: title.value.trim(), instructions: instructions.value.trim(), model: model.value, redact_evidence: redactEvidence.value, skill_selections: selectionPairs(selectedSkills.value || []) };
   saving.value = true; error.value = ""; const current = generation;
   try {
     const result = await createRemediation(pendingCreate.value);
@@ -173,7 +177,7 @@ async function startPlanning() {
 function ensureDraft() {
   if (!draftPlan.value && detail.value?.revision.model_plan) {
     draftPlan.value = JSON.parse(JSON.stringify(detail.value.revision.model_plan)) as RemediationPlan;
-    selectedSkillNames.value = [...savedSkillNames.value];
+    selectedSkills.value = savedSkills.value === null ? null : [...savedSkills.value];
   }
   return draftPlan.value;
 }
@@ -199,11 +203,12 @@ function excludeStep(index: number) {
 }
 function discardDraft() { draftPlan.value = null; editingStep.value = -1; editError.value = ""; }
 async function saveRevision(edited = false) {
-  if (!detail.value || saving.value || (!pendingRevision.value && !canEdit.value)) return;
+  if (!detail.value || saving.value || skillSelectionBusy.value || (!pendingRevision.value && !canEdit.value)) return;
   if (!pendingRevision.value && !edited && !followup.value.trim() && !skillSelectionChanged.value) return;
   pendingRevision.value ??= { submission_id: newSubmissionId(), base_revision_id: detail.value.revision.id,
     instructions: followup.value.trim() || (edited ? "Reviewed plan edits" : "Replan using the selected remediation skills."), model: model.value,
-    ...(edited && draftPlan.value ? { edited_plan: draftPlan.value } : { skill_names: [...selectedSkillNames.value] }) };
+    ...(edited && draftPlan.value ? { edited_plan: draftPlan.value }
+      : skillSelectionChanged.value && selectedSkills.value !== null ? { skill_selections: selectionPairs(selectedSkills.value) } : {}) };
   saving.value = true; error.value = ""; const current = generation;
   try {
     const result = await reviseRemediation(detail.value.id, pendingRevision.value);
@@ -250,7 +255,7 @@ onBeforeUnmount(() => { disposed = true; ++generation; ++searchGeneration; ++sou
         <label class="field">Objective and operational constraints <span class="optional">Optional</span><textarea v-model="instructions" rows="4" maxlength="12000" placeholder="Describe the desired outcome, permitted targets, maintenance window or changes to avoid…"></textarea></label>
         <div class="planning-controls">
           <div class="model-control"><label class="field">Remediation model<select v-model="model"><option v-for="option in profiles?.models || []" :key="option" :value="option">{{ option }}</option></select></label><p class="muted">Finds suitable tasks and proposes actions, rollback steps and recovery checks.</p></div>
-          <RemediationSkillPicker v-model="selectedSkillNames" :skills="profiles?.available_skills || []" :maximum="profiles?.max_selected_skills || 3" :disabled="createLocked || !profiles" />
+          <RemediationSkillPicker v-model="selectedSkills" :maximum="profiles?.max_selected_skills || 3" :disabled="createLocked || !profiles" @busy="skillSelectionBusy = $event" />
         </div>
         <label class="checkbox"><input v-model="redactEvidence" type="checkbox" /> Redact sensitive values in saved records and AI input</label><p class="muted source-help">When enabled, sensitive values in planning evidence, arguments and diagnostics are masked before saving or sharing with the model.</p>
       </fieldset>
@@ -274,13 +279,13 @@ onBeforeUnmount(() => { disposed = true; ++generation; ++searchGeneration; ++sou
         <section v-else class="card"><h2>Building your plan</h2><p class="muted">Proposed actions will appear here when the planning attempt finishes. You can leave this page and return through List Remediation.</p></section>
         <section v-if="detail.can_modify && !active && latestRevision?.id === detail.revision.id" class="card refine"><h2>Refine this plan</h2><label class="field">Instructions for the next revision<textarea v-model="followup" :disabled="saving || !!pendingRevision" rows="3" maxlength="12000" placeholder="Explain what should change, or provide missing information…"></textarea></label><div class="planning-controls">
           <label class="field model-control">Remediation model<select v-model="model" :disabled="saving || !!pendingRevision"><option v-for="option in profiles?.models || []" :key="option" :value="option">{{ option }}</option></select></label>
-          <RemediationSkillPicker v-model="selectedSkillNames" :skills="profiles?.available_skills || []" :maximum="profiles?.max_selected_skills || 3" :disabled="!canEdit || !!draftPlan || !profiles" />
-        </div><p v-if="draftPlan" class="muted source-help">Reviewed JSON edits retain the base revision’s captured skills. Create an AI revision to change skills.</p><div class="actions"><button class="btn primary" :disabled="saving || (!pendingRevision && ((!followup.trim() && !skillSelectionChanged) || !!draftPlan || !profiles))" @click="saveRevision()">{{ saving ? 'Saving revision…' : pendingRevision ? 'Retry submission' : 'Create revised plan' }}</button><span class="muted">Uses the same saved RCA basis.</span></div></section>
+          <RemediationSkillPicker v-model="selectedSkills" :maximum="profiles?.max_selected_skills || 3" :legacy-names="legacySkillNames" :disabled="!canEdit || !!draftPlan || !profiles" @busy="skillSelectionBusy = $event" />
+        </div><p v-if="draftPlan" class="muted source-help">Reviewed JSON edits retain the base revision’s captured skills. Create an AI revision to change skills.</p><div class="actions"><button class="btn primary" :disabled="saving || skillSelectionBusy || (!pendingRevision && ((!followup.trim() && !skillSelectionChanged) || !!draftPlan || !profiles))" @click="saveRevision()">{{ saving ? 'Saving revision…' : pendingRevision ? 'Retry submission' : 'Create revised plan' }}</button><span class="muted">Uses the same saved RCA basis.</span></div></section>
         <p v-if="latestRevision?.id !== detail.revision.id" class="muted">This is an earlier revision. <RouterLink :to="`/remediations/${detail.id}`">Open the latest revision</RouterLink> to make changes.</p>
       </section>
       <RemediationLiveProgress v-if="tab === 'activity' && !active && !connectionMessage" :detail="detail" :checked-at="checkedAt" :connection-message="connectionMessage" />
       <section v-if="tab === 'source'" class="card source-details"><h2>Saved RCA basis</h2><p class="muted">This snapshot preserves the selected RCA result and its evidence when planning started.</p><details><summary>Source snapshot and evidence references</summary><pre>{{ pretty(detail.revision.source_snapshot) }}</pre></details><h2>Remediation skills used by this revision</h2>
-        <div v-if="detail.revision.settings.skills?.length" class="saved-skills"><table><thead><tr><th>Skill</th><th>Version</th><th>Package SHA-256</th></tr></thead><tbody><tr v-for="skill in detail.revision.settings.skills" :key="skill.name"><td>{{ skillLabel(skill.name) }}</td><td>{{ skill.version }}</td><td><code>{{ skill.package_sha256 }}</code></td></tr></tbody></table></div>
+        <div v-if="detail.revision.settings.skills?.length" class="saved-skills"><table><thead><tr><th>Skill</th><th>Owner / collection</th><th>Revision</th><th>Version</th><th>Package SHA-256</th></tr></thead><tbody><tr v-for="skill in detail.revision.settings.skills" :key="skill.skill_id || skill.name"><td>{{ skillLabel(skill.name) }}</td><td>{{ skill.builtin ? 'SkillsBuiltin' : skill.userid || 'Not recorded' }}</td><td><RouterLink v-if="skill.skill_id && skill.revision_id" :to="skillRevisionLink('remediation', { skill_id: skill.skill_id, revision_id: skill.revision_id })" target="_blank" rel="noopener">{{ skill.revision_number ? 'Revision ' + skill.revision_number : 'Saved revision' }} ↗</RouterLink><span v-else>Not recorded</span></td><td>{{ skill.version }}</td><td><code>{{ skill.package_sha256 }}</code></td></tr></tbody></table></div>
         <p v-else class="muted">No additional remediation skills were selected for this revision.</p>
         <p class="muted source-help">Saved skill instructions are planning guidance. They do not establish incident facts or authorize task execution.</p>
         <h2>Model settings and usage</h2><p>Model: <strong>{{ detail.revision.settings.model }}</strong></p><details><summary>Settings recorded for this revision</summary><pre>{{ pretty(detail.revision.settings) }}</pre></details><article v-for="event in detail.events.filter(item => item.kind === 'model')" :key="event.id" class="model-event"><h3>{{ event.title }} · {{ event.status }}</h3><p class="muted">{{ date(event.created_at) }}</p><details><summary>Invocation settings, usage and diagnostics</summary><pre>{{ pretty(event.details) }}</pre></details></article></section>

@@ -483,7 +483,8 @@ export interface RemediationRevision {
   settings: {
     model: string; limits: Record<string, number>; redact_evidence: boolean;
     skill_names?: string[];
-    skills?: { name: string; version: string; package_sha256: string }[];
+    skill_selections?: SkillSelection[];
+    skills?: SkillUsage[];
     [key: string]: unknown;
   };
   source_snapshot?: Record<string, unknown>; model_plan: RemediationPlan | null; plan: RemediationPlan | null;
@@ -550,3 +551,71 @@ export interface RcaPromptSetSelection {
 
 export type RcaSkillCategory = "investigation" | "raw_log_correlation";
 export interface RcaSkills { skills: RcaSkill[] }
+
+
+// Authoring and explicit runtime selection share these categories.
+export type SkillCategory = "investigation" | "raw_log_correlation" | "remediation";
+export interface SkillSelection { skill_id: string; revision_id: string }
+export interface SkillUsage {
+  name: string; version: string; package_sha256?: string;
+  skill_id?: string; revision_id?: string; revision_number?: number; userid?: string; builtin?: boolean;
+}
+export interface SelectedSkill extends SkillSelection {
+  name: string; userid: string; builtin: boolean; revision_number: number; version: string;
+}
+export type SkillStatus = "READY" | "DRAFT";
+export type SkillOrigin = "all" | "mine" | "builtin";
+export type SkillMetadata = Record<string, string | Record<string, string>>;
+export interface SkillLimits {
+  max_skill_bytes: number; max_reference_bytes: number; max_capability_bytes: number;
+  max_package_bytes: number; max_references: number;
+}
+export interface SkillValidation {
+  status: SkillStatus; category: SkillCategory; total_bytes: number; content_sha256: string;
+  errors: { path: string; message: string }[];
+  files: { path: string; bytes: number; sha256: string | null; errors: string[] }[];
+  limits: SkillLimits;
+}
+export interface SkillCapabilities {
+  version: 1; required_capabilities: string[]; optional_capabilities: string[];
+  metric_contract?: { profile: string; metrics: { name: string; type: "counter" | "gauge" | "histogram_bucket"; labels: string[] }[] };
+}
+export interface SkillInspection {
+  validation: SkillValidation;
+  form: { metadata: SkillMetadata; instructions: string } | null;
+  capabilities: SkillCapabilities | null; capabilities_editable: boolean;
+}
+export interface SkillRevisionSummary {
+  id: string; number: number; base_revision_id: string | null; status: SkillStatus;
+  content_sha256: string; created_by: string; created_at: string | null;
+}
+export interface SkillRevision extends SkillRevisionSummary {
+  resources: Record<string, string>; validation: SkillValidation;
+}
+export interface SkillSummary {
+  id: string; name: string; category: SkillCategory; userid: string; builtin: boolean;
+  collection: string; description: string; version: string | null;
+  head_revision_id: string; ready_revision_id: string | null;
+  created_at: string | null; updated_at: string | null; deleted_at: string | null;
+  cloned_from_skill_id: string | null; cloned_from_revision_id: string | null;
+  revision: SkillRevisionSummary;
+  permissions: { can_edit: boolean; can_delete: boolean; can_clone: boolean };
+}
+export interface SkillCloneSource {
+  format_version: number; skill_id: string; revision_id: string; category: SkillCategory;
+  name: string; userid: string; builtin: boolean; resources: Record<string, string>;
+  validation: SkillValidation; content_sha256: string;
+}
+export interface SkillDetail extends SkillSummary {
+  revision: SkillRevision; revisions: SkillRevisionSummary[]; clone_source: SkillCloneSource | null;
+  revision_count: number; omitted_revision_count: number; limits: SkillLimits;
+  events: { id: string; actor_userid: string; action: string; revision_id: string | null; created_at: string; details: Record<string, unknown> }[];
+  omitted_event_count: number;
+}
+export interface SkillListing { items: SkillSummary[]; total: number; offset: number; limit: number; limits: SkillLimits }
+export interface SkillCatalog {
+  categories: { id: SkillCategory; label: string; supports_capabilities: boolean }[];
+  resources: string[]; limits: SkillLimits; max_selected_skills: number;
+  permissions: { can_create: boolean; can_validate: boolean; can_view: boolean };
+}
+export interface SkillPackageInput { category: SkillCategory; name: string; resources: Record<string, string> }

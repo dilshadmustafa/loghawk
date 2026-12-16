@@ -116,6 +116,12 @@ def _skill_root(name, category="investigation"):
 def _document(name, category="investigation"):
     root = _skill_root(name, category)
     text, size = _read(root.joinpath("SKILL.md"), MAX_SKILL_BYTES, boundary=root)
+    return parse_document(name, text), size
+
+
+def parse_document(name, text):
+    """Parse bounded skill text without reading a directory."""
+    _name(name)
     lines = text.splitlines(keepends=True)
     if not lines or lines[0].strip() != "---":
         raise ValueError("SKILL.md must start with YAML frontmatter delimited by ---.")
@@ -152,7 +158,7 @@ def _document(name, category="investigation"):
         "metadata": metadata, "instructions": instructions,
         "content_sha256": sha256(instructions.encode("utf-8")).hexdigest(),
         "source_sha256": source_hash,
-    }, size
+    }
 
 
 def _capability_sidecar(name, category="investigation"):
@@ -161,13 +167,18 @@ def _capability_sidecar(name, category="investigation"):
     if not resource.is_file():
         return None, 0
     text, size = _read(resource, MAX_CAPABILITY_BYTES, boundary=root)
+    return parse_capability_document(name, text), size
+
+
+def parse_capability_document(name, text):
+    """Parse bounded capability text without reading a directory."""
     try:
         declaration = yaml.load(text, Loader=_SkillYamlLoader)
     except yaml.YAMLError as exc:
         raise ValueError("Skill capability YAML is invalid: " + name) from exc
     return {"path": "loghawk.yaml", "content": text,
             "content_sha256": sha256(text.encode("utf-8")).hexdigest(),
-            "declaration": validate_capability_declaration(declaration)}, size
+            "declaration": validate_capability_declaration(declaration)}
 
 
 def list_skills(*, category="investigation") -> list[dict]:
@@ -237,16 +248,25 @@ def snapshot_skills(names: list[str], *, category="investigation") -> dict:
 
 def read_snapshot_reference(snapshot: dict, skill_name: str, reference_path: str) -> str:
     """Read an already-captured reference without reopening disk files."""
-    _name(skill_name)
+    if not isinstance(skill_name, str) or not skill_name:
+        raise ValueError("Supply a captured Skill ID or an unambiguous legacy name.")
     path = _relative_path(reference_path)
     if len(path.parts) != 2 or path.parts[0] != "references" or path.suffix != ".md":
         raise ValueError("Only captured references/*.md documents can be loaded.")
     if (not isinstance(snapshot, dict) or type(snapshot.get("format_version")) is not int
-            or snapshot["format_version"] != 1 or not isinstance(snapshot.get("skills"), list)):
+            or snapshot["format_version"] not in {1, 2} or not isinstance(snapshot.get("skills"), list)):
         raise ValueError("Unsupported skill snapshot.")
-    for document in snapshot["skills"]:
-        if not isinstance(document, dict) or document.get("name") != skill_name:
-            continue
+    if snapshot.get("format_version") == 2:
+        from .selection import verify_snapshot
+        verify_snapshot(snapshot, snapshot.get("category"))
+    matches = [item for item in snapshot["skills"] if isinstance(item, dict)
+               and item.get("skill_id") == skill_name]
+    if not matches:
+        _name(skill_name)
+        matches = [item for item in snapshot["skills"] if isinstance(item, dict) and item.get("name") == skill_name]
+    if len(matches) > 1:
+        raise ValueError("Skill name is ambiguous. Supply its captured Skill ID.")
+    for document in matches:
         for reference in document.get("references", []):
             if not isinstance(reference, dict) or reference.get("path") != reference_path:
                 continue

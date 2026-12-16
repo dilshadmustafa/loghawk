@@ -17,7 +17,7 @@ from loghawk.api.services import investigation_assessment as assessment, rag_ser
 from loghawk.api.services import investigation_raw_correlation as raw_correlation
 from loghawk.api.services import investigation_conclusion_review as conclusion_review
 from loghawk.api.services import investigation_current_status as current_status
-from loghawk.api.services.collector_evidence import bounded_json, compact_evidence, evidence_metadata, prepare_model_evidence
+from loghawk.api.services.collector_evidence import bounded_json, compact_evidence, decision_evidence_view, evidence_metadata, prepare_model_evidence
 from loghawk.builtin_tasks import builtin_task_registry as registry
 from loghawk.builtin_tasks.loader import load_definitions
 from loghawk.builtin_tasks.contracts import validate_arguments, validate_schema
@@ -26,6 +26,8 @@ from loghawk.llm.client import _chat_model, EmptyToolResponseError
 from loghawk.prompts.resolver import load_prompt, metadata as prompt_set_metadata
 from loghawk.api.services import prompt_set_store
 from loghawk.skills import runtime as skill_runtime
+from loghawk.skills.selection import snapshot_selections
+from loghawk.api.services import skill_selection
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +82,7 @@ def redact_audit_metadata(value):
         "LH_LLM_TOOL_MAX_TOKENS",
         "LH_LLM_REASONING_MAX_TOKENS",
         "LH_LLM_RAWLOG_CORRELATION_MAX_TOKENS",
-        "estimated_input_tokens", "reserved_output_tokens", "input_budget_tokens", "context_length_tokens",
+        "estimated_input_tokens", "original_estimated_input_tokens", "reserved_output_tokens", "input_budget_tokens", "context_length_tokens",
         "prompt_tokens",
         "completion_tokens",
         "total_tokens",
@@ -169,12 +171,28 @@ def _dispatcher_tools():
     return [
         {"type": "function", "function": {
             "name": "list_collectors",
-            "description": "Discover eligible collector contracts by name or capability; paginate using next_offset. For Prometheus use prometheus-query or prometheus-query-range with exact metrics from an applicable skill contract or saved evidence. Metric discovery is disabled; report missing metric information instead of guessing.",
+            "description": (
+                "Discover eligible collector contracts by name or capability only "
+                "when the required contract has not already been supplied by "
+                "server-resolved skills or discovery in this request. Reuse supplied "
+                "IDs, versions and argument schemas; paginate using next_offset only "
+                "when needed. For Prometheus obtain prometheus-query or "
+                "prometheus-query-range as needed. This discovers collector contracts, "
+                "not metrics or application outcomes. Metric discovery is disabled; "
+                "use exact metrics from an applicable skill contract or saved evidence."
+            ),
             "parameters": DISCOVERY_SCHEMA,
         }},
         {"type": "function", "function": {
             "name": "execute_collector",
-            "description": "Request the exact collector version returned by list_collectors. The server enforces argument review and execution-policy confirmation.",
+            "description": (
+                "Request execution using the exact collector ID, version and argument "
+                "schema supplied by server-resolved skills or list_collectors in this "
+                "request. A supplied skill contract does not need rediscovery. When "
+                "current application outcomes are required, request a suitable outcome "
+                "query before recording its attempted checkpoint. The server enforces "
+                "argument review and execution-policy confirmation."
+            ),
             "parameters": {"type": "object", "properties": {
                 "collector_id": {"type": "string"},
                 "version": {"type": "string"},
@@ -215,7 +233,26 @@ def _finalization_reserve(state):
         config.LH_LLM_TOOL_TIMEOUT_SECONDS * 0.25)))
 
 
+def _begin_structured_finish(request_id, state, userid, deadline, kind, reason):
+    """Schedule one JSON assessment using focused saved evidence."""
+    store.raise_if_stopped(request_id)
+    state["structured_finish_pending"] = True
+    state["finalization_details"] = {
+        "kind": kind, "response_mode": "assessment_json",
+        "input_strategy": "focused_saved_evidence", "reason": reason,
+        "remaining_seconds": round(max(0, deadline - time.monotonic()), 3),
+        "reserve_seconds": _finalization_reserve(state),
+    }
+    for key in ("next_turn_is_narration_correction", "next_turn_is_empty_recovery",
+                "next_turn_is_finish_recovery"):
+        state.pop(key, None)
+    return _structured_final_assessment(request_id, state, userid, deadline)
+
+
 def _begin_time_budget_finish(request_id, state, userid, deadline, reason):
+    if (state.get("investigation_context") or {}).get("structured_finalization_version") == 1:
+        return _begin_structured_finish(
+            request_id, state, userid, deadline, "time_budget", reason)
     store.raise_if_stopped(request_id)
     state["time_budget_finish_pending"] = True
     state["finalization_details"] = {
@@ -224,7 +261,7 @@ def _begin_time_budget_finish(request_id, state, userid, deadline, reason):
     }
     state.pop("next_turn_is_narration_correction", None)
     state.pop("next_turn_is_empty_recovery", None)
-    return _structured_time_budget_finish(request_id, state, userid, deadline)
+    return _structured_final_assessment(request_id, state, userid, deadline)
 
 
 def _progress(state, *, reason=None):
@@ -561,6 +598,47 @@ def _investigation_progress_marker(state):
 def _discovery_recovery_active(state):
     marker = state.get("discovery_recovery_marker")
     return marker is not None and marker == _discovery_progress(state)
+
+
+def _no_progress_recovery_active(state):
+    return (state.get("no_progress_recovery") or {}).get("status") in {"offered", "attempted"}
+
+
+def _offer_no_progress_recovery(request_id, state, deadline):
+    """Offer at most one normal-budget tool turn; AI still chooses the action."""
+    snapshot = state.get("investigation_context") or {}
+    if snapshot.get("no_progress_recovery_version") != 1 or state.get("no_progress_recovery"):
+        return False
+    prompt = snapshot.get("no_progress_recovery_prompt") or {}
+    section = str(prompt.get("text", "")).partition("[no_progress_recovery]")[2].strip()
+    actions = sorted({tool["function"]["name"] for tool in _available_tools(state)}
+                     - {"finish_investigation"})
+    if (state.get("current_check") or {}).get("status") in {"attempted", "not_required"}:
+        actions = [name for name in actions if name != "record_current_check"]
+    reason = None
+    if not section:
+        reason = "No captured no-progress recovery instructions are available."
+    elif state.get("model_turns", 0) > _limit(state, "MAX_MODEL_TURNS") - 2:
+        reason = "Insufficient model turns for recovery plus finalization."
+    elif _remaining(deadline) <= _finalization_reserve(state):
+        reason = "No working time remains outside the finalization reserve."
+    elif not actions:
+        reason = "No remaining work action is offered under the existing budgets and scheduling."
+    recovery = {
+        "status": "skipped" if reason else "offered",
+        "max_attempts": 1, "available_actions": actions,
+        "stalled_turns": state.get("no_progress_turns", 0),
+        "reason": reason or "Three turns made no accepted progress; offer one useful next action.",
+    }
+    state["no_progress_recovery"] = recovery
+    if reason is None:
+        state["no_progress_recovery_marker"] = deepcopy(_investigation_progress_marker(state))
+        for key in ("next_turn_is_narration_correction", "next_turn_is_empty_recovery"):
+            state.pop(key, None)
+    store.record(request_id, {"name": "No-progress recovery opportunity"}, {}, "COMPLETED",
+                 _json({**recovery, "notice": "Control decision only; no tool has run."}),
+                 tool_type="control")
+    return reason is None
 
 
 def _available_tools(state):
@@ -957,6 +1035,10 @@ def _empty_metric_names_feedback(request_id, target, arguments):
 class ContextBudgetError(ValueError):
     """Input rejected before a tool request or collector execution is created."""
 
+    def __init__(self, message, preparation=None):
+        super().__init__(message)
+        self.preparation = preparation
+
 
 def _input_tokens(messages, tools, model=None):
     """Estimate provider input tokens, including tools and template headroom.
@@ -1039,7 +1121,7 @@ def _raw_model_context(value, aliases):
     return value
 
 
-def _prepared_correlations(reports, aliases, limit):
+def _prepared_correlations(reports, aliases, limit, *, chains_only=False):
     """Prioritize whole AI-selected chains; every admitted claim keeps its rows."""
     result = {"reports": [], "omitted_chains": 0, "omitted_claims": 0,
               "omitted_reports": len(reports), "omitted_gap_items": 0,
@@ -1125,6 +1207,11 @@ def _prepared_correlations(reports, aliases, limit):
         candidate = {**chain, "events": [
             {**event, "reference": aliases[event["reference"]]} for event in chain["events"]]}
         admit(item, "correlations", candidate, packet["records"], "omitted_chains")
+    if chains_only:
+        for entry in prepared:
+            admit(entry["item"])
+        result["reports"].sort(key=lambda item: item["analysis"])
+        return result
     # Preserve material gaps before supplementary claims; next steps are last.
     for field in ("missing_evidence", "correlation_limitations"):
         for entry in prepared:
@@ -1667,6 +1754,54 @@ def _visible_labels(prepared_context, views):
     return sorted(labels)
 
 
+def _correlation_keys(view):
+    keys = set()
+    for report in view.get("reports", []):
+        occurrences = {}
+        for chain in report.get("correlations", []):
+            text = _json(chain)
+            occurrences[text] = occurrences.get(text, 0) + 1
+            keys.add((report["analysis"], text, occurrences[text]))
+    return keys
+
+
+def _decision_minimums(snapshot, events, aliases, reports, ceiling, correlation_limit):
+    """Project saved evidence without ranking services or choosing a diagnosis."""
+    candidates = set(current_status.decision_collection_calls(snapshot, events, store.now()))
+    views, audit = {}, {"version": 1, "scope": "saved_evidence_only", "application_results": {}}
+    for event in events:
+        key = event["call_id"]
+        if key not in candidates:
+            continue
+        text = decision_evidence_view(event["evidence"], ceiling, aliases, call_id=key)
+        audit["application_results"][key] = {
+            "evidence_label": (aliases or {}).get("collector:" + key),
+            "protected": text is not None,
+            "minimum_chars": len(text) if text is not None else None,
+            "reason": ("All saved data retained, or matrix sampled with every series/label retained."
+                       if text is not None else
+                       "No complete bounded result/all-series matrix projection fits the configured result ceiling."),
+        }
+        if text is not None:
+            views[key] = text
+    core = (_prepared_correlations(reports, aliases, correlation_limit, chains_only=True)
+            if reports else None)
+    keys = _correlation_keys(core) if core else set()
+    available = sum(len(report.get("correlations", [])) for report in reports or [])
+    protected_count = sum(len(item.get("correlations", []))
+                          for item in (core or {}).get("reports", []))
+    audit["raw_log_chains"] = {
+        "available": available, "protected": protected_count,
+        "outside_protected_core": available - protected_count,
+        "minimum_chars": len(_json(core)) if keys else 0,
+        "supporting_evidence_labels": sorted({row["evidence_ref"]
+            for item in (core or {}).get("reports", [])
+            for row in item.get("supporting_records", [])}),
+        "selection": "Existing round-robin order of AI-selected complete chains within the configured ceiling.",
+    }
+    return views, core if keys else None, audit
+
+
 def _prepare_model_inputs(snapshot, events, aliases, make_messages, tools, budget, drop_history=None,
                           model=None, context_length=None, max_tokens=None, correlation_reports=None,
                           shrink_ledger=None, shrink_discovery=None, shrink_rejections=None,
@@ -1690,18 +1825,45 @@ def _prepare_model_inputs(snapshot, events, aliases, make_messages, tools, budge
         limits["correlation"] = max(ceiling, min(24000, budget * 2))
         weights["correlation"] = 6
         floors["correlation"] = min(limits["correlation"], 1536)
+    retention_enabled = (snapshot or {}).get("decision_evidence_retention_version") == 1
+    protected_views, correlation_core, retention = {}, None, None
+    if retention_enabled:
+        protected_views, correlation_core, retention = _decision_minimums(
+            snapshot, events, aliases, correlation_reports, ceiling, limits.get("correlation", 0))
+        for key, text in protected_views.items():
+            floors[key] = max(floors[key], len(text))
+        if correlation_core:
+            floors["correlation"] = max(floors["correlation"], len(_json(correlation_core)))
+    original_estimate = None
+    reductions = []
     while True:
         prepared_context = investigation_context.prepared(snapshot, limits["context"], aliases) if snapshot else None
         context_size = len(_json(prepared_context)) if prepared_context else 0
         if prepared_context is not None and correlation_reports:
             prepared_context["raw_log_correlation"] = _prepared_correlations(
                 correlation_reports, aliases, limits["correlation"])
+            if (correlation_core and not _correlation_keys(correlation_core).issubset(
+                    _correlation_keys(prepared_context["raw_log_correlation"]))):
+                prepared_context["raw_log_correlation"] = deepcopy(correlation_core)
         views = [{"event": event, "limit": limits[event["call_id"]],
-                  "text": prepare_model_evidence(event["evidence"], limits[event["call_id"]], aliases)}
+                  "text": (protected_views[event["call_id"]] if event["call_id"] in protected_views else
+                           prepare_model_evidence(event["evidence"], limits[event["call_id"]], aliases))}
                  for event in events]
         duplicates = _deduplicate_prepared_knowledge(views)
         messages = make_messages(prepared_context, views)
         estimated = _input_tokens(messages, tools, model)
+        if original_estimate is None:
+            original_estimate = estimated
+        if reductions and "estimated_after" not in reductions[-1]:
+            reductions[-1]["estimated_after"] = estimated
+        reduction_audit = {
+            "original_estimated_input_tokens": original_estimate,
+            "estimated_input_tokens": estimated, "input_budget_tokens": budget,
+            "reserved_output_tokens": max_tokens, "context_length_tokens": context_length,
+            "reduction_steps": deepcopy(reductions),
+        }
+        if retention is not None:
+            reduction_audit["decision_evidence_retention"] = retention
         if estimated <= budget:
             info = {
                 "policy_version": PREPARATION_VERSION,
@@ -1717,16 +1879,24 @@ def _prepare_model_inputs(snapshot, events, aliases, make_messages, tools, budge
                 "system_prompt_sha256": sha256(_json(
                     [m for m in messages if m["role"] == "system"]).encode("utf-8")).hexdigest(),
             }
+            info.update(reduction_audit)
             return messages, {"context": prepared_context, "views": views, "info": info}
         # Drop complete old conversation turns before reducing evidence detail.
         if drop_history and drop_history():
+            reductions.append({"kind": "conversation_history", "estimated_input_tokens": estimated})
             continue
         if shrink_reasoning and shrink_reasoning():
+            reductions.append({"kind": "reasoning_history", "estimated_input_tokens": estimated})
             continue
         if shrink_rejections and shrink_rejections():
+            reductions.append({"kind": "rejected_history", "estimated_input_tokens": estimated})
             continue
         # Discovery contracts are request metadata; preserve incident evidence first.
         if shrink_discovery and shrink_discovery():
+            reductions.append({"kind": "collector_contracts", "estimated_input_tokens": estimated})
+            continue
+        if retention_enabled and shrink_ledger and shrink_ledger():
+            reductions.append({"kind": "outcome_ledger", "estimated_before": estimated})
             continue
         sizes = {v["event"]["call_id"]: len(v["text"]) for v in views}
         if prepared_context is not None:
@@ -1736,14 +1906,22 @@ def _prepare_model_inputs(snapshot, events, aliases, make_messages, tools, budge
         candidates = [key for key in limits if limits[key] > floors[key] and sizes[key] > floors[key]]
         if not candidates:
             if shrink_ledger and shrink_ledger():
+                reductions.append({"kind": "outcome_ledger", "estimated_before": estimated})
                 continue
+            protected_notice = (" Protected application results/chain packets were not removed."
+                                if protected_views or correlation_core else "")
             raise ContextBudgetError(
                 f"Estimated input {estimated} tokens exceeds the {budget}-token budget "
                 "while retaining minimum evidence coverage. "
                 f"Increase {context_setting} or narrow the investigation; saved evidence is retained."
+                + protected_notice, preparation=reduction_audit
             )
         key = max(candidates, key=lambda item: (sizes[item] - floors[item]) / weights[item])
+        previous_limit = limits[key]
         limits[key] = max(floors[key], min(limits[key] - 1, int(sizes[key] * 0.75)))
+        reductions.append({"kind": "evidence_view", "source": key,
+                           "from_chars": previous_limit, "to_chars": limits[key],
+                           "estimated_before": estimated})
 
 
 def _validate_tool_batch(calls, offered, state):
@@ -2146,6 +2324,11 @@ def _prepare_loop_inputs(request_id, state, tools):
                 "required_action": "finish_investigation",
                 "collection_planning_available": False,
                 "remaining_finalization_attempts": 1})
+        if _no_progress_recovery_active(state):
+            captured = (snapshot or {}).get("no_progress_recovery_prompt") or {}
+            messages[0]["content"] += "\n" + captured["text"].partition("[no_progress_recovery]")[2].strip()
+            messages[0]["content"] += "\nNo-progress recovery (server state): " + _json(
+                state["no_progress_recovery"])
         if recovery is not None:
             messages[0]["content"] += "\n" + recovery_prompt["text"]
         if workflow is not None:
@@ -2235,6 +2418,7 @@ def _prepare_loop_inputs(request_id, state, tools):
     preparation["info"]["current_query_focus"] = deepcopy(
         state.get("current_query_focus", {"active": False}))
     preparation["info"]["no_progress_turns"] = state.get("no_progress_turns", 0)
+    preparation["info"]["no_progress_recovery"] = deepcopy(state.get("no_progress_recovery"))
     preparation["info"]["no_progress_finalization"] = state.get("no_progress_finalization")
     preparation["info"]["discovery_replies_compacted"] = discovery_compacted
     preparation["info"]["discovery_recovery_active"] = _discovery_recovery_active(state)
@@ -2260,6 +2444,14 @@ def _record_prepared_inputs(request_id, invocation_id, preparation, snapshot, *,
     """Store the same serialized evidence supplied to the model, not a second preparation."""
     info = preparation["info"]
     context = preparation["context"]
+    if preparation.get("finalization_input"):
+        text = _audit_copy(preparation["finalization_input"], redact_evidence)
+        store.record_evidence_view(
+            request_id, None, invocation_id, stage + "_assessment_input",
+            None, text, len(text),
+            {"source": "focused final assessment payload",
+             "finalization": info["finalization"],
+             "sensitive_value_redaction_enabled": redact_evidence})
     if preparation.get("skill_input"):
         text = preparation["skill_input"]
         store.record_evidence_view(
@@ -2383,17 +2575,22 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
           request_id: str | None = None, skill_names: list[str] | None = None,
           prompt_set_id: str | None = None, prompt_set_revision_id: str | None = None,
           prompt_set_source_request_id: str | None = None,
-          rawlog_correlation_skill_names: list[str] | None = None) -> dict:
+          rawlog_correlation_skill_names: list[str] | None = None,
+          skill_selections: list[dict] | None = None,
+          rawlog_correlation_skill_selections: list[dict] | None = None) -> dict:
     if any(m.get("role") not in {"user", "assistant"} for m in messages):
         raise ValueError("Only user and assistant chat messages are accepted.")
-    selected_skill_snapshot = skill_runtime.snapshot_skills([] if skill_names is None else skill_names)
-    selected_skill_names = [item["name"] for item in selected_skill_snapshot["skills"]]
+    request_id = request_id or uuid4().hex
     try:
-        selected_raw_skills = skill_runtime.snapshot_skills(
-            [] if rawlog_correlation_skill_names is None else rawlog_correlation_skill_names,
-            category="raw_log_correlation")
+        selected_skill_snapshot, selected_raw_skills, skill_control = skill_selection.capture_for_request(
+            {"userid": userid, "role": "User"}, request_id, origin_software, investigation_id,
+            selections=skill_selections, rawlog_selections=rawlog_correlation_skill_selections,
+            legacy_names=skill_names, rawlog_names=rawlog_correlation_skill_names)
+    except store.RequestConflict:
+        raise
     except ValueError as exc:
-        raise ContextBudgetError("Raw-log skill selection could not be prepared: " + str(exc)) from exc
+        raise ContextBudgetError("Skill selection could not be prepared: " + str(exc)) from exc
+    selected_skill_names = [item["name"] for item in selected_skill_snapshot["skills"]]
     selected_raw_names = [item["name"] for item in selected_raw_skills["skills"]]
     selected_model = rca_profiles.resolve_model(model)
     selected_reasoning_model = rca_profiles.resolve_reasoning_model(reasoning_model)
@@ -2406,7 +2603,6 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
     history = [{"role": m["role"], "content": m.get("content", "")} for m in messages]
     while history and history[0]["role"] != "user":
         history.pop(0)
-    request_id = request_id or uuid4().hex
     try:
         selected_prompt_set = prompt_set_store.resolve_for_request(
             userid, set_id=prompt_set_id, revision_id=prompt_set_revision_id,
@@ -2461,13 +2657,22 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
         **({"rawlog_correlation_skill_names": selected_raw_names,
             "rawlog_skill_hashes": [item["package_sha256"] for item in selected_raw_skills["skills"]]}
            if selected_raw_names else {}),
-        **({"skill_names": selected_skill_names} if selected_skill_names else {})}).encode("utf-8")).hexdigest()
+        **({"skill_names": selected_skill_names} if selected_skill_names else {}),
+        **({"skill_selections": snapshot_selections(selected_skill_snapshot),
+            "skill_hashes": [item["package_sha256"] for item in selected_skill_snapshot["skills"]]}
+           if skill_selections is not None else {}),
+        **({"rawlog_correlation_skill_selections": snapshot_selections(selected_raw_skills)}
+           if rawlog_correlation_skill_selections is not None else {})}).encode("utf-8")).hexdigest()
     request_id = store.create(userid, origin_software, request_id=request_id, submission_hash=submission_hash)
     settings = redact_audit_metadata(store.settings_snapshot())
     settings.update({"review_arguments": review_arguments, "redact_evidence": redact_evidence,
                      "mode": profile["mode"], "model": selected_model,
                      "skill_names": selected_skill_names,
                      "active_skills": skill_runtime.skill_metadata(selected_skill_snapshot),
+                     **({"skill_selections": snapshot_selections(selected_skill_snapshot)}
+                        if selected_skill_snapshot.get("format_version") == 2 else {}),
+                     **({"rawlog_correlation_skill_selections": snapshot_selections(selected_raw_skills)}
+                        if selected_raw_skills.get("format_version") == 2 else {}),
                      "rawlog_correlation_skill_names": selected_raw_names,
                      "rawlog_correlation_skills": skill_runtime.skill_metadata(selected_raw_skills),
                      "prompt_set": prompt_set_metadata(selected_prompt_set),
@@ -2494,6 +2699,11 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
     store.record(request_id, {"name": "prompt_set_snapshot", "version": "1"},
                  prompt_set_metadata(selected_prompt_set), "COMPLETED",
                  _json(selected_prompt_set), tool_type="control")
+    if skill_control is not None:
+        store.record(request_id, {"name": "skill_selection_snapshot", "version": "1"},
+                     {"investigation": skill_runtime.skill_metadata(selected_skill_snapshot),
+                      "raw_log_correlation": skill_runtime.skill_metadata(selected_raw_skills)},
+                     "COMPLETED", _json(skill_control), tool_type="control")
     if selected_raw_names:
         store.record(request_id, {"name": "raw_log_skill_snapshot", "version": "1"},
                      {"category": "raw_log_correlation", "selected_skills": skill_runtime.skill_metadata(selected_raw_skills)},
@@ -2658,6 +2868,8 @@ def _loop(request_id, state, userid):
         while True:
             store.raise_if_stopped(request_id)
             snapshot = state.get("investigation_context")
+            if snapshot and state.get("structured_finish_pending"):
+                return _structured_final_assessment(request_id, state, userid, deadline)
             priority_version = (snapshot or {}).get("current_check_enforcement_version") == 2
             independent_raw = _raw_correlation_independent(state)
             waiting_for_check = priority_version and not independent_raw and (
@@ -2856,6 +3068,29 @@ def _loop(request_id, state, userid):
                     if name == "record_current_check" and reference_audit:
                         text += ("\nReference resolution (recorded data):\n" + _json(
                             _audit_copy(reference_audit, state.get("redact_evidence", True))))
+                    if name == "record_current_check":
+                        reference_feedback = current_status.checkpoint_reference_feedback(
+                            payload, state.get("current_check"),
+                            state["investigation_context"],
+                            store.execution_summary(request_id)["events"],
+                            limits=state["limits"], counts=state,
+                            remaining_seconds=max(0, deadline - time.monotonic()),
+                            now=store.now())
+                        if reference_feedback is not None:
+                            text += ("\nCheckpoint reference validation (recorded data):\n"
+                                     + _json(_audit_copy(
+                                         reference_feedback,
+                                         state.get("redact_evidence", True))))
+                    check = state.get("current_check") or {}
+                    if (name == "record_current_check" and check.get("required") is True
+                            and check.get("status") == "pending"):
+                        workflow = (state.get("investigation_context") or {}).get(
+                            "current_outcome_workflow_prompt")
+                        if isinstance(workflow, dict) and isinstance(workflow.get("text"), str):
+                            recovery = workflow["text"].partition(
+                                "[checkpoint_recovery]")[2].strip()
+                            if recovery:
+                                text += "\nCheckpoint recovery:\n" + recovery
                     if name == "analyze_raw_logs" and not state.get("current_query_focus", {}).get("active"):
                         continuation_feedback = _raw_continuation_feedback(state, payload)
                         if continuation_feedback is not None:
@@ -2927,7 +3162,7 @@ def _loop(request_id, state, userid):
                 state["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": text})
                 continue
             if state.get("investigation_context") and state.get("time_budget_finish_pending"):
-                return _structured_time_budget_finish(request_id, state, userid, deadline)
+                return _structured_final_assessment(request_id, state, userid, deadline)
             if (state.get("investigation_context")
                     and not state.get("finish_recovery_pending")
                     and state.get("model_turns", 0) < _limit(state, "MAX_MODEL_TURNS")
@@ -2946,6 +3181,18 @@ def _loop(request_id, state, userid):
                         state["no_progress_turns"] = state.get("no_progress_turns", 0) + 1
                 state["last_progress_marker"] = marker
                 state["last_progress_turn"] = turns
+                recovery = state.get("no_progress_recovery") or {}
+                if recovery.get("status") == "attempted":
+                    progressed = marker != state.get("no_progress_recovery_marker")
+                    recovery["status"] = "progress_resumed" if progressed else "no_progress"
+                    if progressed:
+                        state["no_progress_turns"] = 0
+                        state["narration_corrections"] = 0
+                    else:
+                        state["no_progress_turns"] = max(3, state.get("no_progress_turns", 0))
+                    store.record(request_id, {"name": "No-progress recovery outcome"}, {},
+                                 "COMPLETED" if progressed else "PARTIAL",
+                                 _json(recovery), tool_type="control")
                 if state.get("finish_recovery_pending") and state.get("finish_recovery_attempted"):
                     raise ValueError(
                         ("No-progress finalization failed: " if state.get("no_progress_finalization")
@@ -2954,13 +3201,20 @@ def _loop(request_id, state, userid):
                         "No further planning will run; saved evidence and rejection details "
                         "remain in RCA History.")
                 if (state.get("no_progress_turns", 0) >= 3
-                        and not state.get("finish_recovery_pending")):
+                        and not state.get("finish_recovery_pending")
+                        and not _offer_no_progress_recovery(request_id, state, deadline)
+                        and not _no_progress_recovery_active(state)):
                     reason = (
+                        "The single focused recovery turn produced no accepted progress. "
+                        if (state.get("no_progress_recovery") or {}).get("status") == "no_progress" else
                         "Three consecutive model turns produced no new collector contracts, "
-                        "accepted collection/search/analysis attempts or checkpoint status change. "
-                        "Finalizing from saved evidence; no further collection planning will run.")
+                        "accepted collection/search/analysis attempts or checkpoint status change. ")
+                    reason += "Finalizing from saved evidence; no further collection planning will run."
                     state["no_progress_finalization"] = reason
                     state["collection_notice"] = (state.get("collection_notice", "") + " " + reason).strip()
+                    if snapshot.get("structured_finalization_version") == 1:
+                        return _begin_structured_finish(
+                            request_id, state, userid, deadline, "no_progress", reason)
                     state["finish_recovery_pending"] = True
                     state["next_turn_is_finish_recovery"] = True
             _refresh_current_query_focus(request_id, state)
@@ -3006,10 +3260,14 @@ def _loop(request_id, state, userid):
                 _publish_progress(request_id, state, "waiting_for_model", deadline=deadline, model_timeout=call_timeout)
                 if state.get("finish_recovery_pending"):
                     state["finish_recovery_attempted"] = True
+                if _no_progress_recovery_active(state):
+                    state["no_progress_recovery"].update(
+                        status="attempted", model_turn=state["model_turns"])
                 message = _audited_tool_turn(
                     request_id, model_messages, tools,
                     call_timeout, require_tool,
                     state.get("evidence_call_ids", {}),
+                    no_progress_recovery=_no_progress_recovery_active(state),
                     narration_correction=state.pop("next_turn_is_narration_correction", False),
                     finish_recovery=state.pop("next_turn_is_finish_recovery", False),
                     empty_response_recovery=state.pop("next_turn_is_empty_recovery", False),
@@ -3040,6 +3298,9 @@ def _loop(request_id, state, userid):
                     )
                     state["assistant_error"] = reason
                     raise ValueError(reason) from exc
+                if _no_progress_recovery_active(state):
+                    state["no_progress_recovery"]["response_issue"] = "The recovery returned no usable response."
+                    continue
                 if (require_tool and state.get("empty_turn_recoveries", 0) < 1
                         and state["model_turns"] < _limit(state, "MAX_MODEL_TURNS")):
                     _remaining(deadline)
@@ -3064,10 +3325,17 @@ def _loop(request_id, state, userid):
                                                    + state["assistant_error"]).strip()
                     return _begin_time_budget_finish(request_id, state, userid, deadline,
                         "The investigation model call failed after reaching the finalization reserve; finalizing from saved evidence.")
+                if _no_progress_recovery_active(state):
+                    state["no_progress_recovery"]["response_issue"] = state["assistant_error"][:1000]
+                    continue
                 raise
             _remaining(deadline)
             calls = message.get("tool_calls") or []
             if not calls:
+                if _no_progress_recovery_active(state):
+                    state["messages"].append(message)
+                    state["no_progress_recovery"]["response_issue"] = "The recovery returned narration instead of a tool call."
+                    continue
                 if require_tool:
                     # Redact before truncation; diagnostics must not disrupt retries.
                     try:
@@ -3103,6 +3371,11 @@ def _loop(request_id, state, userid):
                         )
                     if state.get("narration_corrections", 0) >= 1:
                         if state.get("investigation_context"):
+                            if snapshot.get("structured_finalization_version") == 1:
+                                return _begin_structured_finish(
+                                    request_id, state, userid, deadline, "repeated_narration",
+                                    "The model returned narration after one correction; "
+                                    "collection planning stopped. Assess the saved evidence.")
                             state["finish_recovery_pending"] = True
                             state["next_turn_is_finish_recovery"] = True
                             state["messages"].append(message)
@@ -3119,7 +3392,8 @@ def _loop(request_id, state, userid):
                     state["messages"].append(message)
                     state["messages"].append({
                         "role": "system",
-                        "content": _request_prompt(state, "collector_tools/narration_recovery.txt"),
+                        "content": _request_prompt(state, "collector_tools/narration_recovery.txt").partition(
+                            "[no_progress_recovery]")[0].strip(),
                     })
                     continue
                 store.save(request_id, {}, "COMPLETED")
@@ -3141,6 +3415,9 @@ def _loop(request_id, state, userid):
                              _json({"validation": _audit_copy(
                                  validation, state.get("redact_evidence", True))}),
                              call_id=batch_id, tool_type="tool_batch")
+                if _no_progress_recovery_active(state):
+                    state["no_progress_recovery"]["response_issue"] = str(redact(str(exc)))[:1000]
+                    continue
                 ids = [call.get("id") for call in calls if isinstance(call, dict)]
                 valid_ids = (len(ids) == len(calls) == len(names)
                              and all(isinstance(name, str) and name for name in names)
@@ -3193,6 +3470,9 @@ def _loop(request_id, state, userid):
         # Never erase saved explanation context or release another attempt's claim.
         if store.explanation_info(request_id) is not None:
             raise
+        if isinstance(exc, ContextBudgetError) and exc.preparation:
+            store.record(request_id, {"name": "Model input budget"}, {}, "PARTIAL",
+                         _json(redact_audit_metadata(exc.preparation)), tool_type="control")
         execution = store.execution_summary(request_id)
         if execution["succeeded"] or execution["failed"] or state.get("investigation_context"):
             state["collection_notice"] = str(redact(str(exc)))
@@ -3208,15 +3488,23 @@ def _loop(request_id, state, userid):
         return _reply(request_id, "FAILED", "Collector assistant stopped: " + str(redact(str(exc))))
 
 
-def _structured_time_budget_finish(request_id, state, userid, deadline):
-    """Use one fresh, no-tools JSON turn to assess saved evidence before time expires."""
+def _structured_final_assessment(request_id, state, userid, deadline):
+    """Use one fresh, no-tools JSON turn for all structured finalization triggers."""
+    store.raise_if_stopped(request_id)
+    if state.get("structured_finish_attempted"):
+        raise ValueError("The single structured finalization attempt was already used; saved evidence remains available.")
     if state["model_turns"] >= _limit(state, "MAX_MODEL_TURNS"):
-        raise ValueError("No model turn remains for a time-budget assessment.")
+        raise ValueError("No model turn remains for a structured final assessment.")
     details = state.get("finalization_details") or {
         "reason": "A previously scheduled time-budget final assessment is resuming.",
         "remaining_seconds": round(max(0, deadline - time.monotonic()), 3),
         "reserve_seconds": _finalization_reserve(state),
     }
+    details = deepcopy(details)
+    details.setdefault("kind", "time_budget")
+    details.setdefault("response_mode", "assessment_json")
+    details.setdefault("input_strategy", "focused_saved_evidence")
+    recovery = details["kind"] != "time_budget"
     summary = (details["reason"] + " Remaining investigation time: "
                + str(round(details["remaining_seconds"], 1)) + " seconds; finalization reserve: "
                + str(round(details["reserve_seconds"], 1)) + " seconds.")
@@ -3286,8 +3574,12 @@ def _structured_time_budget_finish(request_id, state, userid, deadline):
         preparation["skill_input"] = _json({"instructions": skill_instructions, "data": skill_data})
     preparation["info"]["finalization"] = details
     preparation["info"]["finalization_summary"] = summary
+    preparation["info"]["planning_messages_included"] = 0
+    preparation["info"]["collector_contracts_included"] = False
+    preparation["finalization_input"] = messages[-1]["content"]
     visible = set(preparation["info"]["visible_evidence_labels"])
     state["model_evidence_labels"] = sorted(visible)
+    state["structured_finish_attempted"] = True
     state["model_turns"] += 1
     timeout = min(_remaining(deadline), config.LH_LLM_TOOL_MODEL_CALL_TIMEOUT_SECONDS)
     _publish_progress(request_id, state, "waiting_for_model", deadline=deadline,
@@ -3295,7 +3587,8 @@ def _structured_time_budget_finish(request_id, state, userid, deadline):
     try:
         message = _audited_tool_turn(
             request_id, messages, [], timeout, False, {},
-            time_budget_finish=True, redact_evidence=state.get("redact_evidence", True),
+            time_budget_finish=not recovery, finish_recovery=recovery,
+            redact_evidence=state.get("redact_evidence", True),
             investigation=True, preparation=preparation, snapshot=snapshot,
             request_settings={"mode": state.get("mode", "configured"), "model": state.get("model"),
                               "effective_limits": state["limits"],
@@ -3303,30 +3596,32 @@ def _structured_time_budget_finish(request_id, state, userid, deadline):
             model=state.get("model"), response_schema=assessment.ASSESSMENT_SCHEMA,
         )
     except EmptyToolResponseError as exc:
-        raise ValueError("Structured time-budget finalization returned no assessment; saved evidence remains available.") from exc
+        raise ValueError("Structured finalization returned no assessment; saved evidence remains available.") from exc
     _remaining(deadline)
     if message.get("tool_calls"):
-        raise ValueError("Structured time-budget finalization returned an unexpected tool call.")
+        raise ValueError("Structured finalization returned an unexpected tool call.")
     content = str(message.get("content") or "").strip()
     if content.startswith("```") and content.endswith("```"):
         content = content.split("\n", 1)[1].rsplit("```", 1)[0].strip()
     try:
         value = json.loads(content)
     except (TypeError, ValueError) as exc:
-        raise ValueError("Structured time-budget finalization returned invalid JSON; saved evidence remains available.") from exc
+        raise ValueError("Structured finalization returned invalid JSON; saved evidence remains available.") from exc
     decision = _validated_assessment_or_draft(
         request_id, state, value, references,
         {ref: kind for ref, kind in references.items() if aliases.get(ref) in visible},
     )
     state["assessment"] = redact(_finish_current_check(request_id, state, decision, forced=True))
     state.pop("time_budget_finish_pending", None)
+    state.pop("structured_finish_pending", None)
     state["remaining"] = max(0, deadline - time.monotonic())
     _publish_progress(request_id, state, "completed", reason=(
         "Structured investigation draft retained for citation review; no tool was called."
         if state.get("citation_draft") else
         "Structured final assessment validated from saved evidence; no tool was called."))
     store.record(request_id, {"name": "finish_investigation"},
-                 {"finalization": "time_budget_structured_response"},
+                 {"finalization": "structured_assessment", "trigger": details["kind"],
+                  "response_mode": "assessment_json"},
                  "PARTIAL" if state.get("collection_notice") else "COMPLETED",
                  json.dumps(state["assessment"], ensure_ascii=False))
     return _start_explanation(request_id, state, userid, deadline=deadline)
@@ -3338,7 +3633,8 @@ def _explanation_schema(context):
         return assessment.ASSESSMENT_SCHEMA
     return {"type": "object", "properties": {
         "assessment": assessment.ASSESSMENT_SCHEMA,
-        "current_status": current_status.CURRENT_STATUS_SCHEMA},
+        "current_status": current_status.status_schema(
+            snapshot.get("current_status_policy", {}).get("format_version", 1))},
         "required": ["assessment", "current_status"], "additionalProperties": False}
 
 
@@ -3642,7 +3938,7 @@ def _review_conclusion(request_id, attempt, draft, evidence_messages, deadline, 
     record = {"status": "SKIPPED", "reason": "Review has not run.", "draft": draft,
               "assessment": None, "issues": [], "outcome": None,
               "notice": "AI review is provisional; it does not approve remediation execution.",
-              "current_status": current_status.unknown("No completed current-status review is available.")}
+              "current_status": current_status.unknown("No completed current-status review is available.", status_version)}
     invocation_id = None
     metadata, error, dispatched = {}, None, False
     try:
@@ -3706,7 +4002,7 @@ def _review_conclusion(request_id, attempt, draft, evidence_messages, deadline, 
     except Exception as exc:
         error = str(redact(str(exc)))
         record.update(status="FAILED" if dispatched else "SKIPPED", reason=error)
-        record["current_status"] = current_status.unknown("Current status is unknown because conclusion review did not complete: " + error[:700])
+        record["current_status"] = current_status.unknown("Current status is unknown because conclusion review did not complete: " + error[:700], status_version)
     metadata["conclusion_review"] = record
     if invocation_id is not None:
         try:
@@ -3714,7 +4010,7 @@ def _review_conclusion(request_id, attempt, draft, evidence_messages, deadline, 
                                     redact_audit_metadata(metadata))
         except Exception as exc:
             record.update(status="FAILED", reason="Conclusion review audit could not be saved: " + str(redact(str(exc))))
-            record["current_status"] = current_status.unknown("The current-status review could not be saved reliably.")
+            record["current_status"] = current_status.unknown("The current-status review could not be saved reliably.", status_version)
     return record
 
 
@@ -3823,7 +4119,10 @@ def _perform_explanation(request_id, attempt, origin):
                  in attempt["context"].get("model_evidence_labels", [])},
                 saved_references=references,
             )
-            status = current_status.unknown("No validated current application observations were supplied.")
+            status_version = (context.get("investigation_context") or {}).get(
+                "current_status_policy", {}).get("format_version", 1)
+            status = current_status.unknown(
+                "No validated current application observations were supplied.", status_version)
             if modern:
                 # Status validation is independent: invalid status cannot discard a valid assessment.
                 checked = conclusion_review.validate_response({
@@ -3832,7 +4131,7 @@ def _perform_explanation(request_id, attempt, origin):
                     decision, context["evidence_aliases"],
                     {ref: kind for ref, kind in references.items()
                      if context["evidence_aliases"].get(ref) in context.get("model_evidence_labels", [])},
-                    status_version=1, observations=json.loads(messages[-1]["content"]).get("current_status_observations", {}))
+                    status_version=status_version, observations=json.loads(messages[-1]["content"]).get("current_status_observations", {}))
                 status = checked["current_status"]
                 _record_status_validation(
                     request_id, attempt, checked.get("current_status_validation"), invocation_id,
@@ -3865,6 +4164,8 @@ def _perform_explanation(request_id, attempt, origin):
             text, text, len(text), {"citation_warnings": citation_review["warnings"],
                                       "validated_assessment": False})
     except Exception as exc:
+        if isinstance(exc, ContextBudgetError) and exc.preparation:
+            metadata["context_preparation"] = redact_audit_metadata(exc.preparation)
         error = str(redact(str(exc)))
         hint = {"web": "Expand Collector evidence to view the results.",
                 "console": "Click Show RCA Output to view the collected evidence."}.get(
@@ -3898,13 +4199,14 @@ def _perform_explanation(request_id, attempt, origin):
 
 def _audited_tool_turn(request_id, messages, tools, timeout, require_tool,
                        evidence_call_ids, *, narration_correction=False, finish_recovery=False,
-                       time_budget_finish=False,
+                       time_budget_finish=False, no_progress_recovery=False,
                        redact_evidence=True, investigation=False, empty_response_recovery=False,
                        preparation=None, snapshot=None, request_settings=None, model=None,
                        response_schema=None):
     started = time.monotonic()
     stage = ("time_budget_finish" if time_budget_finish else
              "finish_recovery" if finish_recovery else
+             "no_progress_recovery" if no_progress_recovery else
              "empty_response_recovery" if empty_response_recovery else
              "narration_correction" if narration_correction else
              "investigation_evaluation" if investigation else "discovery_tool_selection")
@@ -3918,7 +4220,9 @@ def _audited_tool_turn(request_id, messages, tools, timeout, require_tool,
         if preparation:
             metadata["context_preparation"] = preparation["info"]
             _record_prepared_inputs(request_id, invocation_id, preparation, snapshot,
-                                    stage="time_budget_finalization" if time_budget_finish else "dispatcher",
+                                    stage=("time_budget_finalization" if time_budget_finish else
+                                           "structured_finalization" if finish_recovery and response_schema is not None
+                                           else "dispatcher"),
                                     redact_evidence=redact_evidence)
         # Discovery/control replies do not have saved execution evidence.
         for message in messages:

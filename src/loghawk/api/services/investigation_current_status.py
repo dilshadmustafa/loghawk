@@ -366,6 +366,70 @@ def validate_check(value, previous, snapshot, events, *, limits, counts, remaini
     return result
 
 
+def checkpoint_reference_feedback(value, previous, snapshot, events, *,
+                                  limits, counts, remaining_seconds, now):
+    """Explain each typed reference without accepting or changing a checkpoint."""
+    if (not isinstance(value, dict) or value.get("required") is not True
+            or value.get("status") != "attempted"
+            or "collector_references" not in value):
+        return None
+    try:
+        submitted = validate_arguments(CHECK_TOOL_SCHEMA, value)
+    except (ValueError, TypeError):
+        return None
+
+    options = {
+        "limits": limits, "counts": counts,
+        "remaining_seconds": remaining_seconds, "now": now,
+    }
+    results = []
+    qualifying = []
+    for reference in submitted["collector_references"]:
+        single = {**submitted, "collector_references": [reference]}
+        resolution = []
+        item = {"submitted": reference}
+        try:
+            checkpoint = validate_check(
+                single, previous, snapshot, events,
+                reference_audit=resolution, **options)
+        except (ValueError, TypeError) as exc:
+            item.update(status="rejected", error=str(exc))
+        else:
+            item["status"] = "qualifying"
+            for call_id in checkpoint["collector_call_ids"]:
+                normalized = {"id_type": "call_id", "id": call_id}
+                if normalized not in qualifying:
+                    qualifying.append(normalized)
+        item["reference_resolution"] = resolution
+        results.append(item)
+
+    corrected = None
+    if qualifying:
+        candidate = {
+            "required": True,
+            "status": "attempted",
+            "reason": (
+                "Application-outcome collection was attempted in this RCA request; "
+                "interpretation of current impact remains separate."
+            ),
+            "collector_references": qualifying,
+            "skip_reason": "none",
+        }
+        try:
+            validate_check(candidate, previous, snapshot, events, **options)
+        except (ValueError, TypeError):
+            pass
+        else:
+            corrected = candidate
+
+    return {
+        "checkpoint_saved": False,
+        "collector_started": False,
+        "reference_results": results,
+        "corrected_arguments": corrected,
+    }
+
+
 def qualifying_collection_calls(snapshot, checkpoint, events, now):
     """Find existing executions using the same checks as model checkpoints."""
     if (not checkpoint or not checkpoint.get("required")
@@ -389,12 +453,53 @@ def qualifying_collection_calls(snapshot, checkpoint, events, now):
     return list(dict.fromkeys(qualifying))
 
 
+def decision_collection_calls(snapshot, events, now):
+    """Identify recent completed application candidates, not ongoing/recovery."""
+    result = []
+    for event in events:
+        if event.get("tool_type") != "collector" or event.get("status") != "COMPLETED":
+            continue
+        candidate = {
+            "required": True, "status": "attempted", "skip_reason": "none",
+            "reason": "Check provenance and time scope for evidence retention only.",
+            "collector_call_ids": [event["call_id"]],
+        }
+        try:
+            validate_check(candidate, None, snapshot, events, limits={}, counts={},
+                           remaining_seconds=0, now=now)
+        except (ValueError, TypeError):
+            continue
+        result.append(event["call_id"])
+    return result
+
+
+def status_schema(version=1):
+    """Version 1 retains the saved single-status contract."""
+    schema = json.loads(json.dumps(CURRENT_STATUS_SCHEMA))
+    if version == 2:
+        outcomes = json.loads(json.dumps(CURRENT_STATUS_SCHEMA))
+        outcomes["properties"]["status"]["enum"] = [
+            "FAILURES_OBSERVED", "NO_FAILURES_OBSERVED", "UNKNOWN"]
+        schema["description"] = "Status of the investigated incident, separate from measured application outcomes."
+        outcomes["description"] = "Measured outcomes in the cited recent application scope/window; not incident attribution."
+        schema["properties"]["application_outcomes"] = outcomes
+        schema["required"].append("application_outcomes")
+    elif version != 1:
+        raise ValueError("Unsupported saved current-status format.")
+    return schema
+
+
 def policy():
-    return {"format_version": 1, "lookback_seconds": 300}
+    return {"format_version": 2, "lookback_seconds": 300}
 
 
-def unknown(reason):
-    return {"status": "UNKNOWN", "as_of": "", "references": [], "reason": reason, "limitations": []}
+def unknown(reason, version=1):
+    result = {"status": "UNKNOWN", "as_of": "", "references": [],
+              "reason": reason, "limitations": []}
+    if version == 2:
+        result["format_version"] = 2
+        result["application_outcomes"] = unknown(reason)
+    return result
 
 
 def _instant(value):
@@ -417,7 +522,7 @@ def observation_context(snapshot, execution, aliases, messages, reviewed_at):
     captured = _instant(snapshot.get("captured_at"))
     upper = _instant(reviewed_at)
     settings = snapshot.get("current_status_policy", {})
-    if captured is None or upper is None or settings.get("format_version") != 1:
+    if captured is None or upper is None or settings.get("format_version") not in {1, 2}:
         raise ValueError("The saved request has no valid current-status policy/capture time.")
     seconds = settings.get("lookback_seconds", 300)
     if type(seconds) is not int or not 0 <= seconds <= 3600:
@@ -498,18 +603,28 @@ def observation_context(snapshot, execution, aliases, messages, reviewed_at):
     for message in messages:
         if message.get("role") == "user":
             walk(json.loads(message["content"]))
-    return {"observation_not_before": lower.isoformat(timespec="microseconds"),
+    decision_notice = (
+        "For format 2, application_outcomes reports measured outcomes independently "
+        "from status, which describes the investigated incident. Positive failures "
+        "do not alone identify the same incident. Cite only candidate observations "
+        "for known application_outcomes; known incident status needs at least one "
+        "candidate plus supplied evidence establishing the relationship. Other "
+        "supplied incident/configuration evidence may support that relationship. "
+        "Neither readiness nor configuration alone establishes impact or recovery. "
+        if settings["format_version"] == 2 else "")
+    return {"format_version": settings["format_version"],
+            "observation_not_before": lower.isoformat(timespec="microseconds"),
             "reviewed_at": upper.isoformat(timespec="microseconds"),
             "candidate_observations": [{"reference": label, "latest_observation_at": point}
                                        for label, point in sorted(candidates.items())],
-            "notice": "Candidates establish supplied timestamps, not application impact. Inspect outcomes and traffic. Use UNKNOWN if inconclusive. Return status, references, reason and limitations; do not return as_of. LogHawk derives the displayed time from the latest cited application observation. Not continuous monitoring."}
+            "notice": decision_notice + "Candidates establish supplied timestamps, not application impact. Inspect outcomes and traffic. Use UNKNOWN if inconclusive. Return status, references, reason and limitations; do not return as_of. LogHawk derives the displayed time from the latest cited application observation. Not continuous monitoring."}
 
 
-def validate_status(value, aliases, references, observations):
+def validate_status(value, aliases, references, observations, *, schema=None, allow_context=False):
     # Older saved prompts may still ask the model to copy as_of. Its value is
     # not authoritative; preserve the submitted object in the separate audit.
     payload = {key: item for key, item in value.items() if key != "as_of"} if isinstance(value, dict) else value
-    result = validate_arguments(CURRENT_STATUS_SCHEMA, payload)
+    result = validate_arguments(schema or CURRENT_STATUS_SCHEMA, payload)
     supplied = {label: ref for ref, label in aliases.items() if ref in references}
     labels = list(dict.fromkeys(result["references"]))
     if any(label not in supplied for label in labels):
@@ -518,16 +633,79 @@ def validate_status(value, aliases, references, observations):
     if result["status"] != "UNKNOWN":
         candidates = {item["reference"]: _instant(item["latest_observation_at"])
                       for item in observations.get("candidate_observations", [])}
-        if not labels or any(candidates.get(label) is None for label in labels):
-            raise ValueError("An ongoing/recovery claim needs recent supplied application-outcome candidates, not configuration, readiness or historical evidence alone.")
-        latest = max(candidates[label] for label in labels)
+        dated = [candidates[label] for label in labels if candidates.get(label) is not None]
+        if not dated or (not allow_context and len(dated) != len(labels)):
+            raise ValueError(
+                "A known status needs recent supplied application-outcome candidates; "
+                "configuration, readiness or historical evidence alone is insufficient.")
+        latest = max(dated)
         result["as_of"] = latest.isoformat(timespec="microseconds")
     result["references"] = [supplied[label] for label in labels]
     return result
 
 
+def validate_decisions(value, aliases, references, observations):
+    """Validate each AI judgment independently; never infer health from values."""
+    errors, warnings, accepted = {}, [], {}
+    schemas = status_schema(2)
+    for branch in ("incident", "application_outcomes"):
+        if isinstance(value, dict):
+            payload = (value.get(branch) if branch == "application_outcomes" else
+                       {key: item for key, item in value.items()
+                        if key != "application_outcomes"})
+        else:
+            payload = None
+        schema = (schemas["properties"]["application_outcomes"]
+                  if branch == "application_outcomes" else CURRENT_STATUS_SCHEMA)
+        try:
+            accepted[branch] = validate_status(
+                payload, aliases, references, observations, schema=schema,
+                allow_context=branch == "incident")
+            if isinstance(payload, dict) and "as_of" in payload:
+                warnings.append(branch + ": ignored model-supplied as_of.")
+        except ValueError as exc:
+            errors[branch] = str(exc)
+            accepted[branch] = unknown(
+                "This decision failed validation; other validated findings were retained.")
+            warnings.append(branch + ": invalid response replaced with UNKNOWN.")
+    result = accepted["incident"]
+    result.update(format_version=2, application_outcomes=accepted["application_outcomes"])
+    diagnostics = {
+        "branch_validation_errors": errors, "fallback_applied": bool(errors),
+        "validation_error": "; ".join(f"{branch}: {error}" for branch, error in errors.items()) or None,
+        "status_source": ("server_fallback" if len(errors) == 2 else "mixed") if errors else "model",
+        "as_of_source": {
+            branch: ("latest_cited_application_observation"
+                     if accepted[branch].get("as_of") else "none_for_unknown")
+            for branch in accepted},
+    }
+    return result, diagnostics, warnings
+
+
 def render(status, citation_labels):
     value = status or unknown("No completed current-status review is available.")
+    if value.get("format_version") == 2:
+        outcomes = value.get("application_outcomes") or unknown("No validated outcomes.")
+        def section(item, heading, titles):
+            line = heading + titles[item["status"]]
+            if item.get("as_of"):
+                line += " as of " + item["as_of"]
+            line += "\n" + item["reason"]
+            if item.get("references"):
+                line += "\nEvidence: " + "; ".join(
+                    citation_labels.get(ref, "Evidence citation unavailable")
+                    for ref in item["references"])
+            if item.get("limitations"):
+                line += "\nLimitations: " + "; ".join(item["limitations"])
+            return line
+        return (section(outcomes, "Observed application outcomes: ", {
+                    "FAILURES_OBSERVED": "Failures observed",
+                    "NO_FAILURES_OBSERVED": "No failures observed in measured scope",
+                    "UNKNOWN": "Unknown"}) + "\n\n" +
+                section(value, "Investigated incident status: ", {
+                    "ONGOING": "Ongoing", "RECOVERY_OBSERVED": "Recovery observed",
+                    "UNKNOWN": "Unknown"}) +
+                "\nThis is a dated observation, not continuous monitoring or execution approval.")
     title = {"ONGOING": "Ongoing", "RECOVERY_OBSERVED": "Recovery observed", "UNKNOWN": "Unknown"}[value["status"]]
     line = "Current application status: " + title
     if value.get("as_of"):

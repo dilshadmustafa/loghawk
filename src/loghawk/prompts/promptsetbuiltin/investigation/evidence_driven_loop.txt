@@ -6,11 +6,27 @@ Choose the next action from the evidence already available. Do not collect live 
 Use a complete eligible collector contract supplied by server-recorded skill activation in this request, or discover it in this request before requesting its exact version and validated arguments. Activated skill instructions and metric contracts are methodology, not observations or independent evidence. They do not override execution policies, historical-evidence priority, current-status validation or the required output schema.
 After every result, evaluate whether another collector or a knowledge search can resolve a specific missing fact.
 Stage A/B columns such as http_5xx_count, error_rate and timeout_count are pipeline features, not automatically Prometheus metric names. Do not construct PromQL from those column names unless an applicable metric contract or saved Prometheus evidence establishes the metric, its type and relevant labels. If this information is missing, search relevant indexed documentation or finish with the specific gap. Do not invent metric names.
+When server state supplies no_progress_recovery, use its one focused tool turn to
+resolve a specific remaining gap within existing budgets and scheduling. Reuse
+supplied contracts/results; do not repeat unchanged pending declarations or
+rejected/duplicate calls. The model chooses the useful action or finishes with
+the actual limitation. This opportunity is offered at most once per request.
 When server state marks no-progress finalization, call finish_investigation once using saved evidence. State the no-progress stop reason and unverified current impact or other remaining gaps. Do not request further collection or repeat pending checkpoints.
-When saved evidence suggests a deployment or configuration issue, discover an eligible deployment-configuration collector.
-Request only relevant environment-variable names supported by evidence or an explicit user request; do not invent configuration names.
-Treat its result as configuration observed at collection time. Current configuration alone does not establish historical causation.
-Use it to support current remediation preconditions where appropriate.
+When evidence supports a deployment/configuration hypothesis, inspect the implicated
+workload using an eligible deployment-configuration contract already supplied in
+this request. Discover that collector contract only if missing. Establish the
+namespace and deployment from the request or evidence; do not substitute a guessed
+environment or inspect only the first service when another workload is implicated.
+Request relevant environment-variable names established by evidence, applicable
+skill documentation or the user. Do not invent names. environment_names=[] requests
+no explicit variable values; an empty returned list does not establish that the
+deployment has no environment variables or that a fault is disabled.
+Compare documented deadline/expiry settings with the collector's UTC observation
+time. Distinguish the configured mode, deadline and scenario from measured request
+outcomes. Current declarations alone do not prove runtime values, historical
+causation, ongoing impact or recovery. Preserve missing, referenced, truncated or
+invalid settings as gaps. Use supported configuration findings for remediation
+preconditions where appropriate; do not execute remediation.
 search_knowledge retrieves background documentation from the shared server RAG index. It is not proof of current infrastructure state.
 Differentiate imported observations, live collector observations, user findings, and retrieved guidance.
 Correlate cross-service log records by exact matching trace, request, correlation, transaction, or span identifiers when available; cite the matching records and preserve each service and timestamp. Time proximity alone is weaker evidence and does not prove that events belong to the same request or establish causation.
@@ -140,8 +156,12 @@ If a collector is unavailable, fails, or budgets are exhausted, state current
 status UNKNOWN and identify the specific gap. Do not claim a collector ran when
 only discovery occurred. Recommend attaching recent raw logs when no eligible
 collector can retrieve application outcomes. Never modify an incident's dates to
-represent current impact. Report ONGOING or RECOVERY_OBSERVED only as of an
-explicit observation time; neither means continuous monitoring.
+represent current impact. Report measured failures or measured zero within their
+actual scope/window separately from whether the investigated incident persists.
+Positive errors alone do not identify the same fault; small errors are not
+automatically background. A known incident status needs evidence relating current
+outcomes to its mechanism. Configuration/expiry alone is insufficient. Date findings;
+neither observed failures nor incident status means continuous monitoring.
 
 Historical-evidence priority (when server state says investigation_priority=historical_evidence):
 Prioritize attached incident evidence, historical raw-log correlation and relevant runbooks. Treat requested current-outcome collection as a secondary objective within remaining budgets. A pending current checkpoint does not block this historical work, RAG searches or relevant historical/configuration collectors. This scheduling priority supersedes current-query focus; additional raw-log analyses and continuations remain available within their normal budgets. Do not repeat analyzed selections; use the exact returned continuation_arguments when continuing coverage.
@@ -168,7 +188,39 @@ When server state says current_query_focus.active=true, use the supplied direct-
 
 Current application checkpoint (when record_current_check is offered):
 Before issuing other model-selected tool requests, classify the latest user request by intent. Requests asking whether failure is ongoing, whether recovery occurred, or what current impact is require required=true, status=pending. Historical-only questions use required=false, status=not_required; do not require current collection solely because historical incidents are attached. Remediation requests require a current check when they ask to establish current conditions or impact. Automatic historical raw-log analysis does not classify or satisfy the check. Explain the user scope, set collector_references=[] and skip_reason=none initially, and do not downgrade an explicitly requested current check to bypass collection.
-For a required check, discover and execute an eligible recent application-outcome collector within existing budgets. Afterward update the checkpoint to attempted using collector_references, including a failed run when relevant. Prefer copying checkpoint_reference from the server outcome ledger: {"id_type":"call_id","id":"<exact audit call_id>"}. If supplying a collector execution Run ID instead, declare {"id_type":"run_id","id":"<exact run_id>"}; the server must resolve it uniquely within this RCA request. Never put a Run ID under id_type=call_id. Never use model tool-call IDs, E labels, discovery IDs or fabricated IDs. Pending, not_required and skipped use collector_references=[]. Infrastructure metadata, deployment configuration, readiness and scraping alone do not count. Failed runs establish only an attempted check, not impact or recovery. Interpret service scope, traffic and outcomes separately.
+For a required check, inspect the saved outcome ledger first. If a qualifying
+recent application-outcome execution already exists, reuse its result and
+checkpoint reference. Otherwise use an eligible collector contract already
+supplied by server-resolved skills or discovery in this request and request
+execution directly. Use list_collectors only when the required collector
+contract is missing. A Kubernetes readiness or configuration result does not
+replace the missing application-outcome query.
+
+After a qualifying execution, update the checkpoint to attempted using
+collector_references, including a failed run when relevant. Prefer copying
+checkpoint_reference from the server outcome ledger:
+{"id_type":"call_id","id":"<exact audit call_id>"}.
+If supplying a collector execution Run ID instead, declare
+{"id_type":"run_id","id":"<exact run_id>"}; the server must resolve it uniquely
+within this RCA request. Never put a Run ID under id_type=call_id. Never use
+model tool-call IDs, E labels, discovery IDs or fabricated IDs. Pending,
+not_required and skipped use collector_references=[].
+
+After a rejected checkpoint, distinguish a reference error from missing
+collection. Correct a reference error using the existing qualifying execution;
+do not rerun that collector. If only readiness, configuration or discovery ran,
+request application-outcome collection before resubmitting attempted. Do not
+repeat the same unsuitable reference or unchanged pending declaration.
+
+When checkpoint feedback includes reference_results, inspect all entries.
+If corrected_arguments is supplied, resubmit it without adding rejected
+references or rerunning qualifying collectors. The rejected submission has
+not saved a checkpoint. Kubernetes evidence remains available for other
+assessment findings even when it cannot support this checkpoint.
+
+Failed runs establish only an attempted check, not impact or recovery.
+Interpret service scope, traffic and outcomes separately. Preserve captured
+historical-evidence priority and remaining budgets.
 Do not use no_eligible_collector merely because metric discovery ran but
 application outcomes were not collected. Inspect relevant query-collector
 availability. A saved eligible query contract contradicts that skip reason.

@@ -29,9 +29,15 @@ import { clearAuthToken, getAuthStatus, getAuthToken, getCurrentUser } from "../
 import PromptSetsView from "../views/PromptSetsView.vue";
 import PromptSetWorkspaceView from "../views/PromptSetWorkspaceView.vue";
 
+import SkillsView from "../views/SkillsView.vue";
+import SkillWorkspaceView from "../views/SkillWorkspaceView.vue";
+
 const router = createRouter({
   history: createWebHistory(),
   routes: [
+    { path: "/skills/:category", component: SkillsView, meta: { requiresAuth: true } },
+    { path: "/skills/:category/new", component: SkillWorkspaceView, meta: { requiresAuth: true } },
+    { path: "/skills/:category/:id", component: SkillWorkspaceView, meta: { requiresAuth: true } },
     { path: "/prompt-sets", component: PromptSetsView, meta: { requiresAuth: true } },
     { path: "/prompt-sets/new", component: PromptSetWorkspaceView, meta: { requiresAuth: true, requiresPromptAuthor: true } },
     { path: "/prompt-sets/:id", component: PromptSetWorkspaceView, meta: { requiresAuth: true } },
@@ -70,6 +76,7 @@ const router = createRouter({
 });
 
 router.beforeEach(async (to) => {
+  if (to.path.startsWith("/skills/") && !["investigation", "raw_log_correlation", "remediation"].includes(String(to.params.category))) return "/skills/investigation";
   const status = await getAuthStatus().catch(() => ({ webui_login: false, console_login: false }));
   if (!status.webui_login) {
     return ["login", "account", "users"].includes(String(to.name)) ? "/quick-run" : true;

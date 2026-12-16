@@ -53,8 +53,8 @@
     },
     {
       "path": "collector_tools/narration_recovery.txt",
-      "title": "Narration Recovery",
-      "purpose": "Correct narration when the workflow requires a native tool call.",
+      "title": "Narration and No-progress Recovery",
+      "purpose": "Correct narration or offer one bounded useful action after stalled investigation turns.",
       "stage": "collector_tools",
       "usage": "Investigation model; conditional recovery",
       "required_markers": []
@@ -77,8 +77,8 @@
     },
     {
       "path": "collector_tools/time_budget_finish.txt",
-      "title": "Time-Budget Finalization",
-      "purpose": "Produce an evidence-bounded assessment within protected finalization time.",
+      "title": "Structured Investigation Finalization",
+      "purpose": "Produce a focused JSON assessment after a time limit, no progress or repeated narration.",
       "stage": "collector_tools",
       "usage": "Investigation model; conditional finalization",
       "required_markers": []

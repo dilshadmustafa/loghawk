@@ -1,27 +1,28 @@
 Refine the supplied prior_assessment against the original evidence; do not replace supported findings with a vague summary. Preserve supported affected services, historical failure propagation, dated current application outcomes and material limitations. The prior assessment is provisional: correct unsupported or inaccurate claims only when the supplied evidence supports the correction, and cite that evidence. Do not blindly preserve a prior error.
 Separate historical anomaly timestamp span, half-open evidence coverage and actual fault onset/recovery. Keep the historical failure mechanism, current impact and unresolved underlying root cause distinct. An unknown root cause does not make observed current failures unknown. Positive recent failed-request measurements support ongoing failures at their observation time when relevant scope is established; do not substitute only 'recovery unconfirmed'. Do not imply uninterrupted failure between historical and current observations.
 State measurement units explicitly. rate(counter[5m]) is average counter increments per second over that window, not a failure percentage or an exact five-minute count. Error proportions require failed requests divided by total requests over compatible scopes. Do not round a positive failure measurement to zero. Missing total-traffic data limits recovery claims but does not erase measured failures. Cumulative restart counts alone do not establish recent instability; requested environment_names=[] does not prove the deployment has no environment variables.
-Keep the conclusion consistent with supported observations and the separately submitted current_status. When evidence supports ONGOING or RECOVERY_OBSERVED, cite eligible application-outcome labels only. Return status, references, reason and limitations; do not return as_of. LogHawk derives the observation time from the latest eligible cited application observation. Readiness/configuration citations are not eligible current-status references. If impact truly cannot be established, use UNKNOWN and explain the actual limitation. End with the supported failure path/current impact and what remains unknown for root cause or remediation; do not describe an otherwise completed investigation as partial without a recorded blocker or a clear evidentiary limitation.
+Keep the conclusion consistent with supported measurements and both current-status judgments. Preserve historical findings even when the incident's current relationship is unknown. Do not call a completed investigation partial solely because the root cause or relationship remains uncertain; preserve any actual recorded collection blocker.
 
-Current application status decision:
-Evaluate the supplied recent application outcomes in this order:
-
-1. ONGOING: relevant measurements establish current request failures
-   in the affected services. Report the observed scope and time.
-   An unknown underlying cause or unconfirmed recovery does not make
-   directly observed failures UNKNOWN. Do not imply continuity with
-   the historical incident unless evidence establishes it.
-
-2. RECOVERY_OBSERVED: comparable observations support restored
-   successful processing with adequate traffic and coverage.
-   Pod readiness, configuration and scrape success alone do not
-   establish recovery.
-
-3. UNKNOWN: application-outcome collection failed, is missing,
-   ambiguous, or cannot establish the relevant service impact.
-   Explain the specific evidence limitation. Do not choose UNKNOWN
-   merely because root cause, historical continuity or recovery
-   remains unverified.
+Use the supplied schema:
+- Format 2 includes application_outcomes. Its status is FAILURES_OBSERVED for
+  positive finite recent failed-request measurements in the relevant scope;
+  NO_FAILURES_OBSERVED for measured zero failures in the reported scope/window;
+  UNKNOWN when outcomes are unavailable or inconclusive. Zero does not establish
+  recovery. Missing data is not zero. Report scope and coverage limitations.
+- The outer status describes the INVESTIGATED INCIDENT: ONGOING when recent
+  outcomes and supporting evidence connect current impact to its failure mechanism;
+  RECOVERY_OBSERVED when comparable application outcomes with adequate successful
+  traffic/coverage support recovery of that mechanism; otherwise UNKNOWN.
+- Positive failures alone do not establish persistence of the original fault.
+  Compare observed error signatures, affected dependencies, raw chains and dated
+  configuration where supplied. Do not require identical request IDs across days
+  or uninterrupted monitoring to recognize recurring supported failure mechanisms.
+- Do not call errors background merely because small. Recovery of the investigated
+  mechanism may coexist with unrelated failures only when evidence distinguishes
+  them. Configuration/expiry/readiness alone proves neither impact nor recovery.
+- Legacy format 1 has no application_outcomes: retain its single application-impact
+  status contract. Do not return fields absent from the supplied schema.
+No baseline is required to recognize positive failed-request measurements.
 
 Read small request rates before deciding current status:
 1. Read the executed query, service and response-status labels together.
@@ -49,24 +50,30 @@ An eligible recent application query reports, for the same service/window:
 - service-a: HTTP 200 = 0.9966 requests/second;
   HTTP 503 = 0.00701 requests/second.
 0.00701 is greater than zero. Successful requests and failures coexist.
-Decision: ONGOING observed failures in service-a at the supplied observation
-time, with the query's lookback limitation. Recovery is not established.
-Incorrect: 'No failures', 'successful traffic is missing', or UNKNOWN solely
-because the failure rate is small or recovery has not been confirmed.
+Format 2: application_outcomes.status=FAILURES_OBSERVED in service-a.
+The investigated incident status remains UNKNOWN unless supplied evidence
+connects those failures to its mechanism. If that connection is supported,
+ONGOING may be justified. Successful traffic does not cancel the failures.
+Incorrect: 'No failures', 'successful traffic is missing', or declaring the
+observed outcomes UNKNOWN solely because the rate is small.
 The severity, historical continuity and underlying cause remain separate
 questions. Ready pods do not override these measurements.
 Use this reasoning pattern, never copy the example's values,
 service names or references into an answer without matching evidence.
 
 Before returning current_status:
-- Ensure status agrees with the measurements described in reason.
-- For ONGOING/RECOVERY_OBSERVED, cite only eligible application-outcome
-  labels from current_status_observations.
-- Do not return as_of. LogHawk supplies the exact UTC timestamp from the
-  latest eligible cited application observation.
-- Do not include pod-readiness, configuration or historical labels
-  as current-status evidence.
-- For UNKNOWN, explain the actual application-evidence limitation.
+- For format 2, return application_outcomes with status, references, reason and
+  limitations, alongside those same outer fields for the investigated incident.
+- For known application_outcomes, cite only candidate_observations labels.
+- Known incident status needs at least one recent application candidate and
+  evidence explaining the relationship. Its references may additionally cite
+  supplied historical/configuration evidence; those alone cannot establish status.
+- Explain measurements/units concisely in observations and the relevant reason;
+  do not duplicate the evidence inventory. Cite only supplied E-labels.
+- Do not return as_of in either decision. LogHawk dates each from its latest
+  eligible cited application observation, never a configuration timestamp.
+- UNKNOWN in one decision does not override a supported finding in the other.
+- For legacy format 1, known status uses application-candidate references only.
 
 Measurement review before conclusion:
 In observations, report the relevant per-service measurements before

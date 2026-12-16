@@ -39,6 +39,8 @@ def capture(key,userid,request_id,question,redact,conversation=None,skill_names=
                      "version": 1, "max_calls_per_batch": 1},
                  "raw_correlation_scheduling_version": 2,
                  "explanation_format_version": 2,
+                 "structured_finalization_version": 1,
+                 "decision_evidence_retention_version": 1,
                  "conclusion_review_prompt": capture_prompt("investigation/conclusion_review.txt"),
                  "current_status_policy": current_status.policy(),
                  "current_check_enforcement_version": 2,
@@ -48,6 +50,10 @@ def capture(key,userid,request_id,question,redact,conversation=None,skill_names=
                  "current_query_focus_version": 1,
                  "current_query_focus_prompt": capture_prompt(
                      "collector_tools/current_query_focus.txt")}
+        recovery_prompt = capture_prompt("collector_tools/narration_recovery.txt")
+        if recovery_prompt["text"].partition("[no_progress_recovery]")[2].strip():
+            context.update(no_progress_recovery_version=1,
+                           no_progress_recovery_prompt=recovery_prompt)
         links=list(db.execute("SELECT source_id,selection_json FROM rca_investigation_evidence WHERE investigation_id=?",(key,)).fetchall())
         for row in db.execute("SELECT i.* FROM rca_incidents i JOIN rca_investigation_incidents l ON i.id=l.incident_id WHERE l.investigation_id=? AND i.deleted_at IS NULL ORDER BY i.id",(key,)).fetchall():
             incident = store.decoded(row)

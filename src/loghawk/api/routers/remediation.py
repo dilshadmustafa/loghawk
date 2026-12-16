@@ -11,6 +11,7 @@ from loghawk.api.services import remediation_context as context
 from loghawk.api.services import remediation_service as service
 from loghawk.api.services import remediation_store as store
 from loghawk.skills.loader import MAX_SELECTED_SKILLS
+from loghawk.api.skill_schemas import SkillSelection
 
 
 router = APIRouter()
@@ -30,6 +31,7 @@ class CreatePlan(BaseModel):
     model: ModelName | None = None
     redact_evidence: bool = True
     skill_names: list[ModelName] = Field(default_factory=list, max_length=MAX_SELECTED_SKILLS)
+    skill_selections: list[SkillSelection] | None = Field(default=None, max_length=MAX_SELECTED_SKILLS)
 
 
 class RevisePlan(BaseModel):
@@ -40,6 +42,7 @@ class RevisePlan(BaseModel):
     model: ModelName | None = None
     edited_plan: dict[str, Any] | None = None
     skill_names: list[ModelName] | None = Field(default=None, max_length=MAX_SELECTED_SKILLS)
+    skill_selections: list[SkillSelection] | None = Field(default=None, max_length=MAX_SELECTED_SKILLS)
 
 
 def call(function, *args, **kwargs):

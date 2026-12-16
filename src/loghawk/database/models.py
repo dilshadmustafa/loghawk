@@ -518,3 +518,50 @@ Index("prompt_sets_owner_updated", prompt_sets.c.userid, prompt_sets.c.updated_a
 Index("prompt_set_revisions_status", prompt_set_revisions.c.prompt_set_id,
       prompt_set_revisions.c.status, prompt_set_revisions.c.number)
 Index("prompt_set_events_created", prompt_set_events.c.prompt_set_id, prompt_set_events.c.created_at)
+
+
+# Skill authoring is server-owned; revisions and clone baselines survive deletion.
+skills = Table(
+    "skills", SERVER_METADATA,
+    Column("id", String, primary_key=True),
+    Column("category", String, nullable=False),
+    Column("name", String, nullable=False),
+    Column("userid", String, nullable=False),
+    # No circular FK: the revision is inserted in the same transaction.
+    Column("head_revision_id", String),
+    Column("cloned_from_skill_id", String),
+    Column("cloned_from_revision_id", String),
+    Column("clone_source_json", Text),
+    Column("created_at", String, nullable=False),
+    Column("updated_at", String, nullable=False),
+    Column("deleted_at", String),
+    UniqueConstraint("userid", "category", "name", name="uq_skill_owner_category_name"),
+)
+skill_revisions = Table(
+    "skill_revisions", SERVER_METADATA,
+    Column("id", String, primary_key=True),
+    Column("skill_id", String, ForeignKey("skills.id"), nullable=False),
+    Column("number", Integer, nullable=False),
+    Column("base_revision_id", String),
+    Column("status", String, nullable=False),
+    Column("resources_json", Text, nullable=False),
+    Column("validation_json", Text, nullable=False),
+    Column("content_sha256", String, nullable=False),
+    Column("created_by", String, nullable=False),
+    Column("created_at", String, nullable=False),
+    UniqueConstraint("skill_id", "number", name="uq_skill_revision_number"),
+)
+skill_events = Table(
+    "skill_events", SERVER_METADATA,
+    Column("id", String, primary_key=True),
+    Column("skill_id", String, ForeignKey("skills.id"), nullable=False),
+    Column("revision_id", String, ForeignKey("skill_revisions.id")),
+    Column("actor_userid", String, nullable=False),
+    Column("action", String, nullable=False),
+    Column("details_json", Text, nullable=False),
+    Column("created_at", String, nullable=False),
+)
+Index("skills_owner_category_updated", skills.c.userid, skills.c.category, skills.c.updated_at)
+Index("skill_revisions_status", skill_revisions.c.skill_id,
+      skill_revisions.c.status, skill_revisions.c.number)
+Index("skill_events_created", skill_events.c.skill_id, skill_events.c.created_at)

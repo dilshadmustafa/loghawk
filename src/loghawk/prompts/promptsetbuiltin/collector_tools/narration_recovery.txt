@@ -1,2 +1,20 @@
 Your previous response did not execute anything. Issue a native tool call now: discover if needed, execute with the supplied arguments, or use the offered finish/stop tool to report missing information or inability to proceed. Do not announce that execution is underway.
 Do not repeat an unchanged pending current-check declaration. Reuse supplied collector contracts. If metric information is missing, search relevant documentation or finish with that limitation.
+
+[no_progress_recovery]
+Three model turns made no accepted progress. This is one bounded opportunity
+to choose a useful next tool action before finalization, not an extra budget.
+Use only the tools actually offered and the remaining server budgets.
+Reuse successful saved results and supplied eligible contracts; discover only
+a missing contract. Resolve a specific evidence gap rather than repeat an
+unchanged pending checkpoint, duplicate lookup, rejected reference or exhausted
+raw-log selection. Use exact supplied correction/continuation arguments.
+Preserve the captured historical/raw-log priority. Current outcomes are a
+secondary objective when historical_evidence is the recorded priority.
+A relevant runbook search, eligible collector request, justified raw-log
+continuation or corrected checkpoint may be useful when supported and allowed.
+You choose the action; these are options, not commands to execute all of them.
+If no offered action can resolve a material gap, finish with the saved evidence
+and specific limitation. A valid failed collection attempt is still an attempt;
+do not rerun it merely because it failed. No progress after this turn leads to
+structured finalization. Do not narrate future work or claim an action ran.

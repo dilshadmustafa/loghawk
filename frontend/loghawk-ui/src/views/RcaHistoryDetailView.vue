@@ -66,6 +66,7 @@ const selectedEvidenceContent = computed(() => {
 const stageLabel = (stage: string) =>
   ({
     narration_correction: "Narration correction",
+    no_progress_recovery: "No-progress recovery",
     finish_recovery: "Focused finish recovery",
     time_budget_finish: "Time-budget finalization",
     empty_response_recovery: "Empty-response recovery",
@@ -141,7 +142,7 @@ const timeline = computed(() => {
         ? e.result_text : e.run_id ? `Run: ${e.run_id}` : isRawCorrelationEvent(e) ? "Saved request evidence" : e.id,
       models: grouped.byEvent.get(e.id) ?? [],
     })),
-    ...grouped.standalone.map(i => ({ id: i.id, at: i.started_at, label: `${stageLabel(i.stage)} · ${i.status}`, detail: `${i.configured_model ?? 'Not recorded'} · Invocation ${i.invocation_number}${i.stage === "time_budget_finish" && i.settings?.context_preparation ? " · " + String((i.settings.context_preparation as Record<string, unknown>).finalization_summary ?? "") : ""}`, models: [] as RcaInvocation[] }))
+    ...grouped.standalone.map(i => ({ id: i.id, at: i.started_at, label: `${stageLabel(i.stage)} · ${i.status}`, detail: `${i.configured_model ?? 'Not recorded'} · Invocation ${i.invocation_number}${["time_budget_finish", "finish_recovery"].includes(i.stage) && i.settings?.context_preparation ? " · " + String((i.settings.context_preparation as Record<string, unknown>).finalization_summary ?? "") : ""}`, models: [] as RcaInvocation[] }))
   ].sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
 });
 let generation = 0;
@@ -431,11 +432,22 @@ function download() {
         <p>Historical settings captured for each invocation. Dispatch calls include discovery; invocation counts include correction turns and explanation retries. PREPARING means the API call may not have started. Token usage is shown only when reported by the provider.</p>
         <article v-for="invocation in record.invocations" :key="invocation.id">
           <h2>{{ invocation.invocation_number }} · {{ stageLabel(invocation.stage) }} · {{ invocation.status }}</h2>
+          <p v-if="invocation.stage === 'no_progress_recovery'">
+            Three model turns made no accepted progress. LogHawk offered one
+            tool-selection turn within existing budgets, retaining a finalization
+            turn and the time reserve. The model was asked to choose the next action or finish;
+            this invocation's completion does not establish collector execution.
+          </p>
           <p v-if="invocation.stage === 'narration_correction'">
             The previous model response contained narration instead of a required tool call.
             LogHawk requested a correction, reusing the existing conversation and discovery results.
           </p>
-          <p v-if="invocation.stage === 'finish_recovery'">
+          <p v-if="invocation.stage === 'finish_recovery' && objectValue(objectValue(invocation.settings?.context_preparation).finalization).response_mode === 'assessment_json'">
+            Collection planning stopped after repeated narration or no progress.
+            LogHawk requested one assessment JSON response using focused saved
+            evidence and no tools. Inspect context preparation for the exact trigger.
+          </p>
+          <p v-else-if="invocation.stage === 'finish_recovery'">
             The model returned narration twice. LogHawk offered only
             finish_investigation for one remaining model turn, using saved evidence.
             No collector was run during this recovery.

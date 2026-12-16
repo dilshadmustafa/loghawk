@@ -107,6 +107,13 @@ def header(basis, limit, aliases):
               "omitted_current_checks": len(basis.get("required_current_checks", [])),
               "assessment_omitted": basis.get("assessment") is not None,
               "saved_chain_count": len(basis.get("correlation_chains", []))}
+    current = basis.get("current_status") or {}
+    if current.get("format_version") == 2:
+        result["current_status"]["format_version"] = 2
+        result["current_status"]["status_scope"] = "investigated_incident"
+        result["current_status"]["application_outcomes"] = {
+            key: model((current.get("application_outcomes") or {}).get(key))
+            for key in ("status", "as_of", "references")}
     if size(result) > limit:
         raise ValueError("Remediation context cannot retain review, current-status and coverage flags.")
     for field, counter in (("required_current_checks", "omitted_current_checks"),

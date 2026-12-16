@@ -23,7 +23,9 @@ from loghawk.api.services.collector_tool_service import redact, _input_tokens
 from loghawk.builtin_tasks.contracts import validate_arguments
 from loghawk.llm.client import get_llm_client
 from loghawk.prompts.resolver import prompt_snapshot
-from loghawk.skills.loader import list_skills, snapshot_skills, MAX_SELECTED_SKILLS
+from loghawk.skills.loader import list_skills, MAX_SELECTED_SKILLS
+from loghawk.skills.selection import normalize_selections, snapshot_selections
+from loghawk.api.services import skill_selection
 from loghawk.skills.runtime import remediation_model_context, skill_metadata
 
 LOG = logging.getLogger(__name__)
@@ -52,7 +54,9 @@ def _settings(model, redaction, skill_snapshot=None):
             "limits": profile["limits"], "redact_evidence": bool(redaction),
             "skill_snapshot": deepcopy(skill_snapshot),
             "skills": skill_metadata(skill_snapshot or {}),
-            "skill_names": [skill["name"] for skill in (skill_snapshot or {}).get("skills", [])]}
+            "skill_names": [skill["name"] for skill in (skill_snapshot or {}).get("skills", [])],
+            **({"skill_selections": snapshot_selections(skill_snapshot)}
+               if (skill_snapshot or {}).get("format_version") == 2 else {})}
 
 
 def _prompts():
@@ -86,11 +90,13 @@ def _validate(value, source, catalog, inspected, seen, max_steps):
 
 
 def create(body, user):
-    fingerprint = store.digest({"operation": "create", "user": user["userid"], "body": body})
+    # Keep historical submission fingerprints when the new optional field is absent.
+    submission_body = {key: value for key, value in body.items() if key != "skill_selections" or value is not None}
+    fingerprint = store.digest({"operation": "create", "user": user["userid"], "body": submission_body})
     existing = store.existing_submission(body["submission_id"], fingerprint, user)
     if existing:
         return existing
-    skills = snapshot_skills(body.get("skill_names", []), category="remediation")
+    skills = skill_selection.capture(user, "remediation", body.get("skill_selections"), body.get("skill_names", []))
     settings = _settings(body.get("model"), body["redact_evidence"], skills)
     snapshot = context.capture(body["investigation_id"], body["source_request_id"],
                                body.get("explanation_attempt_id"), user, body["redact_evidence"])
@@ -106,8 +112,9 @@ def create(body, user):
 
 
 def revise(plan_id, body, user):
+    submission_body = {key: value for key, value in body.items() if key != "skill_selections" or value is not None}
     fingerprint = store.digest({"operation": "revise", "plan_id": plan_id,
-                                "user": user["userid"], "body": body})
+                                "user": user["userid"], "body": submission_body})
     existing = store.existing_submission(body["submission_id"], fingerprint, user)
     if existing:
         return existing
@@ -115,17 +122,24 @@ def revise(plan_id, body, user):
     if base["status"] in store.ACTIVE:
         raise store.Conflict("Wait for the selected planning revision to finish.")
     selected = body.get("skill_names")
+    selections = body.get("skill_selections")
+    if selections is not None:
+        if selected:
+            raise ValueError("Supply Skill ID/revision selections or legacy built-in names, not both.")
+        selected = None  # An empty legacy field is not a second selection.
     base_snapshot = base["settings"].get("skill_snapshot")
     base_names = [skill["name"] for skill in (base_snapshot or {}).get("skills", [])]
     if body.get("edited_plan") is not None:
-        if selected is not None and selected != base_names:
+        changed = ((selected is not None and selected != base_names)
+                   or (selections is not None and normalize_selections(selections) != snapshot_selections(base_snapshot)))
+        if changed:
             raise ValueError("Reviewed edits retain the base revision's skills. "
                              "Generate an AI revision to change skills.")
         skills = deepcopy(base_snapshot)
-    elif selected is None:
+    elif selected is None and selections is None:
         skills = deepcopy(base_snapshot)
     else:
-        skills = snapshot_skills(selected, category="remediation")
+        skills = skill_selection.capture(user, "remediation", selections, selected)
     settings = _settings(body.get("model"), base["settings"]["redact_evidence"], skills)
     clean = redact if settings["redact_evidence"] else deepcopy
     planning = deepcopy(base.get("planning_evidence") or {})

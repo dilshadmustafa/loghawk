@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, StrictBool
 from loghawk.api.routers.auth import require_webui_user
 from loghawk.skills import list_skills
+from loghawk.api.skill_schemas import SkillSelection
 from loghawk.skills.loader import MAX_SELECTED_SKILLS
 from loghawk.api.services import assistant_chat_service, collector_tool_service, collector_tool_store, rca_profiles
 
@@ -14,6 +15,8 @@ class ChatRequest(BaseModel):
     messages: list[dict[str, str]] = Field(min_length=1)
     skill_names: list[str] = Field(default_factory=list, max_length=MAX_SELECTED_SKILLS)
     rawlog_correlation_skill_names: list[str] = Field(default_factory=list, max_length=MAX_SELECTED_SKILLS)
+    skill_selections: list[SkillSelection] | None = Field(default=None, max_length=MAX_SELECTED_SKILLS)
+    rawlog_correlation_skill_selections: list[SkillSelection] | None = Field(default=None, max_length=MAX_SELECTED_SKILLS)
     prompt_set_id: str | None = Field(default=None, pattern=r"^(?:promptsetbuiltin|PromptSetBuiltin|[0-9a-f]{32})$")
     prompt_set_revision_id: str | None = Field(default=None, pattern=r"^(?:builtin-[0-9a-f]{64}|[0-9a-f]{32})$")
     prompt_set_source_request_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
@@ -40,6 +43,8 @@ def chat(body: ChatRequest, user: dict = Depends(require_webui_user)) -> dict:
         return assistant_chat_service.chat(
             body.messages, user["userid"], origin_software="web", skill_names=body.skill_names,
             rawlog_correlation_skill_names=body.rawlog_correlation_skill_names,
+            skill_selections=[item.model_dump() for item in body.skill_selections] if body.skill_selections is not None else None,
+            rawlog_correlation_skill_selections=[item.model_dump() for item in body.rawlog_correlation_skill_selections] if body.rawlog_correlation_skill_selections is not None else None,
             prompt_set_id=body.prompt_set_id, prompt_set_revision_id=body.prompt_set_revision_id,
             prompt_set_source_request_id=body.prompt_set_source_request_id,
             review_arguments=body.review_arguments, redact_evidence=body.redact_evidence,

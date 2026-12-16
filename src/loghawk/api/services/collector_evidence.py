@@ -357,6 +357,49 @@ def prepare_model_evidence(evidence, max_chars, aliases=None):
     return bounded_json(packed, max_chars)
 
 
+def decision_evidence_view(evidence, max_chars, aliases=None, *, call_id=None):
+    """Keep bounded saved application data intact; never interpret its health."""
+    packed = _normalize(evidence)
+    if aliases:
+        packed = _aliases(packed, aliases)
+    result = packed.get("result") if isinstance(packed, dict) else None
+    if not isinstance(result, dict) or "data" not in result:
+        return None
+    if call_id:
+        packed["checkpoint_reference"] = {"id_type": "call_id", "id": call_id}
+    # Remove transport metadata only. Preserve data, query, summary, warnings,
+    # units, runner limits, source notices, provenance and observation times.
+    for key in ("task_name", "task_kind", "started_at", "completed_at",
+                "metadata_fields_omitted", "stdout_deduplicated"):
+        result.pop(key, None)
+    text = _dump(packed)
+    if len(text) <= max_chars:
+        return text
+    data = result.get("data")
+    if not isinstance(data, dict) or data.get("resultType") != "matrix":
+        return None
+    original = data.get("result")
+    if not isinstance(original, list) or not original:
+        return None
+    # Existing matrix sampling retains real timestamps/extrema and marks gaps.
+    # Admit that projection only if every saved series and its labels survived.
+    source_limits = {key: deepcopy(data[key]) for key in
+                     ("truncated", "total_series", "included_series", "omitted_series",
+                      "labels_complete", "source_limit", "requested_limit") if key in data}
+    if source_limits:
+        packed["saved_source_limits"] = source_limits
+    sampled = prepare_model_evidence(packed, max_chars)
+    output = json.loads(sampled)
+    projection = output.get("result", {}).get("data", {})
+    if (projection.get("included_series") == len(original)
+            and projection.get("omitted_series") == 0
+            and projection.get("labels_complete") is not False
+            and not output.get("evidence_omitted")
+            and output.get("checkpoint_reference") == packed.get("checkpoint_reference")):
+        return sampled
+    return None
+
+
 def compact_evidence(evidence, max_chars):
     """Compatibility entry point for callers without an evidence alias map."""
     return prepare_model_evidence(evidence, max_chars)

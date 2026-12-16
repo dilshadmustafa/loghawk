@@ -14,21 +14,30 @@ Check the entire assessment, especially its conclusion and next steps:
 outcome=ACCEPTED only when no correction is required: return the draft unchanged with issues=[]. Use CORRECTED when supported corrections can be made; describe the issues and return the full corrected assessment, not a patch. Use INCONCLUSIVE when evidence is too limited to assess material claims: return a conservative full assessment explaining the limitation, never an unjustified definitive conclusion. Review status does not establish truth or operational readiness.
 Keep the assessment concise and within the configured generated-token limit. Prefer 3-5 key supported observations. Preserve material uncertainty even when concise.
 
-When the supplied schema includes current_status, return it separately from the
-historical assessment. Use current_status_observations for candidate timestamps,
-but inspect actual request outcomes and service scope in evidence_context: a
-candidate is not automatically an application failure or successful recovery.
-ONGOING requires recent application failures. RECOVERY_OBSERVED requires successful
-request processing with sufficient traffic/coverage for the affected services;
-zero traffic, an empty result or success in an unrelated service is not recovery.
-Configuration, expiration, pod readiness, scrape success and incident metadata
-alone are insufficient. No current check requested/performed or inconclusive
-outcomes means UNKNOWN, with a specific reason/gap.
-For ONGOING/RECOVERY_OBSERVED, cite only relevant candidate_observations references.
-Return status, references, reason and limitations; do not return as_of. LogHawk
-supplies the observation time from the latest eligible cited application observation.
-The recency boundary is fixed at five minutes before request capture; observations
-after it are still dated as-of, never proof the issue continues through review or
-execution time. Historical older events cannot establish current impact. Mention
-material service, traffic and sampling limitations. Do not invent counts or claim
-new collection. If schema lacks current_status, retain its original format.
+When the schema includes current_status, inspect actual recent request outcomes,
+scope and units; candidate timestamps alone establish neither failures nor recovery.
+For format 2 (application_outcomes present):
+- application_outcomes.status: FAILURES_OBSERVED for positive finite failure
+  measurements; NO_FAILURES_OBSERVED for measured zero within the reported scope;
+  UNKNOWN for unavailable/inconclusive outcomes. Missing is not zero; zero alone
+  is not recovery. Successful traffic does not cancel measured failures.
+- Outer status describes the investigated incident. ONGOING requires evidence
+  relating current outcomes to its mechanism. RECOVERY_OBSERVED needs comparable
+  outcomes with adequate successful traffic/coverage supporting that mechanism's
+  recovery. Otherwise UNKNOWN; retain independently observed failures.
+- Small errors are not automatically background. Distinguish unrelated failures
+  only with evidence. Current config/expiry is supporting context, not proof of
+  impact/recovery. Do not require identical request IDs across days or continuous
+  monitoring to recognize a supported recurring mechanism.
+- Known application_outcomes cites only candidate_observations. Known incident
+  status needs at least one application candidate, plus supplied evidence for
+  its relationship; historical/configuration citations may supplement it.
+For legacy format 1, return its single status: ONGOING for relevant observed
+failures; RECOVERY_OBSERVED for restored successful processing with sufficient
+traffic/coverage; UNKNOWN when inconclusive. Known status cites candidates only.
+Return reason, references and limitations for each schema-defined decision.
+Do not return as_of; the server derives it from cited application observations.
+The recency boundary is five minutes before request capture. Preserve dated
+observations, service/window/traffic limitations and actual collection gaps.
+No baseline is required to recognize positive failures. Never claim new collection.
+If schema lacks current_status, retain its original format.

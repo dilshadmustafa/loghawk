@@ -94,6 +94,7 @@ const stageLabel = (stage: string) => ({
   explanation_retry: "Retrying explanation",
   explanation_regeneration: "Regenerating explanation",
   narration_correction: "Correcting model response",
+  no_progress_recovery: "Choosing a useful next action after stalled turns",
   finish_recovery: "Requesting final assessment",
   time_budget_finish: "Finalizing within the time budget",
   empty_response_recovery: "Recovering an empty model response",
@@ -115,7 +116,7 @@ const timeline = computed(() => {
     ...grouped.standalone.map(i => ({
       id: i.id, at: i.started_at, status: i.status, label: stageLabel(i.stage),
       auditNote: null as string | null,
-      summary: [i.stage === "time_budget_finish"
+      summary: [["time_budget_finish", "finish_recovery"].includes(i.stage)
         ? String(i.settings?.context_preparation?.finalization_summary ?? "") : "", i.error_text ||
         (i.status === "RUNNING" ? "Waiting for model response" : "")].filter(Boolean).join(" "),
       arguments: null as Record<string, unknown> | null, runId: null as string | null,

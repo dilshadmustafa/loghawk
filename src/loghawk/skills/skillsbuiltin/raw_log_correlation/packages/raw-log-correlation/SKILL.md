@@ -5,7 +5,7 @@ description: >
   preserve event provenance, validate every cited field and explain coverage gaps.
 compatibility: Saved structured raw-log evidence with usable timestamps and identifier fields; not a text-log parser.
 metadata:
-  version: "1.0"
+  version: "1.1"
 ---
 
 # Raw-log correlation
@@ -65,6 +65,29 @@ A parent span's span_id can match a child's parent_span_id when their roles and
 trace context support that relationship. Do not substitute the child's own
 span_id or equate span_id with trace_id merely because strings look alike.
 Discuss identifier reuse, retries and ambiguous scope in uncertainties.
+
+## Choose a relevant representative chain
+
+Inspect the supplied outcomes before choosing the first identifier match.
+When several valid chains are available, prefer one relevant to the supplied
+incident context that contains an explicit failed operation or dependency error.
+Never relax identifier validation or borrow events from another request.
+A successful event can clarify a failure path; retain it with its actual outcome.
+
+Illustration only: if req-A has two successful events and req-B has payment
+HTTP 503 plus order HTTP 503 explicitly naming payment as its dependency, prefer
+the supported req-B chain for that failure question. Include a matched inventory
+success for req-B when useful and within the supplied schema limit. Do not call
+inventory failed. Matching IDs alone still do not prove cause or direction.
+
+If only a successful chain is supported, describe that successful sample without
+inventing a failure chain or claiming service-wide health or recovery. Failure
+events with no compatible identifier match remain unlinked observations.
+A selected example does not measure failure frequency. Historical failure events
+remain historical when analyzed later; their age does not turn them into successes,
+and they do not establish current impact or continuous fault duration.
+Apply this preference only within supplied records. During correction, this may
+be only originally cited records, not the full batch or omitted saved evidence.
 
 ## JSON Pointer must resolve to the original value
 
