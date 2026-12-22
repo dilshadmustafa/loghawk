@@ -157,18 +157,29 @@ def _primary_observation(item):
     return True
 
 
-def apply_plan_requirements(result, source):
-    """Retain source gaps and require primary support; never authorize execution."""
+def source_limitations(source):
     basis = source.get("remediation_basis") or build(source)
     review = basis.get("review", {})
-    uncertain = basis.get("partial", True) or review.get("status") != "COMPLETED" or review.get("outcome") not in {"ACCEPTED", "CORRECTED"}
-    evidence = {item["evidence_ref"]: item for item in source.get("evidence", {}).values()}
+    uncertain = (basis.get("partial", True) or review.get("status") != "COMPLETED"
+                 or review.get("outcome") not in {"ACCEPTED", "CORRECTED"})
     warnings = []
     if uncertain:
         warnings.append("RCA is partial, unreviewed or inconclusive; proposed actions remain conditional on resolving the source gaps.")
     if basis.get("current_status", {}).get("status", "UNKNOWN") == "UNKNOWN":
         warnings.append("Verify current application impact and target configuration before any execution; planning did not perform these checks.")
-    if warnings:
+    return warnings
+
+
+def apply_plan_requirements(result, source, *, source_review=None):
+    """Retain limitations; a human acknowledgement establishes no current facts."""
+    basis = source.get("remediation_basis") or build(source)
+    evidence = {item["evidence_ref"]: item for item in source.get("evidence", {}).values()}
+    warnings = source_limitations(source)
+    if source_review:
+        result["source_review"] = deepcopy(source_review)
+        result["source_limitations"] = warnings
+        result["required_current_checks"] = deepcopy(basis.get("required_current_checks", []))
+    if warnings and not source_review:
         gap = " ".join(warnings)
         if gap not in result["missing_evidence"]:
             if len(result["missing_evidence"]) < 20:

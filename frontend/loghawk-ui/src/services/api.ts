@@ -303,6 +303,7 @@ export const getRemediationSources = (investigationId: string, offset = 0, signa
 export const createRemediation = (body: {
   submission_id: string; investigation_id: string; source_request_id: string; explanation_attempt_id: string | null;
   title: string; instructions: string; model: string | null; redact_evidence: boolean; skill_names?: string[];
+  include_rollback?: boolean; include_verification?: boolean;
   skill_selections?: import("../types/api").SkillSelection[];
 }) => request<import("../types/api").RemediationDetail>("/remediations", { method: "POST", body: JSON.stringify(body) });
 export const listRemediations = (query: URLSearchParams, signal?: AbortSignal) =>
@@ -312,11 +313,45 @@ export const getRemediation = (id: string, revisionId = "", signal?: AbortSignal
   request<import("../types/api").RemediationDetail>(`/remediations/${encodeURIComponent(id)}${revisionId ? `?revision_id=${encodeURIComponent(revisionId)}` : ""}`, { signal });
 export const getRemediationProgress = (id: string, revisionId = "", signal?: AbortSignal) =>
   request<import("../types/api").RemediationDetail>(`/remediations/${encodeURIComponent(id)}/progress${revisionId ? `?revision_id=${encodeURIComponent(revisionId)}` : ""}`, { signal });
+export const stopRemediationPlan = (id: string, revisionId: string, signal?: AbortSignal) =>
+  request<import("../types/api").RemediationDetail>(
+    "/remediations/" + encodeURIComponent(id) + "/revisions/" + encodeURIComponent(revisionId) + "/stop",
+    { method: "POST", signal });
 export const reviseRemediation = (id: string, body: {
   submission_id: string; base_revision_id: string; instructions: string; model?: string; skill_names?: string[];
   skill_selections?: import("../types/api").SkillSelection[];
   edited_plan?: import("../types/api").RemediationPlan;
+  preparation?: import("../types/api").RemediationPreparationOptions;
 }) => request<import("../types/api").RemediationDetail>(`/remediations/${encodeURIComponent(id)}/revisions`, { method: "POST", body: JSON.stringify(body) });
+
+export const getRemediationPreparation = (id: string, revision: string, signal?: AbortSignal) =>
+  request<import("../types/api").RemediationPreparation>(`/remediations/${encodeURIComponent(id)}/revisions/${encodeURIComponent(revision)}/preparation`, { signal });
+export const listRemediationPreparationTasks = (id: string, revision: string, kind: import("../types/api").RemediationTaskKind, q = "", offset = 0, signal?: AbortSignal) =>
+  request<{ tasks: import("../types/api").RemediationTaskOption[]; next_offset: number | null }>(
+    `/remediations/${encodeURIComponent(id)}/revisions/${encodeURIComponent(revision)}/preparation/tasks?${new URLSearchParams({ kind, q, offset: String(offset) })}`, { signal });
+export const listRemediationArgumentValues = (id: string, revision: string, query: {
+  task_ref: string; path: import("../types/api").ArgumentPath; scope: "suggested" | "rca" | "plan"; search: string; offset: number
+}, signal?: AbortSignal) =>
+  request<{ items: import("../types/api").EvidenceCandidate[]; limited: boolean; next_offset: number | null }>(
+    `/remediations/${encodeURIComponent(id)}/revisions/${encodeURIComponent(revision)}/preparation/argument-values`,
+    { method: "POST", signal, body: JSON.stringify(query) });
+export const inspectRemediationPreparationTask = (id: string, revision: string, taskRef: string, signal?: AbortSignal) =>
+  request<import("../types/api").RemediationTaskContract>(
+    `/remediations/${encodeURIComponent(id)}/revisions/${encodeURIComponent(revision)}/preparation/inspect-task`,
+    { method: "POST", signal, body: JSON.stringify({ task_ref: taskRef }) });
+export const decideRemediationApproval = (id: string, revision: string, body: import("../types/api").RemediationApprovalWrite, revoke = false) =>
+  request<import("../types/api").RemediationDetail>(`/remediations/${encodeURIComponent(id)}/revisions/${encodeURIComponent(revision)}/${revoke ? "revoke-approval" : "approve"}`, { method: "POST", body: JSON.stringify(body) });
+export const listPlanExecutions = (id: string, query = new URLSearchParams(), signal?: AbortSignal) =>
+  request<{ items: import("../types/api").RemediationExecutionSummary[]; next_offset: number | null; server_time: string }>(
+    `/remediations/${encodeURIComponent(id)}/executions?${query}`, { signal });
+export const listRemediationExecutions = (query: URLSearchParams, signal?: AbortSignal) =>
+  request<import("../types/api").RemediationExecutionHistory>(`/remediations/executions?${query}`, { signal });
+export const executeRemediation = (id: string, revision: string, body: import("../types/api").RemediationExecutionWrite) =>
+  request<import("../types/api").RemediationExecutionDetail>(`/remediations/${encodeURIComponent(id)}/revisions/${encodeURIComponent(revision)}/executions`, { method: "POST", body: JSON.stringify(body) });
+export const getRemediationExecution = (id: string, offset = 0, signal?: AbortSignal) =>
+  request<import("../types/api").RemediationExecutionDetail>(`/remediations/executions/${encodeURIComponent(id)}?offset=${offset}&limit=50`, { signal });
+export const stopRemediationExecution = (id: string) =>
+  request<{ status: string }>(`/remediations/executions/${encodeURIComponent(id)}/stop`, { method: "POST" });
 
 export type InvestigationListFilters = {q?: string; status?: string; created_from?: string; created_to?: string};
 export const listInvestigations = (offset = 0, filters: InvestigationListFilters = {}) => {
@@ -455,3 +490,14 @@ export const saveSkillRevision = (id: string, baseRevisionId: string, resources:
   request<import("../types/api").SkillDetail>(`/skills/${encodeURIComponent(id)}/revisions`, { method: "POST", body: JSON.stringify({ base_revision_id: baseRevisionId, resources }) });
 export const deleteSkill = (id: string) =>
   request<{ id: string; deleted_at: string; retained_revisions: boolean }>(`/skills/${encodeURIComponent(id)}`, { method: "DELETE" });
+
+
+export const collectRemediationInputs = (id: string, revision: string, step: string, submission: string, signal?: AbortSignal) =>
+  request<import("../types/api").RemediationInputCollection>(
+    "/remediations/" + encodeURIComponent(id) + "/revisions/" + encodeURIComponent(revision) +
+    "/preparation/steps/" + encodeURIComponent(step) + "/collect",
+    { method: "POST", body: JSON.stringify({ submission_id: submission }), signal });
+export const getRemediationInputCollection = (id: string, revision: string, collection: string, signal?: AbortSignal) =>
+  request<import("../types/api").RemediationInputCollection>(
+    "/remediations/" + encodeURIComponent(id) + "/revisions/" + encodeURIComponent(revision) +
+    "/preparation/collections/" + encodeURIComponent(collection), { signal });

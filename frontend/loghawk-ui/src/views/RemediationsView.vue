@@ -8,7 +8,7 @@ const busy = ref(false), offset = ref(0), nextOffset = ref<number | null>(null);
 const filters = ref({ q: "", status: "" });
 let controller: AbortController | undefined;
 let generation = 0;
-const statuses: Record<string, string> = { QUEUED: "Queued", PLANNING: "Planning", READY_FOR_REVIEW: "Ready for review", NEEDS_INPUT: "Needs input", FAILED: "Failed", INTERRUPTED: "Interrupted" };
+const statuses: Record<string, string> = { QUEUED: "Queued", PLANNING: "Planning", READY_FOR_REVIEW: "Ready for review", NEEDS_INPUT: "Needs input", FAILED: "Failed", INTERRUPTED: "Interrupted", CANCELLED: "Stopped by user" };
 const date = (value: string) => new Date(value).toLocaleString();
 async function load(next = 0) {
   controller?.abort(); controller = new AbortController();
@@ -39,7 +39,7 @@ onBeforeUnmount(() => { ++generation; controller?.abort(); });
     <section class="card" :aria-busy="busy">
       <p v-if="error" class="error" role="alert">{{ error }}</p><p v-if="busy" class="muted" role="status">Loading plans…</p>
       <div v-if="!items.length && !busy && !error" class="empty"><h2>{{ filters.q || filters.status ? "No matching plans" : "No remediation plans yet" }}</h2><p>Select an investigation and a saved RCA result to create a plan.</p><RouterLink class="btn primary" to="/remediations/new">Create Remediation</RouterLink></div>
-      <div v-if="items.length" class="table-wrap"><table><caption class="sr-only">Saved remediation plans</caption><thead><tr><th>Plan</th><th>Status</th><th>Owner</th><th>Revision</th><th>Updated</th></tr></thead><tbody><tr v-for="item in items" :key="item.id"><td><RouterLink :to="`/remediations/${item.id}`">{{ item.title }}</RouterLink><small><RouterLink :to="`/rca/investigations/${item.investigation_id}`">View investigation</RouterLink></small></td><td><span class="pill" :class="{ ready: item.status === 'READY_FOR_REVIEW', attention: ['FAILED', 'INTERRUPTED', 'NEEDS_INPUT'].includes(item.status) }">{{ statuses[item.status] || item.status }}</span></td><td>{{ item.userid }}</td><td>{{ item.revision_number }}</td><td>{{ date(item.updated_at) }}</td></tr></tbody></table></div>
+      <div v-if="items.length" class="table-wrap"><table><caption class="sr-only">Saved remediation plans</caption><thead><tr><th>Plan</th><th>Status</th><th>Owner</th><th>Revision</th><th>Updated</th><th>Action</th></tr></thead><tbody><tr v-for="item in items" :key="item.id"><td><RouterLink :to="`/remediations/${item.id}`">{{ item.title }}</RouterLink><small><RouterLink :to="`/rca/investigations/${item.investigation_id}`">View investigation</RouterLink></small></td><td><span class="pill" :class="{ ready: item.status === 'READY_FOR_REVIEW', attention: ['FAILED', 'INTERRUPTED', 'NEEDS_INPUT', 'CANCELLED'].includes(item.status) }">{{ statuses[item.status] || item.status }}</span></td><td>{{ item.userid }}</td><td>{{ item.revision_number }}</td><td>{{ date(item.updated_at) }}</td><td><RouterLink class="btn" :to="{ path: '/remediations/execute', query: { plan: item.id } }">Prepare / execute</RouterLink></td></tr></tbody></table></div>
       <div class="actions pagination"><button class="btn" :disabled="busy || offset === 0" @click="load(Math.max(0, offset - 50))">Previous</button><span class="muted">Page {{ Math.floor(offset / 50) + 1 }} · {{ items.length }} shown</span><button class="btn" :disabled="busy || nextOffset === null" @click="nextOffset !== null && load(nextOffset)">Next</button></div>
       <p class="muted timezone">Dates are shown in your browser's local timezone.</p>
     </section>

@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import type { RemediationAction, RemediationStep } from "../types/api";
+import type { ArgumentSource, RemediationAction, RemediationStep } from "../types/api";
 
-const props = defineProps<{ step: RemediationStep; references: Record<string, string>; editable: boolean }>();
+const props = defineProps<{ step: RemediationStep; references: Record<string, string>; editable: boolean; sources?: ArgumentSource[] }>();
 defineEmits<{ edit: []; exclude: [] }>();
 const pretty = (value: unknown) => JSON.stringify(value, null, 2);
 const readable = (value: string) => value.replaceAll("_", " ").toLowerCase();
@@ -11,8 +11,10 @@ const taskVersion = (action: RemediationAction) => action.binding?.version;
 const citations = computed(() => props.step.evidence_references.map((reference, index) =>
   props.references[reference] || props.step.evidence_labels?.[index] || "Saved evidence citation"));
 const sides = computed(() => [
-  { label: "Remediation", action: props.step.remediation, kind: "remediation" },
-  { label: "Rollback", action: props.step.rollback, kind: "rollback" },
+  { label: "Remediation", action: props.step.remediation, kind: "remediation",
+    readiness: props.step.remediation.readiness },
+  { label: "Rollback", action: props.step.rollback, kind: "rollback",
+    readiness: props.step.rollback_requested === false ? "NOT_SELECTED" : props.step.rollback?.task_ref ? props.step.rollback.readiness : "NEEDS_INPUT" },
 ]);
 </script>
 
@@ -26,20 +28,31 @@ const sides = computed(() => [
     <p><strong>Target:</strong> {{ step.target_description || "Target needs review" }}</p>
     <p v-if="step.depends_on.length" class="muted">After {{ step.depends_on.join(", ") }}</p>
     <div v-if="citations.length" class="citations"><strong>Evidence</strong><ul><li v-for="(citation, i) in citations" :key="i">{{ citation }}</li></ul></div>
+    <details v-if="sources?.length" class="citations">
+      <summary>Populated inputs · {{ sources.length }}</summary>
+      <ul><li v-for="source in sources" :key="JSON.stringify(source)">
+        <strong>{{ source.kind }} {{ source.check_index === null ? '' : source.check_index + 1 }} · {{ source.path.join('.') }}</strong>
+        — {{ source.label }} · {{ source.scope === 'rca' ? 'RCA result' : 'Plan revision ' + source.revision }}
+        · {{ source.source_path.join('.') }} · {{ source.observed_at || 'Observation time unavailable' }}
+        <small v-if="source.run_id"> · Run {{ source.run_id }}</small>
+      </li></ul>
+    </details>
     <div class="action-pair">
       <section v-for="side in sides" :key="side.kind" class="action-panel" :class="side.kind">
         <h4>{{ side.label }}</h4>
+        <span v-if="side.readiness" class="pill readiness">{{ readable(side.readiness) }}</span>
         <template v-if="side.action">
           <p class="task-name">{{ taskName(side.action) }} <span v-if="taskVersion(side.action)" class="pill">Version {{ taskVersion(side.action) }}</span></p>
-          <span v-if="side.action.readiness" class="pill readiness">{{ readable(side.action.readiness) }}</span>
           <p v-if="side.action.missing_task_description">{{ side.action.missing_task_description }}</p>
           <RouterLink v-if="!side.action.task_ref" :to="`/tasks/new?kind=${side.kind}`" target="_blank" rel="noopener">Create {{ side.kind }} task ↗</RouterLink>
           <details><summary>Proposed arguments</summary><pre>{{ pretty(side.action.arguments) }}</pre></details>
+          <ul v-if="Object.keys(side.action.input_bindings || {}).length" class="muted"><li v-for="(input, key) in side.action.input_bindings" :key="key"><strong>{{ key }}</strong>: {{ input.source === 'remediation_completed_at' ? 'Filled after this step completes' : 'From captured before-state: ' + input.path.join(' → ') }}</li></ul>
           <div v-if="side.action.unresolved_inputs.length" class="needs-input"><strong>Inputs needed</strong><ul><li v-for="input in side.action.unresolved_inputs" :key="input">{{ input }}</li></ul></div>
           <ul v-if="side.action.blockers?.length" class="needs-input"><li v-for="blocker in side.action.blockers" :key="blocker">{{ blocker }}</li></ul>
           <details v-if="side.action.binding"><summary>Saved task version and policy</summary><pre>{{ pretty(side.action.binding) }}</pre></details>
         </template>
-        <p v-else class="needs-input">{{ step.rollback_unavailable_reason || "No automatic rollback available." }}</p>
+        <p v-else-if="step.rollback_requested === false" class="muted">Rollback not selected.</p>
+        <p v-else class="needs-input">{{ step.rollback_unavailable_reason || "Rollback not supplied. Add a rollback action or explain why unavailable." }}</p>
       </section>
     </div>
     <div class="checks">
@@ -47,7 +60,8 @@ const sides = computed(() => [
       <section v-if="step.preconditions.length"><h4>Before execution</h4><ul><li v-for="condition in step.preconditions" :key="condition">{{ condition }}</li></ul></section>
     </div>
     <section><h4>Recovery verification</h4>
-      <p v-if="!step.verification.length" class="needs-input">Verification needs to be defined before execution.</p>
+      <p v-if="step.verification_requested === false" class="muted">Verification not requested. Task completion will not establish recovery.</p>
+      <p v-else-if="!step.verification.length" class="needs-input">Select verification checks or explicitly choose None in Prepare.</p>
       <div v-for="(check, index) in step.verification" :key="index" class="verification">
         <p>{{ check.description }}</p>
         <p v-if="check.collector" class="muted">Collector: {{ taskName(check.collector) }}</p>

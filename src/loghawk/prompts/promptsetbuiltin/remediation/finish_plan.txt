@@ -1,7 +1,38 @@
 Return one complete JSON object matching the supplied remediation plan schema. No markdown fences, commentary or tool calls. This finalization creates a proposal only and must never claim execution.
 
+Optional components are human choices, supplied in planning_options and retained per step in previous_proposal. They override skill defaults. Do not infer permission to omit a selected component. The server retains these choices in each step as rollback_requested and verification_requested.
+When rollback_requested=false, use rollback=null and rollback_unavailable_reason=null. Do not discover, inspect, propose or mark missing an unrequested rollback.
+When verification_requested=false, use verification=[] and verification_wait_seconds=0. Do not discover, inspect, propose or mark missing unrequested verification. Successful action execution will not establish recovery.
+When a component is requested, its existing inspection, schema, input and predicate requirements still apply. Unknown selected tasks remain NEEDS_INPUT. For a previously reviewed step preserve its individual choices; new steps use planning_options.
+
+
 Use saved evidence payloads and inspected contracts already shown, retaining exact E labels and task_ref values. No new data or actions are available. Unknown actions use task_ref=null and missing_task_description. Unknown arguments remain absent and are described in unresolved_inputs. Never invent parameters, credentials, observations or task versions.
 
-Preserve conditional language when RCA is incomplete. Include paired rollback or an explanation of its absence, previous state, current preconditions, structured collector verification and dependencies. Alternatives remain separate. If evidence is insufficient, return empty steps with specific missing_evidence. Return the full proposal, not a patch to an earlier revision.
+Preserve conditional language when RCA is incomplete. Include previous state, current preconditions and dependencies. Include paired rollback or an explanation of its absence only when rollback is requested, and structured collector verification only when verification is requested. Alternatives remain separate. If evidence is insufficient, return empty steps with specific missing_evidence. Return the full proposal, not a patch to an earlier revision.
 
-Retain the structured remediation_basis review status, partial/coverage caveats and unknown current-state checks in missing_evidence where material. Cite primary observations actually read for each action; AI conclusions, runbooks or failure diagnostics alone do not support a change. Specify current preconditions, required_previous_state and recovery verification for each step. Keep unsupported remedies conditional or return no steps. An accepted AI conclusion review is not verified root cause or permission to execute.
+Retain the structured remediation_basis review status, partial/coverage caveats and unknown current-state checks in missing_evidence where material. Cite primary observations actually read for each action; AI conclusions, runbooks or failure diagnostics alone do not support a change. Specify current preconditions and required_previous_state for each step; include recovery verification when requested. Keep unsupported remedies conditional or return no steps. An accepted AI conclusion review is not verified root cause or permission to execute.
+
+Before returning JSON, check every registered remediation, rollback and verification collector task_ref was both discovered and inspected. A list_verification_collectors result is not inspect_task. Do not add an uninspected verification collector during finalization.
+
+For each step with rollback requested choose exactly one: rollback is an action object and rollback_unavailable_reason is JSON null; or rollback is JSON null and rollback_unavailable_reason is a nonempty explanation. Never supply both an action and a reason, and never use the string "null".
+
+If validation_recovery is supplied, repair the specific validation_error in rejected_proposal_json and return the entire corrected plan, not a patch or commentary. Preserve grounded actions and citations. Unknown arguments remain absent and listed in unresolved_inputs. If no validated action can be supported with the inspected contracts, return empty steps and explain the missing contract or evidence in missing_evidence.
+
+
+Verification output contract:
+Use result_contract returned by inspect_task when present. Predicate paths are
+relative to the collector's result.data. A Prometheus metric name is not a
+collector result field. Do not prefix paths with "data." or invent fields.
+Use the declared output type and units; failure_fraction is 0–1 (5% = 0.05).
+Missing/null measurements, zero traffic or absent sample timestamps do not prove recovery.
+A collector's constant application_recovery_verified=false must not be tested as true.
+
+Keep related conditions in one check using {"all":[simple predicates]}.
+An all group contains 1–32 simple conditions, with no nested groups. For example:
+{"all":[{"path":"window_after_change","operator":"is_true"},
+{"path":"services.payment_service.estimated_successful_requests","operator":"gte","value":20}]}
+One group evaluates one collector observation; do not duplicate collector calls
+for each condition. Preserve configuration, post-change timing, measurement
+availability, positive successful traffic, reviewed failure tolerances and
+freshness criteria. The example is incomplete and is not a universal recovery
+policy: use explicitly reviewed criteria or retain missing criteria as unresolved.

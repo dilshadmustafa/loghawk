@@ -69,7 +69,7 @@ The long-term goal is to move LogHawk through:
 > -   **AI-assisted RCA:** generate incident summaries, probable root causes, supporting evidence, uncertainty and recommended actions from retrieved context.
 > -   **Amazon Bedrock integration:** use managed GenAI for enterprise RAG, RCA, agent reasoning and tool selection.
 > -   **Agentic AIOps:** allow an AI agent to investigate incidents and recommend actions through controlled tools.
-> -   **Durable remediation:** use Temporal for stateful workflows, retries, timeouts, approval waits, verification, rollback and escalation.
+> -   **Controlled remediation:** prepare and approve exact plan revisions, then let the owner execute registered tasks through the API coordinator and shared `lhrunner`, with saved receipts, verification and explicit rollback.
 > -   **Big-data processing:** use PySpark for large-scale ingestion, normalization, aggregation and feature engineering.
 > -   **Workflow automation:** use n8n for scheduled ingestion, knowledge refreshes, notifications and lightweight integrations.
 > -   **Durable data pipeline:** use RustFS S3-compatible object storage as a local/cloud-neutral data boundary between ingestion, feature engineering, anomaly detection and downstream AI processing.
@@ -107,11 +107,11 @@ The machine-learning and data-processing stages should remain independently exec
 This separation allows LogHawk to run:
 
 -   individual processing stages during development;
--   the complete pipeline through Temporal;
+-   the train/detect pipeline through Temporal;
 -   local inference through Ollama;
 -   cloud inference through Amazon Bedrock;
 -   lightweight external automation through n8n;
--   deterministic remediation through Temporal workflows.
+-   deterministic remediation through the API coordinator and shared `lhrunner`, without a Stage E Temporal worker.
 
 ---
 
@@ -147,7 +147,7 @@ The core LogHawk pipeline is divided into stages.
                                Remediation
 ```
 
-The current implementation covers Identity Mapping and Stages A–C, with Stage D diagnosis and Stage E remediation still evolving.
+The current implementation includes Identity Mapping and Stages A–C in the Temporal train/detect pipeline, Stage D evidence-driven RCA, and Stage E remediation planning, revision approval and direct task execution. Stage E runs through the API coordinator and shared `lhrunner`; it does not require a Temporal worker.
 
 ---
 
@@ -465,6 +465,8 @@ The current Temporal workflow uses the folder-based Train/Detect processing mode
               +-------------------------+
 ```
 
+The diagram above shows the logical handoff between stages. The Temporal train/detect workflow ends after Stage C. RCA and approved remediation run separately through the API; the diagram does not mean one Temporal workflow executes Stages D and E.
+
 ## Current Temporal Activity Model
 
 The `LogHawkTrainDetectPipeline` workflow uses `LH_TRAIN_PHASE` and `LH_DETECT_PHASE` to select work. When both are enabled, it completes Train before Detect. Train runs identity mapping and Stage A over `train/`, then fits and saves a detector bundle per selected algorithm and source group. Detect runs identity mapping and Stage A over `raw/`, loads each group's model set, scores the feature windows, then runs Stage C. Detect-only requires trained artifacts for every group and selected algorithm.
@@ -502,7 +504,7 @@ LogHawk deliberately separates the responsibilities of **Temporal** and **n8n**.
 
 ## Temporal
 
-Temporal is used for the core, durable AIOps execution pipeline.
+Temporal is used for the train/detect pipeline: identity mapping, feature engineering, anomaly detection and deterministic incident correlation. The API coordinates Stage D RCA and Stage E remediation separately.
 
 It is appropriate for:
 
@@ -511,29 +513,26 @@ It is appropriate for:
 -   retries;
 -   timeouts;
 -   failure recovery;
--   human approval/wait states;
--   verification;
--   compensation/rollback;
--   escalation;
--   auditability;
--   remediation workflows.
+-   auditability of pipeline activities.
 
 The Stage A → Stage B pipeline therefore belongs primarily to Temporal.
 
 ```text
-Temporal
+Temporal train/detect workflow
+   |
+   +--> Identity Mapping
    |
    +--> Stage A
    |
    +--> Stage B
    |
    +--> Stage C
+
+API
    |
-   +--> Stage D
+   +--> Stage D: RCA
    |
-   +--> Remediation
-   |
-   +--> Verification
+   +--> Stage E: approved direct remediation through lhrunner
 ```
 
 ## n8n
@@ -787,18 +786,19 @@ Data Sources
                  v
        +--------------------+
        | Stage E            |
-       | Temporal           |
-       | Remediation        |
+       | API coordinator    |
+       | lhrunner tasks     |
        +---------+----------+
                  |
                  v
              Verification
               /         \
-         Success        Failure
+         Passed       Failed / unknown
             |              |
-         Resolve        Rollback
+         Complete        Pause
                            |
-                        Escalate
+                  Explicit verification
+                  retry or reviewed rollback
 ```
 
 ---
@@ -811,7 +811,8 @@ Data Sources
 -   **PySpark** — large-scale ingestion, parsing, normalization, aggregation and feature engineering.
 -   **scikit-learn Isolation Forest** — initial machine-learning anomaly detection.
 -   **Statistical/EWMA detectors** — explainable baseline and time-series anomaly detection.
--   **Temporal** — durable orchestration of the core AIOps workflow and remediation.
+-   **Temporal** — durable orchestration of the train/detect pipeline through Stage C.
+-   **API remediation coordinator and lhrunner** — owner-confirmed execution of approved Stage E revisions, task receipts, deterministic verification and explicit rollback; no Stage E Temporal worker.
 -   **n8n** — scheduling, ingestion triggers, knowledge refreshes, notifications and lightweight integrations.
 -   **LiteLLM** — unified LLM gateway/router for local and cloud inference.
 -   **Ollama + Gemma 2 (`gemma2:latest`)** — local/private LLM inference for development, offline use and privacy-sensitive workloads.
@@ -1074,8 +1075,8 @@ Logs/Metrics/Traces       NIST/CVE/ATT&CK          Runbooks/History
                     Policy Gate
                          |
                          v
-                      Temporal
-                 Durable Remediation
+                 API coordinator
+                 lhrunner task execution
                          |
                   +------+------+
                   |      |      |
@@ -1240,58 +1241,69 @@ The AI should not directly execute high-impact infrastructure actions without th
 
 ---
 
-# Autonomous Remediation Flow
+# Stage E — Controlled Remediation
+
+AI proposes a plan from a frozen RCA basis. The owner prepares concrete inputs and
+an explicit execution mode. An Administrator or Power User approves that exact
+saved revision and hash; only its owner can submit execution.
 
 ```text
-Incident
+Saved RCA basis
    |
    v
-AI recommends action
+AI remediation plan and inspected task contracts
    |
    v
-Policy / Risk Evaluation
+Owner prepares inputs and Dry run or Execute mode
    |
-   +--> Auto-approved --------+
-   |                          |
-   +--> Human approval ------>+
-                              v
-                       Temporal Workflow
-                              |
-                    +---------+---------+
-                    |         |         |
-                 Pre-check  Action    Audit
-                              |
-                    Restart / Scale /
-                    Rollback / Config
-                              |
-                              v
-                         Verification
-                         /           \
-                    Success          Failure
-                       |                |
-                    Resolve          Rollback
-                                         |
-                                      Escalate
+   v
+Save prepared revision
+   |
+   v
+Administrator / Power User approves exact revision
+   |
+   v
+Owner confirms one step or all steps
+   |
+   v
+API background coordinator
+   |
+   v
+Validate current task approval, enablement, policy,
+pinned version, argument schema and artifact hashes
+   |
+   v
+Shared lhrunner executes registered task
+   |
+   +--> Dry run: save preview outcome; no recovery claim
+   |
+   +--> Execute: save change receipt, then run reviewed verification
+                          |
+                    +-----+-----+
+                    |           |
+                  Passed    Failed / unknown
+                    |           |
+                 Complete      Pause
+                                |
+                  Explicit verification retry or
+                  reviewed rollback when permitted
 ```
 
-Example controlled tools can include:
+Both built-in and custom tasks use the existing shared runner. Collectors used
+for verification follow that same execution path. Plan approval does not bypass
+task-version approval, enabled status, execution policy or current contract checks.
 
-```text
-get_pod_status
-get_pod_logs
-restart_pod
-scale_deployment
-rollback_deployment
-get_service_health
-get_cloud_metrics
-inspect_cloud_resource
-```
+There is **no Temporal worker, task queue or Temporal workflow for Stage E**.
+The API background coordinator records execution claims, task Run IDs, receipts
+and outcomes in the application database. It does not provide Temporal-style
+automatic resumption after a process interruption. Uncertain mutation outcomes
+are retained as UNKNOWN and are not automatically replayed.
 
-AI recommends and explains.
-
-Temporal executes deterministic workflows.
-
-Verification determines whether the operation succeeded.
+Verification evaluates the saved, reviewed predicates against collector results.
+A failed check pauses execution; rollback is an explicit owner action. Automatic
+compensation and escalation are not implemented. The available actions are the
+registered remediation, rollback and collector tasks discovered and inspected
+during planning; a conceptual tool name does not create an executable task.
 
 ---
 
@@ -1334,12 +1346,15 @@ RCA
 
 Stage E
 
-RCA
+Frozen RCA basis and inspected task contracts
    +
-policy
+Prepared revision, explicit mode and revision approval
    |
    v
-remediation
+Owner-confirmed API execution through lhrunner
+   |
+   v
+Task receipts, verification results and execution history
 ```
 
 This allows every stage to be:
@@ -1373,6 +1388,8 @@ This allows every stage to be:
 | Auditability of workflow state | Good | Strong |
 | Core LogHawk AIOps pipeline | Supporting role | Primary orchestration layer |
 
+This capability comparison describes the orchestration tools in general. LogHawk's current Stage E uses its API coordinator and shared `lhrunner`, rather than a Temporal worker.
+
 ### Architectural Rule
 
 ```text
@@ -1384,16 +1401,22 @@ n8n
  +--> Schedule
  +--> Refresh
 
-Temporal
+Temporal train/detect pipeline
  |
- +--> Orchestrate
- +--> Retry
- +--> Wait
- +--> Approve
- +--> Execute
- +--> Verify
- +--> Rollback
- +--> Escalate
+ +--> Identity Mapping
+ +--> Stage A
+ +--> Stage B
+ +--> Stage C
+ +--> Activity retries and timeouts
+
+API Stage E coordinator and lhrunner
+ |
+ +--> Validate exact prepared revision and approval
+ +--> Execute owner-confirmed registered tasks
+ +--> Save task receipts and audit records
+ +--> Evaluate reviewed verification predicates
+ +--> Pause on failed or uncertain outcomes
+ +--> Run explicitly requested verification retry or rollback
 ```
 
 ---
@@ -1410,7 +1433,8 @@ Temporal
 | LanceDB | RAG retrieval: embeddings, searchable text, metadata and hybrid vector/keyword search |
 | Statistical/EWMA detectors | Explainable baseline detection |
 | scikit-learn Isolation Forest | Initial ML anomaly detection on aggregated features |
-| Temporal | Durable core workflow orchestration and remediation |
+| Temporal | Durable train/detect pipeline orchestration through Stage C |
+| API coordinator and lhrunner | Approved direct Stage E task execution, receipts, verification and explicit rollback |
 | LiteLLM | Unified LLM gateway/router for local and cloud models |
 | Ollama | Local/private LLM inference; select the model with `LH_LLM_MODEL` |
 | Amazon Bedrock | Managed enterprise GenAI, RAG, RCA and agent reasoning |
@@ -1598,7 +1622,7 @@ Detect: raw/  -> identitymapping/raw/   -> features/raw/   -> anomalies/raw/ -> 
 -   [x]  Run multi-turn evidence-driven RCA using eligible collectors and RAG searches
 -   [x]  Save validated assessments with observations, hypotheses, contradictions, missing evidence, conclusions and next steps
 -   [x]  Persist RCA progress, timelines, evidence references, explanation attempts and retry history
--   [ ]  Generate remediation recommendations
+-   [x]  Generate remediation plans from a selected saved RCA basis
 
 ## Phase 6 — Local and Cloud LLM Gateway
 
@@ -1623,17 +1647,23 @@ Detect: raw/  -> identitymapping/raw/   -> features/raw/   -> anomalies/raw/ -> 
 -   [x]  Apply task-version approval, enablement, execution-policy and confirmation controls
 -   [x]  Save RCA activity and evidence in request history
 
-## Phase 8 — Temporal Autonomous Operations
+## Phase 8 — Controlled Direct Remediation
 
--   [ ]  Define remediation workflows
--   [ ]  Implement pre-checks and actions
--   [ ]  Implement retries/timeouts
--   [ ]  Implement human approval states
--   [ ]  Implement verification
--   [ ]  Implement rollback/compensation
--   [ ]  Implement escalation
--   [ ]  Persist remediation history
--   [ ]  Add remediation audit trail
+-   [x]  Generate and validate plans using inspected remediation, rollback and verification task contracts
+-   [x]  Prepare exact inputs and explicit Dry run or Execute revisions
+-   [x]  Approve exact revisions through Administrator / Power User decisions
+-   [x]  Execute owner-confirmed tasks directly through the API coordinator and shared lhrunner
+-   [x]  Apply current task-policy, approval, enablement, schema and artifact checks
+-   [x]  Apply task timeouts and retain uncertain outcomes without automatic mutation replay
+-   [x]  Evaluate reviewed verification predicates and support explicit collector-only verification retries
+-   [x]  Support explicit reviewed rollback using captured change receipts
+-   [x]  Persist remediation execution history, task Run IDs and audit receipts
+-   [x]  Provide live execution progress and cooperative Stop controls
+-   [ ]  Add automatic compensation and escalation
+
+Saved database claims and receipts do not imply automatic background-worker
+resumption. Stage E has no Temporal worker; inspect interrupted or UNKNOWN outcomes
+before further execution.
 
 ## Phase 9 — n8n Integrations
 
@@ -1713,11 +1743,12 @@ Detect: raw/  -> identitymapping/raw/   -> features/raw/   -> anomalies/raw/ -> 
                   Policy Gate
                         |
                         v
-                  +-----------+
-                  | Temporal  |
-                  +-----+-----+
-                        |
-                 Remediation
+                  +-----------------+
+                  | API coordinator |
+                  | lhrunner        |
+                  +--------+--------+
+                           |
+                  Approved remediation
                         |
               +---------+---------+
               |         |         |
@@ -1730,11 +1761,11 @@ Detect: raw/  -> identitymapping/raw/   -> features/raw/   -> anomalies/raw/ -> 
                         |
                   +-----+-----+
                   |           |
-                Success      Failure
+                Passed    Failed / unknown
                   |           |
-               Resolve     Rollback
+               Complete      Pause
                               |
-                           Escalate
+                   Explicit retry or rollback
 ```
 
 The intended end state is an enterprise-oriented **GenAI AIOps platform** that moves from passive log analysis to evidence-based incident diagnosis and controlled autonomous remediation.
@@ -1750,9 +1781,13 @@ The architecture deliberately separates:
           Policy / Approval
                   |
                   v
-              Temporal
+          API coordinator
                   |
-       Execute + Verify + Rollback
+           Shared lhrunner
+                  |
+       Execute + Verify + Save receipts
+                  |
+       Explicit retry or reviewed rollback
 ```
 
 This allows AI capabilities to evolve independently from deterministic operational workflows.
@@ -1765,7 +1800,7 @@ This allows AI capabilities to evolve independently from deterministic operation
 
 PySpark and scikit-learn perform data processing and machine learning.
 
-Temporal orchestrates the execution.
+Temporal orchestrates the train/detect processing pipeline through Stage C.
 
 ```text
 PySpark / ML
@@ -1803,7 +1838,7 @@ AI produces:
 -   recommendations;
 -   tool selections.
 
-Temporal and deterministic tools perform controlled execution.
+Temporal coordinates the train/detect pipeline. For Stage E, the API coordinator executes owner-confirmed, approved task revisions through the shared lhrunner and records verification and explicit rollback outcomes.
 
 ## 4\. Provider independence
 
@@ -2840,9 +2875,10 @@ Investigation prompts live in `src/loghawk/prompts/promptsetbuiltin/investigatio
 
 ### AI Remediation: create and review plans
 
-Open **AI Remediation → Create Remediation** in the Web UI. This phase generates
-and validates plans for review. It has no execution controls and does not run
-remediation tasks, rollback tasks or verification collectors.
+Open **AI Remediation → Create Remediation** in the Web UI. Planning generates
+and validates proposals without executing remediation, rollback or verification
+tasks. Execution is a separate flow under **Execute Remediation Plan**, after
+input preparation and approval of an exact saved revision.
 
 1. Search for an investigation, then select its saved RCA request.
 2. Choose the saved investigation assessment or a completed explanation attempt.
@@ -2966,7 +3002,30 @@ LH_LLM_REMEDIATION_MAX_EVIDENCE_READS=4
 LH_LLM_REMEDIATION_MAX_RAG_SEARCHES=2
 LH_LLM_REMEDIATION_MAX_RESULT_CHARS=6000
 LH_LLM_REMEDIATION_MAX_PLAN_STEPS=10
+LH_LLM_REMEDIATION_MAX_PLAN_CHARS=200000
+LH_LLM_REMEDIATION_MAX_REJECTED_PLAN_CHARS=200000
+LH_LLM_REMEDIATION_MAX_VALIDATION_REPAIRS=2
 ```
+
+| Setting | Meaning |
+| --- | --- |
+| `LH_LLM_REMEDIATION_MAX_PLAN_CHARS` | Positive character ceiling for the complete serialized plan JSON, including keys, arguments, rollback and verification. Applies to AI proposals and reviewed edits. |
+| `LH_LLM_REMEDIATION_MAX_REJECTED_PLAN_CHARS` | Positive character ceiling for each rejected proposal captured after the revision's configured redaction step. Audit details record its original character count and any truncation. |
+| `LH_LLM_REMEDIATION_MAX_VALIDATION_REPAIRS` | Nonnegative maximum additional proposal repairs after the initial validation rejection. `2` permits at most three rejected submissions in total; `0` stops after the first rejection. Repeating the same proposal and error stops earlier. |
+
+Character ceilings are separate from tokens. Increasing them does not increase
+`LH_LLM_REMEDIATION_MAX_TOKENS` or `LH_LLM_REMEDIATION_CONTEXT_LENGTH`, and does
+not guarantee that a rejected proposal fits the next model input. Recovery keeps
+the rejected proposal and error within the existing context calculation.
+If capture is truncated, recovery stops with an explicit message.
+
+Contract inspection during recovery reads metadata only and uses the remaining
+discovery, model-turn and time budgets. The repair count does not add model
+turns or time. Every repaired proposal is validated again.
+
+Restart the API server after changing these settings. New revisions snapshot
+their configured values. Older revisions missing the new fields use the
+server's loaded values for those fields; existing saved limits remain in use.
 
 A nonempty model list supplies the dropdown and its **first entry is the default**.
 If the list is empty, the single `LH_LLM_REMEDIATION_MODEL` is used.
@@ -2996,8 +3055,202 @@ Prompts live in `src/loghawk/prompts/promptsetbuiltin/remediation/`. Each revisi
 prompt text/hashes, source snapshot and task catalog. New revisions use current
 planner settings; completed revisions retain their original values. Restart the
 API server after configuration or prompt changes. The normal database startup
-migration creates the remediation tables; no Temporal worker is used for this
-planning phase.
+migration creates the remediation tables. Neither this planning phase nor the
+approved direct execution flow below requires a Temporal worker.
+
+### AI Remediation: prepare, approve and execute
+
+Open **AI Remediation → Execute Remediation Plan**, or choose **Prepare / execute**
+from a saved plan. This is Stage E's direct execution flow: the API coordinator
+uses the existing shared `lhrunner`; **no Temporal worker is required**.
+
+1. Select the plan and exact revision. Review its frozen RCA basis, proposed
+   targets, current preconditions, paired rollback and verification conditions.
+2. Choose **Dry run — preview only** or **Execute — apply changes**. Dry run is
+   offered only when the reviewed task contracts support it; Apply is never
+   silently selected as a fallback.
+3. Enter the schema-labelled inputs. Change inputs must be concrete. Eligible
+   rollback and verification fields can use the same step's captured before-state;
+   verification can also use its successful Execute completion time.
+4. Click **Save Prepared Revision**. This saves reviewed inputs and mode as a new
+   revision without a model or task call. Review any remaining blockers.
+5. An Administrator or Power User clicks **Approve Plan**, immediately left of
+   **Execute All Steps**. Approval identifies the exact saved revision and hash.
+   A later input or mode change requires another prepared revision and approval.
+6. The owner confirms the current target/preconditions, then clicks **Execute**
+   for one dependency-ready step or **Execute All Steps** for the reviewed order.
+   A human precondition acknowledgement is recorded; it is not an automatic
+   current-state measurement.
+
+| Permission | Administrator | Power User | User |
+| --- | --- | --- | --- |
+| Prepare or revise own plan | Yes | Yes | Yes |
+| Read another owner's plan and execution history | Yes | Yes | No |
+| Approve or revoke an accessible prepared revision | Yes | Yes | No |
+| Execute own approved plan; Stop own execution | Yes | Yes | Yes |
+| Execute another owner's plan | No | No | No |
+
+Approval can be given by the owner when the owner has an approving role; there is
+no mandatory different-person rule. Revision approval does not override current
+task-version approval, enabled status, execution policy, pinned artifact/schema
+hashes or argument validation. Missing task contracts require planning refinement.
+
+**Verification, Stop and rollback.** The full blue-bordered workspace shows saved
+task activity, step/total elapsed time, estimated task timeout, last status check
+and Task Run IDs. Stop is cooperative: the current task may finish and its result
+is retained. A successful change followed by failed verification can use **Retry
+Verification**; this runs collectors without repeating the mutation. **Rollback**
+requires explicit confirmation and uses the reviewed task and captured receipt.
+The Kind-demo rollback intentionally restores the simulated fault and cannot
+extend its original deadline.
+
+Only one execution can be active for a plan. Unknown mutation outcomes are not
+automatically replayed; an **UNKNOWN** execution blocks further execution of that
+plan across revisions. Inspecting the target does not itself clear that block.
+Successful saved mutation receipts are reused where allowed. Automatic rollback,
+automatic process-interruption resumption and escalation are not implemented.
+
+**Execution History.** Open **AI Remediation → Remediation Execution History**.
+Search plan titles, owners, Execution IDs or Task Run IDs; filter by mode,
+operation, status and creation time. Date controls use the browser's timezone and
+send UTC bounds: Created from includes its instant; Created before excludes it.
+**View details** shows the exact revision, recorded approval ID, plan hash, pinned
+task contracts, saved arguments/results, verification outcomes and Run IDs.
+History is read-only; operational actions remain in the execution workspace.
+
+| Saved state | Read it as |
+| --- | --- |
+| Queued / Running | Accepted or active; inspect action status and timestamps to see whether a task started. |
+| Preview completed | Preview tasks completed; no changes applied and no recovery claim. |
+| Completed | The selected steps and their reviewed verification completed; this is not continuous health monitoring. |
+| Paused | Inspect the failed/rejected task or verification result before selecting the next permitted action. |
+| Rolled back | The reviewed rollback task completed; application health still needs separate observation. |
+| Unknown | A mutation may have started without a confirmed outcome; automatic replay is blocked. |
+| Stopped / Interrupted | Work was stopped or the worker was interrupted; inspect saved outcomes before further action. |
+
+**Shared runner and identifiers**
+
+| Identifier | Identifies |
+| --- | --- |
+| RCA Request ID | One RCA question/request and its saved history. |
+| Model invocation ID | One LLM call, not a collector execution. |
+| Collector Call ID | The RCA audit event for a collector call. |
+| Task Run ID | One task attempt, whether a collector, remediation or rollback task. |
+| Remediation Execution ID | One owner submission grouping selected steps and their task attempts; a verification retry or rollback is a separate execution. |
+| Revision / approval IDs and plan hash | The exact reviewed plan and approval used for that execution. |
+| E label | A request-scoped evidence alias, not an execution or task ID. |
+
+Both built-in and custom tasks converge on `lhrunner.run_artifact()`, which performs subprocess execution for supported Python, Bash, PowerShell and Windows CMD artifacts. The task kind describes its purpose; built-in or custom identifies the registration and wrapper path. A collector is a task kind, so built-in and custom collectors already use these paths and already have Run IDs.
+
+```text
+Built-in task
+  -> builtin_task_registry.run_task()
+  -> lhrunner.run_builtin_task()
+  -> lhrunner.run_artifact()
+  -> subprocess
+
+Custom task
+  -> task_runner.run_version()
+  -> lhrunner.run_artifact()
+  -> subprocess
+```
+
+#### What the wrappers and coordinator do
+
+| Layer | Responsibility |
+| --- | --- |
+| Built-in task wrapper | Checks registration, installed version/schema, enabled status, task approval and execution policy; creates and updates the built-in task-run audit record. |
+| Custom task wrapper | Validates arguments and starts/finishes the custom task-run audit record. Applicable permission and pinned-version checks are performed by the caller and remediation coordinator. |
+| Shared lhrunner | Selects the supported interpreter, supplies arguments, applies the timeout and captures exit code, stdout and stderr. It does not decide whether a remediation plan should execute. |
+| Remediation coordinator | Validates the approved plan revision and current task contracts, sequences dependency-ready steps, manages change receipts, evaluates verification and records plan-level execution activity. |
+
+The coordinator delegates to the existing wrappers. It adds coordination around the shared executor; it does not create another subprocess executor. Run ID is audit metadata handled by the wrapper/coordinator layers. `run_artifact()` receives the artifact, arguments and timeout; it does not require a Run ID to launch the process.
+
+#### When the caller learns the Run ID
+
+Previously, and still for RCA Chat when no `run_id` is supplied, the wrapper generates a Run ID and saves its task-run record before invoking lhrunner. The caller receives that ID only when the wrapper returns its result. The earlier audit record already existed: an interruption before return could leave the caller without the ID needed to link its own activity to that underlying record.
+
+```text
+Existing RCA Chat flow
+  Caller invokes wrapper
+  -> wrapper creates and saves T1
+  -> wrapper invokes lhrunner
+  -> task result and audit update
+  -> wrapper returns T1 to caller
+
+Remediation flow with a reserved ID
+  Coordinator reserves and saves T1 in execution activity
+  -> coordinator calls wrapper with run_id=T1
+  -> wrapper uses T1 for its task-run record
+  -> wrapper invokes the same lhrunner
+  -> returned result contains the same T1
+```
+
+The optional argument moves ID visibility earlier for the coordinator. It does not move the old wrapper's ID generation from after execution to before execution: generation and saving were already before task invocation. Other callers can omit `run_id` and keep the existing automatic-generation behaviour.
+
+Illustrative call patterns follow. The ellipses stand for existing arguments and coordinator steps; these are not commands to copy and execute.
+
+```text
+# RCA Chat: wrapper creates its ID
+result = registry.run_task(...)
+run_id = result["run_id"]
+
+# Remediation: ID is saved before entering the wrapper
+reserved_id = ...  # saved in execution activity first
+result = registry.run_task(..., run_id=reserved_id)
+# result["run_id"] is reserved_id if the call returns
+```
+
+The custom remediation path similarly passes `run_id=reserved_id` into task_runner.run_version(). The identifier is generated by server code, not invented by the LLM. A returned Task Run ID is unchanged by this option.
+
+#### Two audit records still represent one task attempt
+
+| Record | What it records |
+| --- | --- |
+| Remediation execution action | Which execution and step requested the action, its reserved Run ID, pinned task contract, arguments, verification condition where applicable and saved outcome. |
+| Underlying task-run record | The task attempt and task-level audit outcome. Built-in tasks use builtin_task_runs; custom tasks use task_runs. |
+
+The action's `run_id` links to the underlying task-run record. The current implementation also uses that reserved value as the execution action row's id. The two rows live in different audit tables and refer to the same task attempt; recording both does not execute the task twice or create a second Task Run ID. The grouping Remediation Execution ID is a separate value.
+
+#### What a reserved ID can and cannot prove
+
+| Interruption point | What can be established |
+| --- | --- |
+| After reservation, before the wrapper starts | The coordinator recorded an intended attempt. The underlying task-run record might not exist. |
+| After the wrapper creates a run record | The wrapper entered the attempt. This does not establish that a subprocess launched. |
+| After subprocess launch, before a result is saved | The task may have changed the target, but its outcome can be uncertain. Do not replay it simply to obtain a result. |
+| After a completion result is saved | Inspect the task outcome and reviewed verification results. A successful task exit does not by itself establish application recovery. |
+
+RUNNING is recorded before subprocess execution, both in coordinator activity and at the wrapper audit boundary. It is not independent confirmation that the operating-system process started. A claim, saved ID, start timestamp or missing result must be interpreted with the task record and target evidence. Unknown mutation outcomes remain blocked rather than being automatically rerun.
+
+#### RCA and remediation collector IDs
+
+RCA Chat continues to invoke built-in and custom collector wrappers without supplying `run_id`. The wrapper generates it and returns it in the result. RCA then links its collector Call ID to that returned Task Run ID. The Call ID identifies the RCA audit event; it is not the Task Run ID.
+
+Remediation passes a reserved Run ID for change tasks, rollback tasks and verification collectors. Its verification collectors produce execution-action and task-run records; they do not automatically create another RCA Request ID or RCA collector Call ID. A later verification retry has a new Execution ID and new collector Run IDs, while using the original successful change receipt.
+
+```text
+RCA Request R1
+  -> Collector Call C1 -> collector Task Run T1
+
+Remediation Execution X1
+  -> change Task Run T2
+  -> verification collector Task Run T3
+
+Verification retry Execution X2
+  -> new verification collector Task Run T4
+  -> uses the successful receipt from T2; does not repeat T2
+
+Explicit rollback Execution X3
+  -> rollback Task Run T5
+```
+
+These labels illustrate the relationships, not actual IDs to submit. Copy the real values from RCA History and Remediation Execution History. General task kinds share the runner boundary, but the remediation coordinator still requires an appropriate registered task kind for each change, rollback or verification action.
+
+Stage E's direct background coordinator is in the API process. Database claims and receipts retain audit state; they do not provide Temporal-style automatic worker resumption. Temporal remains the separate train/detect orchestrator through Stage C. No Stage E Temporal worker, task queue or Temporal workflow is used.
+
+For a beginner walkthrough, role examples and receipt-based inputs, see chapter
+17 of the [How to RCA and Investigation guide](Howto_Guides/How_to_Do_RCA_and_Investigation_With_LogHawk.docx).
 
 ### AI-assisted RCA and collector tool calling
 

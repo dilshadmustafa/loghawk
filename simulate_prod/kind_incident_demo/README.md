@@ -78,7 +78,7 @@ while you run the pipeline, investigate, and create a remediation plan:
 ```bash
 cd /mnt/c/mywork/loghawk
 conda activate venv312
-python simulate_prod/kind_incident_demo/sustained_run.py run --hours 96
+python simulate_prod/kind_incident_demo/sustained_run.py run --hours 168
 ```
 
 The runner requires the existing demo namespace, Docker, Kind, kubectl, and the
@@ -90,7 +90,7 @@ payment-service to that image; the namespace and existing stored evidence are re
 |---|---|
 | Normal traffic | Five minutes, exported as Train JSONL logs |
 | First incident capture | Five minutes after the payment fault rollout is ready, exported as Detect/raw JSONL logs |
-| Continued incident | Payment returns HTTP 503 until its fixed UTC expiry, at most 96 hours after activation, or until you stop it |
+| Continued incident | Payment returns HTTP 503 until its fixed UTC expiry, at most 168 hours after activation, or until you stop it |
 | Continued archiving | Fresh snapshots every 30 minutes, with a copy of the original baseline in each new batch |
 
 Expect the first dataset after approximately ten minutes **plus image preparation,

@@ -4,10 +4,20 @@ description: >
   Plan verification of the Kind demo configuration, rollout and recent
   application requests without mistaking readiness for recovery.
 metadata:
-  version: "1.0"
+  version: "1.3"
 ---
 
 # Kind demo recovery verification
+
+## Respect optional component choices
+
+Follow planning_options and the saved per-step rollback_requested and
+verification_requested choices. These human choices override this skill's defaults.
+If rollback is not requested, use rollback=null and rollback_unavailable_reason=null;
+do not discover a rollback task or treat its absence as missing input.
+If verification is not requested, use verification=[] and verification_wait_seconds=0;
+do not discover or propose verification collectors, wait for measurements or claim recovery.
+Apply the relevant sections below only for components that are requested.
 
 ## Discover the collector
 
@@ -94,3 +104,53 @@ must evaluate the configuration, rollout, traffic and freshness measurements.
 
 Report observation time, window, per-service outcomes and limitations.
 Do not claim verification was executed while only proposing the plan.
+
+## Submission checklist and validation recovery
+
+A discovery result does not authorize a collector reference in a plan.
+Call inspect_task on the exact returned task_ref for
+kind-demo-application-recovery before including it in any verification check.
+Reuse the inspected contract for multiple predicates instead of rediscovering
+it. Check the remediation and rollback contracts were also inspected.
+
+Use only the registered argument names. Missing deployment UID or
+not_before_utc values remain absent and listed in unresolved_inputs.
+Do not invent current state or a future successful remediation timestamp.
+
+For a step with rollback requested, a rollback object requires rollback_unavailable_reason=null.
+If the requested rollback is unavailable, use rollback=null and a nonempty explanation.
+JSON null is different from the string "null" or an empty string.
+
+When validation rejects a plan, inspect the retained proposal and exact error.
+During an offered contract-inspection recovery turn, inspect missing contracts
+using the available metadata tools; no verification collector runs.
+Then return the complete corrected JSON when finalization is requested.
+If inspection or required evidence remains unavailable, explain the gap and
+avoid submitting the same uninspected reference again.
+
+
+## One observation, multiple conditions
+
+inspect_task exposes this collector's compact result_contract. Expand
+service_roots with service_fields to obtain paths such as
+services.payment_service.failure_fraction. Paths are relative to result.data.
+demo_requests_total is a Prometheus metric name, not a returned scalar field.
+Do not use demo_requests_total == 0 or application_recovery_verified == true.
+
+Use a single VerificationCheck with predicate={"all":[...]} for related checks.
+Every child is one path/operator/value comparison; groups cannot be nested and
+contain at most 32 conditions. All children evaluate the same collector result.
+Do not create one collector call per child condition.
+
+Require collection_complete, window_after_change, deployment.fault_mode_disabled,
+deployment.rollout_complete, all_service_measurements_available and
+all_service_freshness_available to be true. For each of order_service,
+payment_service and inventory_service, require positive estimated successful
+requests, an explicitly reviewed maximum failure_fraction, and a maximum
+sample_age_seconds. Fractions use 0–1; the UI displays percentages.
+
+The optional reviewed Kind-demo UI preset is a five-minute window, at least
+20 estimated successful requests per service, at most 5% failures per service,
+and sample age at most 60 seconds. These are editable lab tolerances accounting
+for deliberate background errors, not a universal production recovery policy.
+Do not invent these criteria for a different workload without review.

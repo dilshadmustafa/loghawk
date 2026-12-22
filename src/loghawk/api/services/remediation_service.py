@@ -6,6 +6,7 @@ renewable database lease; a lost worker cannot overwrite a later revision.
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime, UTC
 import json
 import logging
 from threading import Event, Thread
@@ -16,6 +17,10 @@ from loghawk import config
 from loghawk.api.services import remediation_catalog as catalog_service
 from loghawk.api.services import remediation_context as context
 from loghawk.api.services import remediation_basis
+from loghawk.api.services import remediation_argument_evidence as argument_evidence
+from loghawk.api.services import remediation_preparation as preparation
+from loghawk.api.services import remediation_input_collection as input_collection
+from loghawk.api.services.remediation_verification import result_contract, task_preset
 from loghawk.api.services import remediation_plan as contracts
 from loghawk.api.services import remediation_store as store
 from loghawk.api.services.collector_evidence import bounded_json
@@ -32,8 +37,13 @@ LOG = logging.getLogger(__name__)
 LIMIT_KEYS = (
     "CONTEXT_LENGTH", "MAX_TOKENS", "TIMEOUT_SECONDS", "MODEL_CALL_TIMEOUT_SECONDS",
     "MAX_MODEL_TURNS", "MAX_DISCOVERY_CALLS", "MAX_EVIDENCE_READS", "MAX_RAG_SEARCHES",
-    "MAX_RESULT_CHARS", "MAX_PLAN_STEPS",
+    "MAX_RESULT_CHARS", "MAX_PLAN_STEPS", "MAX_PLAN_CHARS",
+    "MAX_REJECTED_PLAN_CHARS", "MAX_VALIDATION_REPAIRS",
 )
+
+
+class PlanRecoveryExhausted(RuntimeError):
+    """Stop bounded validation recovery without treating it as a tool failure."""
 
 
 def profiles():
@@ -42,6 +52,12 @@ def profiles():
             "limits": {key: getattr(config, "LH_LLM_REMEDIATION_" + key) for key in LIMIT_KEYS},
             "available_skills": list_skills(category="remediation"),
             "max_selected_skills": MAX_SELECTED_SKILLS}
+
+
+def _planning_limits(settings):
+    # New revisions pin all limits. Older snapshots use loaded values for absent keys.
+    return {**{key: getattr(config, "LH_LLM_REMEDIATION_" + key) for key in LIMIT_KEYS},
+            **settings["limits"]}
 
 
 def _settings(model, redaction, skill_snapshot=None):
@@ -78,26 +94,31 @@ def _working_source(snapshot, planning):
     return source
 
 
-def _validate(value, source, catalog, inspected, seen, max_steps):
+def _validate(value, source, catalog, inspected, seen, max_steps, max_plan_chars=None, *, source_review=None):
     result = contracts.validate_plan(
         value, catalog=catalog, inspected_task_refs=set(inspected),
         evidence_aliases=source["aliases"], visible_evidence_labels=set(seen),
-        max_steps=max_steps)
+        max_steps=max_steps, max_plan_chars=(config.LH_LLM_REMEDIATION_MAX_PLAN_CHARS
+                                            if max_plan_chars is None else max_plan_chars))
     cited = {ref for item in [*result["steps"], *result["alternatives"]]
              for ref in item["evidence_references"]}
     result["citation_labels"] = {ref: source["references"][ref] for ref in cited}
-    return remediation_basis.apply_plan_requirements(result, source)
+    return remediation_basis.apply_plan_requirements(result, source, source_review=source_review)
 
 
 def create(body, user):
     # Keep historical submission fingerprints when the new optional field is absent.
-    submission_body = {key: value for key, value in body.items() if key != "skill_selections" or value is not None}
+    submission_body = {key: value for key, value in body.items()
+                       if (key != "skill_selections" or value is not None)
+                       and not (key in {"include_rollback", "include_verification"} and value is True)}
     fingerprint = store.digest({"operation": "create", "user": user["userid"], "body": submission_body})
     existing = store.existing_submission(body["submission_id"], fingerprint, user)
     if existing:
         return existing
     skills = skill_selection.capture(user, "remediation", body.get("skill_selections"), body.get("skill_names", []))
     settings = _settings(body.get("model"), body["redact_evidence"], skills)
+    settings["planning_options"] = {"rollback_requested": body.get("include_rollback", True),
+                                    "verification_requested": body.get("include_verification", True)}
     snapshot = context.capture(body["investigation_id"], body["source_request_id"],
                                body.get("explanation_attempt_id"), user, body["redact_evidence"])
     if not snapshot.get("provisional_assessment") and not snapshot.get("selected_explanation"):
@@ -112,7 +133,17 @@ def create(body, user):
 
 
 def revise(plan_id, body, user):
-    submission_body = {key: value for key, value in body.items() if key != "skill_selections" or value is not None}
+    submission_body = {key: value for key, value in body.items()
+                       if key not in {"skill_selections", "preparation"} or value is not None}
+    if submission_body.get("preparation") is not None:
+        submission_body["preparation"] = deepcopy(submission_body["preparation"])
+        if not submission_body["preparation"].get("input_sources"):
+            submission_body["preparation"].pop("input_sources", None)
+        for field in ("task_selections", "argument_sources", "reviewed_evidence_labels"):
+            if not submission_body["preparation"].get(field):
+                submission_body["preparation"].pop(field, None)
+    if body.get("preparation") is not None and body.get("edited_plan") is None:
+        raise ValueError("Execution preparation requires reviewed plan edits.")
     fingerprint = store.digest({"operation": "revise", "plan_id": plan_id,
                                 "user": user["userid"], "body": submission_body})
     existing = store.existing_submission(body["submission_id"], fingerprint, user)
@@ -141,6 +172,8 @@ def revise(plan_id, body, user):
     else:
         skills = skill_selection.capture(user, "remediation", selections, selected)
     settings = _settings(body.get("model"), base["settings"]["redact_evidence"], skills)
+    settings["planning_options"] = deepcopy(base["settings"].get("planning_options", {
+        "rollback_requested": True, "verification_requested": True}))
     clean = redact if settings["redact_evidence"] else deepcopy
     planning = deepcopy(base.get("planning_evidence") or {})
     source = _working_source(base["source_snapshot"], planning)
@@ -149,16 +182,67 @@ def revise(plan_id, body, user):
     edited = body.get("edited_plan")
     validated = None
     if edited is not None:
-        # Review edits can use only contracts actually inspected for their base.
-        # A changed version must be re-inspected in a fresh AI revision.
+        # New selections must match an eligible server-inspected contract by digest.
         inspected = set(planning.get("inspected", []))
-        for ref in inspected:
+        # Unused discoveries are not execution contracts. In particular, a
+        # read-only refresh collector upgrade must not invalidate an unrelated
+        # pinned remediation/rollback/verification action.
+        referenced = set()
+        for step in edited.get("steps", []) if isinstance(edited.get("steps"), list) else []:
+            if not isinstance(step, dict):
+                continue  # The proposal validator reports malformed input below.
+            actions = [step.get("remediation"), step.get("rollback")]
+            checks = step.get("verification")
+            if isinstance(checks, list):
+                actions.extend(check.get("collector") for check in checks if isinstance(check, dict))
+            referenced.update(action.get("task_ref") for action in actions if isinstance(action, dict))
+        selected_refs = set()
+        selections = (body.get("preparation") or {}).get("task_selections", [])
+        if selections:
+            for selection in selections:
+                selection = preparation.TaskSelectionWrite.model_validate(selection).model_dump()
+                ref = selection["task_ref"]
+                binding = catalog.get(ref)
+                if ref not in referenced or not binding or binding["task_kind"] not in {"remediation", "rollback", "collector"}:
+                    raise ValueError("The selected task must be referenced by a step in this revision.")
+                if binding.get("blockers") or store.digest(binding) != selection["contract_sha256"]:
+                    raise store.Conflict("A selected task contract changed or is unavailable. Select and review it again.")
+                selected_refs.add(ref)
+            inspected.update(selected_refs)
+            planning["inspected"] = sorted(inspected)
+            planning["human_task_selections"] = [
+                {"task_ref": ref, "contract_sha256": store.digest(catalog[ref]),
+                 "reviewed_by": user["userid"], "reviewed_at": store.utc_now()}
+                for ref in sorted(selected_refs)]
+        for ref in (inspected & referenced) - selected_refs:
             previous = base["catalog"].get(ref)
             if previous != catalog.get(ref):
-                raise store.Conflict("A previously inspected task changed. Generate a new AI revision before editing.")
+                raise store.Conflict("A referenced inspected task changed. Generate a new AI revision before editing.")
         edited = clean(edited)
-        validated = _validate(edited, source, catalog, inspected, planning.get("seen", []),
-                              settings["limits"]["MAX_PLAN_STEPS"])
+        source_review, execution_mode, input_sources = None, None, {}
+        if body.get("preparation") is not None:
+            edited, source_review, execution_mode = preparation.prepare(
+                edited, clean(body["preparation"]), catalog, source, user,
+                max_plan_chars=settings["limits"]["MAX_PLAN_CHARS"])
+            input_sources = input_collection.validate_sources(
+                base, source, body["preparation"].get("input_sources", {}), edited)
+        # Explicit human citations are separate from the evidence visible to the planning model.
+        reviewed = set((body.get("preparation") or {}).get("reviewed_evidence_labels", []))
+        cited = {label for step in edited.get("steps", []) for label in step["evidence_references"]} if reviewed else set()
+        if reviewed - cited or reviewed - source["evidence"].keys():
+            raise ValueError("Choose supporting evidence from this saved RCA result or plan.")
+        visible = set(planning.get("seen", [])) | reviewed | set((base.get("plan") or {}).get("reviewed_evidence_labels", []))
+        validated = _validate(edited, source, catalog, inspected, visible,
+                              settings["limits"]["MAX_PLAN_STEPS"],
+                              settings["limits"]["MAX_PLAN_CHARS"], source_review=source_review)
+        if execution_mode is not None:
+            validated["execution_mode"] = execution_mode
+            validated["prepared_by"] = user["userid"]
+            validated["prepared_at"] = store.utc_now()
+            validated["preparation_input_sources"] = input_sources
+            validated["reviewed_evidence_labels"] = sorted(visible - set(planning.get("seen", [])))
+            validated["argument_sources"] = argument_evidence.validate_sources(
+                base, source, body["preparation"].get("argument_sources", []), validated)
         proposed = contracts.model_input(validated)
     else:
         proposed = contracts.model_input(base["plan"]) if base.get("plan") else base.get("model_plan")
@@ -174,6 +258,70 @@ def revise(plan_id, body, user):
         settings=settings, prompts=_prompts(), catalog=catalog, plan_id=plan_id,
         base_revision_id=body["base_revision_id"], model_plan=proposed,
         validated_plan=validated, planning_evidence=planning)
+
+
+def preparation_detail(plan_id, revision_id, user):
+    base = store.private_revision(plan_id, revision_id, user)
+    if base["status"] in store.ACTIVE:
+        raise store.Conflict("Wait for planning to finish before preparing execution inputs.")
+    source = _working_source(base["source_snapshot"], base.get("planning_evidence") or {})
+    return preparation.describe(base, source)
+
+
+def _preparation_catalog(plan_id, revision_id, user):
+    base = store.private_revision(plan_id, revision_id, user)
+    if base["status"] in store.ACTIVE or not base.get("plan"):
+        raise store.Conflict("A saved plan is required before selecting execution tasks.")
+    catalog = _catalog(base["settings"]["redact_evidence"])
+    return {ref: binding for ref, binding in catalog.items()
+            if binding["task_kind"] in {"remediation", "rollback", "collector"} and not binding.get("blockers")}
+
+
+def preparation_tasks(plan_id, revision_id, user, *, kind, query="", offset=0):
+    if kind not in {"remediation", "rollback", "verification"}:
+        raise ValueError("Select a remediation, rollback or verification task.")
+    catalog = _preparation_catalog(plan_id, revision_id, user)
+    listing = (catalog_service.list_tasks(catalog, kind, query, 20, offset)
+               if kind != "verification" else catalog_service.verification_collectors(catalog, query, 20, offset))
+    return listing
+
+
+def inspect_preparation_task(plan_id, revision_id, user, task_ref):
+    catalog = _preparation_catalog(plan_id, revision_id, user)
+    binding = catalog.get(task_ref)
+    if binding is None:
+        raise ValueError("This task is unavailable for execution preparation.")
+    return {"binding": deepcopy(binding), "contract_sha256": store.digest(binding),
+            "input_guide": input_collection.task_guide(task_ref),
+            "result_contract": result_contract(task_ref), "verification_preset": task_preset(task_ref)}
+
+
+def preparation_argument_values(plan_id, revision_id, user, query):
+    base = store.private_revision(plan_id, revision_id, user)
+    if base["status"] in store.ACTIVE or not base.get("plan"):
+        raise store.Conflict("Select a saved plan before browsing evidence.")
+    binding = _catalog(base["settings"]["redact_evidence"]).get(query.task_ref)
+    if not binding or binding.get("blockers") or not binding.get("schema"):
+        raise ValueError("Select an eligible task with a declared input schema.")
+    return argument_evidence.browse(base, base["source_snapshot"], binding, query)
+
+
+def _planned_components(value, settings, previous=None):
+    """The saved human choices, rather than model guesses, select optional work."""
+    candidate = deepcopy(value)
+    defaults = settings.get("planning_options", {"rollback_requested": True, "verification_requested": True})
+    prior = {step["step_id"]: step for step in (previous or {}).get("steps", []) if isinstance(step, dict) and "step_id" in step}
+    for step in candidate.get("steps", []):
+        if not isinstance(step, dict):
+            continue  # The proposal validator reports malformed content.
+        choices = prior.get(step.get("step_id"), defaults)
+        for field in ("rollback_requested", "verification_requested"):
+            step[field] = choices.get(field, defaults.get(field, True))
+        if not step["rollback_requested"]:
+            step.update(rollback=None, rollback_unavailable_reason=None)
+        if not step["verification_requested"]:
+            step.update(verification=[], verification_wait_seconds=0)
+    return candidate
 
 
 def _object(properties, required=()):
@@ -229,8 +377,45 @@ def _discovery_page(value, limit):
     return result
 
 
-def _prepare(revision, source, groups, toolset, counts, final, feedback):
-    limits = revision["settings"]["limits"]
+def _validation_recovery(raw, error, previous, inspected, clean, limits):
+    """Retain the rejected JSON and exact error using the revision's redaction policy."""
+    text, message = clean(str(raw)), clean(str(error))[:4000]
+    capture_limit = limits["MAX_REJECTED_PLAN_CHARS"]
+    maximum_repairs = limits["MAX_VALIDATION_REPAIRS"]
+    captured = text[:capture_limit]
+    refs = set()
+    try:
+        value = json.loads(captured)
+    except (ValueError, TypeError):
+        value = None
+    steps = value.get("steps") if isinstance(value, dict) else None
+    for step in steps if isinstance(steps, list) else []:
+        if not isinstance(step, dict):
+            continue
+        actions = [step.get("remediation"), step.get("rollback")]
+        checks = step.get("verification")
+        if isinstance(checks, list):
+            actions.extend(check.get("collector") for check in checks if isinstance(check, dict))
+        for action in actions:
+            ref = action.get("task_ref") if isinstance(action, dict) else None
+            if isinstance(ref, str) and 0 < len(ref) <= 240:
+                refs.add(ref)
+    signature = store.digest({"proposal": text, "error": message})
+    attempt = (previous or {}).get("validation_attempt", 0) + 1
+    repeated = signature == (previous or {}).get("signature")
+    truncated = len(text) > len(captured)
+    return {"rejected_proposal_json": captured, "validation_error": message,
+            "proposal_characters": len(text), "proposal_capture_truncated": truncated,
+            "proposal_capture_limit_chars": capture_limit,
+            "validation_attempt": attempt,
+            "remaining_repair_attempts": max(0, maximum_repairs-attempt+1),
+            "same_proposal_and_error": repeated, "signature": signature,
+            "uninspected_task_refs": sorted(refs-set(inspected)),
+            "recovery_exhausted": repeated or attempt > maximum_repairs or truncated}
+
+
+def _prepare(revision, source, groups, toolset, counts, final, feedback, recovery=None):
+    limits = _planning_limits(revision["settings"])
     ceiling = limits["MAX_RESULT_CHARS"]
     budget = limits["CONTEXT_LENGTH"] - limits["MAX_TOKENS"]
     base_limit, retained = ceiling, list(groups)
@@ -246,7 +431,14 @@ def _prepare(revision, source, groups, toolset, counts, final, feedback):
                         "previous_instructions": revision["settings"].get("previous_instructions", ""),
                         "previous_proposal": _small(revision["model_plan"], ceiling) if revision.get("model_plan") else None,
                         "source": projection, "budgets_used": counts, "limits": limits,
-                        "last_feedback": feedback}
+                        "last_feedback": feedback,
+                        "planning_options": revision["settings"].get("planning_options", {
+                            "rollback_requested": True, "verification_requested": True})}
+        if recovery:
+            instructions["validation_recovery"] = {
+                key: deepcopy(value) for key, value in recovery.items()
+                if key not in {"signature", "recovery_exhausted"}}
+            instructions["contract_inspection_recovery"] = not final
         if skill_data:
             instructions["remediation_skills"] = skill_data
         messages = [{"role": "system", "content": prompt},
@@ -283,13 +475,28 @@ def run_revision(revision_id):
         return
     token, revision = claimed
     stopped, lost = Event(), Event()
+    lease_deadline = [monotonic() + max(0, (
+        datetime.fromisoformat(revision["lease_expires_at"]) - datetime.now(UTC)
+    ).total_seconds())]
 
     def renew():
-        while not stopped.wait(20):
+        delay = 20
+        while not stopped.wait(delay):
             try:
-                if not store.heartbeat(revision_id, token):
+                started = monotonic()
+                if started >= lease_deadline[0] or not store.heartbeat(revision_id, token):
                     lost.set()
                     return
+                # Conservative lower bound: renewal writes cannot precede this call.
+                lease_deadline[0] = max(lease_deadline[0], started + store.LEASE_SECONDS)
+                delay = 20
+            except store.DatabaseBusy:
+                if monotonic() >= lease_deadline[0]:
+                    LOG.error("Remediation lease expired during DB contention revision=%s", revision_id)
+                    lost.set()
+                    return
+                LOG.warning("Remediation heartbeat deferred during DB contention revision=%s", revision_id)
+                delay = 2
             except Exception:
                 LOG.exception("Remediation heartbeat failed for revision %s", revision_id)
                 lost.set()
@@ -302,22 +509,26 @@ def run_revision(revision_id):
     # Visibility belongs to this model session, not to an earlier revision.
     planning["seen"], planning["inspected"] = [], []
     try:
-        _run(revision_id, token, revision, planning, lost)
+        _run(revision_id, token, revision, planning, lost, lease_deadline)
     except store.Conflict:
         LOG.warning("Remediation planning lease lost for revision %s", revision_id)
     except Exception as exc:
         reason = str(exc) or type(exc).__name__
         if revision["settings"]["redact_evidence"]:
             reason = redact(reason)
-        store.finish(revision_id, token, error=reason[:4000], planning_evidence=planning)
+        try:
+            store.finish(revision_id, token, error=reason[:4000], planning_evidence=planning)
+        except store.DatabaseBusy:
+            LOG.error("Could not save remediation failure during DB contention revision=%s; "
+                      "lease expiry will mark the attempt interrupted", revision_id)
         LOG.warning("Remediation planning failed for revision %s (%s)", revision_id, type(exc).__name__)
     finally:
         stopped.set()
         heartbeat.join(timeout=1)
 
 
-def _run(revision_id, token, revision, planning, lost):
-    limits = revision["settings"]["limits"]
+def _run(revision_id, token, revision, planning, lost, lease_deadline):
+    limits = _planning_limits(revision["settings"])
     deadline = monotonic() + limits["TIMEOUT_SECONDS"]
     clean = redact if revision["settings"]["redact_evidence"] else deepcopy
     source = _working_source(revision["source_snapshot"], planning)
@@ -326,27 +537,69 @@ def _run(revision_id, token, revision, planning, lost):
     counts = {"model": 0, "discovery": 0, "evidence": 0, "knowledge": 0}
     groups, cache = [], {}
     feedback, force_final = "", False
+    recovery, recovery_inspection_pending = None, False
     client = get_llm_client()
 
     def check_alive():
-        if lost.is_set():
-            raise store.Conflict("Planning lease was lost; this worker stopped.")
+        if lost.is_set() or monotonic() >= lease_deadline[0]:
+            raise store.Conflict("Planning lease was lost or expired; this worker stopped.")
+        checked_at = monotonic()
+        try:
+            remaining_lease = store.raise_if_inactive(revision_id, token)
+        except store.DatabaseBusy:
+            # Continue waiting only within the last confirmed lease.
+            if monotonic() >= lease_deadline[0]:
+                raise store.Conflict("Planning lease expired during database contention.")
+        else:
+            lease_deadline[0] = max(lease_deadline[0], checked_at + remaining_lease)
         if monotonic() >= deadline:
             raise TimeoutError("Remediation planning reached LH_LLM_REMEDIATION_TIMEOUT_SECONDS. "
                                "Saved sources and activity remain available; generate a new revision.")
 
     def submit(value):
-        value = clean(value)
-        validated = _validate(value, source, catalog, inspected, seen, limits["MAX_PLAN_STEPS"])
+        value = _planned_components(clean(value), revision["settings"], revision.get("model_plan"))
+        validated = _validate(value, source, catalog, inspected, seen,
+                              limits["MAX_PLAN_STEPS"], limits["MAX_PLAN_CHARS"])
         proposed = contracts.model_input(validated)
         return proposed, validated
+
+    def reject_proposal(raw, error, event_id, details):
+        nonlocal recovery, recovery_inspection_pending, feedback, force_final
+        recovery = _validation_recovery(raw, error, recovery, inspected, clean, limits)
+        planning["validation_recovery"] = deepcopy(recovery)
+        feedback = recovery["validation_error"]
+        details.update(error=feedback, validation_recovery=deepcopy(recovery),
+                       budgets_used=deepcopy(counts))
+        store.event(revision_id, token, "validation", "", details,
+                    status="REJECTED", event_id=event_id)
+        store.checkpoint(revision_id, token, planning)
+        if recovery["recovery_exhausted"]:
+            raise PlanRecoveryExhausted(
+                "Remediation plan validation recovery stopped after "
+                + str(recovery["validation_attempt"]) + " rejected submission(s). "
+                + ("The same proposal and error were repeated. " if recovery["same_proposal_and_error"] else "")
+                + ("The proposal exceeded the audit capture ceiling. " if recovery["proposal_capture_truncated"] else "")
+                + "Last validation error: " + feedback
+                + " Review the rejected proposal and contract inspections in Activity, "
+                  "then generate a new revision with the missing contracts or corrected fields.")
+        force_final = True
+        recovery_inspection_pending = bool(recovery["uninspected_task_refs"])
 
     for turn in range(limits["MAX_MODEL_TURNS"]):
         check_alive()
         remaining = deadline - monotonic()
-        final = force_final or turn == limits["MAX_MODEL_TURNS"] - 1 or remaining <= limits["MODEL_CALL_TIMEOUT_SECONDS"]
+        inspection_recovery = (recovery_inspection_pending
+                               and counts["discovery"] < limits["MAX_DISCOVERY_CALLS"]
+                               and turn + 1 < limits["MAX_MODEL_TURNS"] and remaining > 5)
+        recovery_inspection_pending = False
+        final = not inspection_recovery and (force_final or turn == limits["MAX_MODEL_TURNS"] - 1
+                                             or remaining <= limits["MODEL_CALL_TIMEOUT_SECONDS"])
         toolset = [] if final else _tools(limits, counts)
-        messages, retained, projection, preparation = _prepare(revision, source, groups, toolset, counts, final, feedback)
+        if inspection_recovery:
+            toolset = [tool for tool in toolset if tool["function"]["name"]
+                       in {"list_tasks", "list_verification_collectors", "inspect_task"}]
+        messages, retained, projection, preparation = _prepare(
+            revision, source, groups, toolset, counts, final, feedback, recovery)
         seen.update(projection["visible_evidence_labels"])
         for group in retained:
             seen.update(group["seen"])
@@ -360,16 +613,21 @@ def _run(revision_id, token, revision, planning, lost):
         audit = {"turn": counts["model"], "model": revision["settings"]["model"],
                  "provider": revision["settings"]["provider"], "effective_timeout_seconds": timeout,
                  "context_preparation": preparation, "budgets_used": deepcopy(counts),
-                 "finalization": final}
+                 "finalization": final, "contract_inspection_recovery": inspection_recovery,
+                 "validation_attempts": (recovery or {}).get("validation_attempt", 0)}
         event_id = store.event(revision_id, token, "model",
+                               "Inspecting contracts for plan recovery" if inspection_recovery else
                                "Finalizing remediation plan" if final else "Assessing evidence and planning", audit)
         try:
             response = client.complete_tool_turn(
                 messages, toolset, timeout=timeout, require_tool=not final,
                 response_schema=contracts.plan_schema(limits["MAX_PLAN_STEPS"]) if final else None,
                 model=revision["settings"]["model"], context_length=limits["CONTEXT_LENGTH"],
-                max_tokens=limits["MAX_TOKENS"], audit_callback=lambda data: audit.update(data))
+                max_tokens=limits["MAX_TOKENS"], audit_callback=lambda data: audit.update(data),
+                cancel_check=check_alive)
             check_alive()
+        except (store.Conflict, store.DatabaseBusy):
+            raise
         except Exception as exc:
             audit["error"] = clean(str(exc))[:2000]
             store.event(revision_id, token, "model", "", audit, status="FAILED", event_id=event_id)
@@ -388,9 +646,9 @@ def _run(revision_id, token, revision, planning, lost):
                     raise ValueError("The final response requested tools instead of returning the plan JSON.")
                 proposed, validated = submit(json.loads(response.get("content") or ""))
             except (ValueError, TypeError) as exc:
-                feedback = clean(str(exc))[:2000]
-                store.event(revision_id, token, "validation", "", {"error": feedback}, status="REJECTED", event_id=event_id)
-                force_final = True
+                raw = (store.encode({"tool_calls": calls, "content": response.get("content")})
+                       if calls else response.get("content") or "")
+                reject_proposal(raw, exc, event_id, {})
                 continue
             store.event(revision_id, token, "validation", "", {"status": validated["status"], "blockers": validated["blockers"]},
                         status="COMPLETED", event_id=event_id)
@@ -421,8 +679,10 @@ def _run(revision_id, token, revision, planning, lost):
             try:
                 if name not in offered:
                     raise ValueError("This tool is not available in the remaining planning budget.")
-                if not isinstance(raw, str) or len(raw) > 200000:
-                    raise ValueError("Tool arguments must be bounded JSON text.")
+                argument_limit = limits["MAX_PLAN_CHARS"] if name == "finish_plan" else 200000
+                if not isinstance(raw, str) or len(raw) > argument_limit:
+                    raise ValueError("Tool arguments must be JSON text within "
+                                     + str(argument_limit) + " characters.")
                 arguments = json.loads(raw)
                 details["arguments"] = clean(arguments)
                 if name == "finish_plan":
@@ -450,13 +710,18 @@ def _run(revision_id, token, revision, planning, lost):
                 details["result"] = output
                 details["budgets_used"] = deepcopy(counts)
                 status = "COMPLETED"
+            except (store.Conflict, store.DatabaseBusy, PlanRecoveryExhausted):
+                raise
             except (ValueError, TypeError, RuntimeError, TimeoutError, KeyError) as exc:
+                if name == "finish_plan":
+                    reject_proposal(raw, exc, event_id, details)
                 output = {"error": clean(str(exc))[:2000], "executed": False}
                 details["error"] = output["error"]
                 feedback = output["error"]
                 status = "REJECTED" if isinstance(exc, (ValueError, TypeError, KeyError)) else "FAILED"
             details["budgets_used"] = deepcopy(counts)
-            store.event(revision_id, token, kind, "", details, status=status, event_id=event_id)
+            if "validation_recovery" not in details:
+                store.event(revision_id, token, kind, "", details, status=status, event_id=event_id)
             for key in meta:
                 group[key].extend(meta[key])
             group["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": store.encode(output)})
@@ -476,6 +741,9 @@ def _read_tool(name, arguments, catalog, source, planning, discovered, ceiling, 
         if ref not in discovered:
             raise ValueError("Discover this exact task reference before inspecting it.")
         result = catalog_service.inspect_task(catalog, ref)
+        contract = result_contract(ref)
+        if contract is not None:
+            result["result_contract"] = contract
         if len(store.encode(result)) > ceiling:
             raise ValueError("The task contract exceeds LH_LLM_REMEDIATION_MAX_RESULT_CHARS. "
                              "It was not inspected; increase the limit or choose a smaller contract.")

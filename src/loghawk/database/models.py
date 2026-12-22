@@ -2,6 +2,7 @@
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Column,
     ForeignKey,
     Index,
@@ -355,6 +356,108 @@ Index(
     "one_active_revision_per_remediation", remediation_plan_revisions.c.plan_id, unique=True,
     sqlite_where=remediation_plan_revisions.c.status.in_(("QUEUED", "PLANNING")),
     postgresql_where=remediation_plan_revisions.c.status.in_(("QUEUED", "PLANNING")),
+)
+
+
+remediation_plan_approvals = Table(
+    "remediation_plan_approvals", SERVER_METADATA,
+    Column("id", String, primary_key=True),
+    Column("revision_id", String, ForeignKey("remediation_plan_revisions.id", ondelete="CASCADE"), nullable=False),
+    Column("plan_sha256", String(64), nullable=False),
+    Column("decision", String, nullable=False),
+    Column("userid", String, nullable=False),
+    Column("role", String, nullable=False),
+    Column("comment", Text, nullable=False),
+    Column("previous_decision_id", String),
+    Column("submission_hash", String(64), nullable=False),
+    Column("created_at", String, nullable=False),
+    CheckConstraint("decision IN ('APPROVED','REVOKED')", name="ck_remediation_approval_decision"),
+    UniqueConstraint("revision_id", "previous_decision_id", name="uq_remediation_approval_predecessor"),
+)
+Index("remediation_approvals_revision_created",
+      remediation_plan_approvals.c.revision_id, remediation_plan_approvals.c.created_at)
+Index(
+    "one_initial_remediation_approval", remediation_plan_approvals.c.revision_id, unique=True,
+    sqlite_where=remediation_plan_approvals.c.previous_decision_id.is_(None),
+    postgresql_where=remediation_plan_approvals.c.previous_decision_id.is_(None),
+)
+
+
+# Direct execution retains exact reviewed revisions and append-only action receipts.
+remediation_executions = Table(
+    "remediation_executions", SERVER_METADATA,
+    Column("id", String, primary_key=True),
+    Column("plan_id", String, ForeignKey("remediation_plans.id"), nullable=False),
+    Column("revision_id", String, ForeignKey("remediation_plan_revisions.id"), nullable=False),
+    Column("approval_id", String, ForeignKey("remediation_plan_approvals.id"), nullable=False),
+    Column("plan_sha256", String(64), nullable=False),
+    Column("userid", String, nullable=False),
+    Column("mode", String, nullable=False),
+    Column("operation", String, nullable=False),
+    Column("step_ids_json", Text, nullable=False),
+    Column("snapshot_json", Text, nullable=False),
+    Column("request_hash", String(64), nullable=False),
+    Column("status", String, nullable=False),
+    Column("stop_requested", Boolean, nullable=False, server_default=false()),
+    Column("stop_reason", Text),
+    Column("worker_token", String),
+    Column("lease_expires_at", String),
+    Column("created_at", String, nullable=False),
+    Column("updated_at", String, nullable=False),
+    Column("started_at", String),
+    Column("completed_at", String),
+    CheckConstraint("mode IN ('dry_run','execute')", name="ck_remediation_execution_mode"),
+    CheckConstraint("operation IN ('execute','verify','rollback')", name="ck_remediation_execution_operation"),
+    CheckConstraint("status IN ('QUEUED','RUNNING','COMPLETED','PREVIEW_COMPLETED','ROLLED_BACK',"
+                    "'PAUSED','UNKNOWN','STOPPED','INTERRUPTED')", name="ck_remediation_execution_status"),
+)
+remediation_execution_steps = Table(
+    "remediation_execution_steps", SERVER_METADATA,
+    Column("revision_id", String, ForeignKey("remediation_plan_revisions.id"), primary_key=True),
+    Column("step_id", String, primary_key=True),
+    Column("mode", String, primary_key=True),
+    Column("status", String, nullable=False),
+    Column("receipt_json", Text),
+    Column("updated_at", String, nullable=False),
+    CheckConstraint("mode IN ('dry_run','execute')", name="ck_remediation_execution_step_mode"),
+    CheckConstraint("status IN ('APPLYING','APPLIED','VERIFIED','VERIFICATION_FAILED','PREVIEW_COMPLETED',"
+                    "'PREVIEW_FAILED','ROLLING_BACK','ROLLED_BACK','REJECTED','UNKNOWN')",
+                    name="ck_remediation_execution_step_status"),
+)
+remediation_execution_actions = Table(
+    "remediation_execution_actions", SERVER_METADATA,
+    Column("id", String, primary_key=True),
+    Column("execution_id", String, ForeignKey("remediation_executions.id"), nullable=False),
+    Column("step_id", String, nullable=False),
+    Column("kind", String, nullable=False),
+    Column("check_index", Integer, nullable=False),
+    Column("task_ref", String, nullable=False),
+    Column("run_id", String, nullable=False, unique=True),
+    Column("status", String, nullable=False),
+    Column("arguments_json", Text, nullable=False),
+    Column("binding_json", Text, nullable=False),
+    Column("result_json", Text),
+    Column("predicate_json", Text),
+    Column("predicate_passed", Boolean),
+    Column("timeout_seconds", Integer, nullable=False),
+    Column("late_result", Boolean, nullable=False, server_default=false()),
+    Column("created_at", String, nullable=False),
+    Column("started_at", String),
+    Column("completed_at", String),
+    CheckConstraint("kind IN ('remediation','rollback','verification')", name="ck_remediation_execution_action_kind"),
+    CheckConstraint("status IN ('CLAIMED','RUNNING','COMPLETED','FAILED','REJECTED','UNKNOWN')",
+                    name="ck_remediation_execution_action_status"),
+    CheckConstraint("timeout_seconds > 0 AND check_index >= 0", name="ck_remediation_execution_action_bounds"),
+    UniqueConstraint("execution_id", "step_id", "kind", "check_index", name="uq_remediation_execution_action"),
+)
+Index("remediation_executions_owner_created", remediation_executions.c.userid, remediation_executions.c.created_at)
+Index("remediation_executions_revision", remediation_executions.c.revision_id, remediation_executions.c.created_at)
+Index("remediation_execution_actions_created",
+      remediation_execution_actions.c.execution_id, remediation_execution_actions.c.created_at)
+Index(
+    "one_active_direct_execution_per_plan", remediation_executions.c.plan_id, unique=True,
+    sqlite_where=remediation_executions.c.status.in_(("QUEUED", "RUNNING")),
+    postgresql_where=remediation_executions.c.status.in_(("QUEUED", "RUNNING")),
 )
 
 

@@ -221,7 +221,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["run", "status", "stop"])
     parser.add_argument("--context", default="kind-loghawk")
-    parser.add_argument("--hours", type=int, default=96, choices=range(1, 97), metavar="1..96")
+    parser.add_argument("--hours", type=int, default=168, choices=range(1, 169), metavar="1..168")
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--env-file", type=Path, default=REPO/".env")
     args = parser.parse_args()

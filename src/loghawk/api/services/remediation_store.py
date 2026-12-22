@@ -6,14 +6,55 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, UTC
 from hashlib import sha256
+from functools import wraps
 import json
+import logging
+import sqlite3
+from time import monotonic, sleep
 from uuid import uuid4
+
+from sqlalchemy.exc import OperationalError
 
 from loghawk.database.database_layer import connect, DatabaseIntegrityError
 from loghawk.database.timestamps import utc_now
+from loghawk.api.services import remediation_verification as verification_contracts
 
 ACTIVE = ("QUEUED", "PLANNING")
 MANAGERS = {"Administrator", "Power User"}
+LEASE_SECONDS = 120
+DB_ATTEMPTS = 2
+LOG = logging.getLogger(__name__)
+
+
+class DatabaseBusy(RuntimeError):
+    """A short remediation database operation exhausted its lock retries."""
+
+
+def _retry_db_busy(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        started = monotonic()
+        for attempt in range(1, DB_ATTEMPTS + 1):
+            try:
+                return function(*args, **kwargs)
+            except OperationalError as exc:
+                original = exc.orig
+                code = getattr(original, "sqlite_errorcode", 0) or 0
+                if (not isinstance(original, sqlite3.OperationalError)
+                        or (code & 255) not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}):
+                    raise
+                LOG.warning(
+                    "Remediation DB contention operation=%s attempt=%s/%s elapsed=%.3fs code=%s",
+                    function.__name__, attempt, DB_ATTEMPTS, monotonic()-started, code,
+                )
+                if attempt == DB_ATTEMPTS:
+                    raise DatabaseBusy(
+                        "Temporary database lock prevented remediation " + function.__name__
+                        + " after bounded retries. Saved sources and activity remain available."
+                    ) from exc
+                # The failed connection has closed and rolled back before replay.
+                sleep(0.25)
+    return wrapped
 
 
 class Conflict(ValueError):
@@ -28,7 +69,7 @@ def digest(value):
     return sha256(encode(value).encode("utf-8")).hexdigest()
 
 
-def _expiry(seconds=120):
+def _expiry(seconds=LEASE_SECONDS):
     return (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
 
 
@@ -58,10 +99,24 @@ def _public_revision(row, *, progress=False):
     return result
 
 
+@_retry_db_busy
 def expire_stale():
     """Expire only abandoned leases; another API process's live attempt is untouched."""
     timestamp = utc_now()
     reason = "Planning was interrupted before completion. Generate a new revision to continue."
+    # Close the read transaction before opening a cleanup write transaction.
+    with connect("server") as db:
+        stale = db.execute(
+            "SELECT id FROM remediation_plan_revisions "
+            "WHERE status IN ('QUEUED','PLANNING') AND lease_expires_at < ? LIMIT 1",
+            (timestamp,),
+        ).fetchone()
+        unfinished = db.execute(
+            "SELECT e.id FROM remediation_plan_events e JOIN remediation_plan_revisions r "
+            "ON r.id=e.revision_id WHERE e.status='RUNNING' AND r.status='INTERRUPTED' LIMIT 1"
+        ).fetchone()
+    if not stale and not unfinished:
+        return
     with connect("server") as db:
         db.execute(
             "UPDATE remediation_plan_revisions SET status='INTERRUPTED', stop_reason=?, completed_at=? "
@@ -163,23 +218,71 @@ def claim(revision_id):
     return token, _decode(row)
 
 
+def request_stop(plan_id, revision_id, user):
+    """Stop only the owner's selected active revision; repeated requests are harmless."""
+    timestamp = utc_now()
+    reason = ("Planning stopped by user. Saved sources and activity remain available. "
+              "Generate a new revision to continue.")
+    with connect("server") as db:
+        _plan(db, plan_id, user, write=True)
+        changed = db.execute(
+            "UPDATE remediation_plan_revisions SET status='CANCELLED', stop_reason=?, "
+            "completed_at=?, heartbeat_at=?, lease_token=NULL, lease_expires_at=NULL "
+            "WHERE id=? AND plan_id=? AND status IN ('QUEUED','PLANNING')",
+            (reason, timestamp, timestamp, revision_id, plan_id),
+        )
+        if changed.rowcount == 1:
+            db.execute("UPDATE remediation_plan_events SET status='CANCELLED', completed_at=? "
+                       "WHERE revision_id=? AND status='RUNNING'", (timestamp, revision_id))
+            db.execute("INSERT INTO remediation_plan_events "
+                       "(id,revision_id,kind,status,title,details_json,created_at,completed_at) "
+                       "VALUES (?,?,?,?,?,?,?,?)",
+                       (uuid4().hex, revision_id, "control", "COMPLETED", "Planning stopped by user",
+                        encode({"reason": reason, "requested_by": user["userid"]}), timestamp, timestamp))
+            db.execute("UPDATE remediation_plans SET updated_at=? WHERE id=?", (timestamp, plan_id))
+        elif not db.execute("SELECT id FROM remediation_plan_revisions WHERE id=? AND plan_id=?",
+                            (revision_id, plan_id)).fetchone():
+            raise PermissionError("Remediation revision not found.")
+    return detail(plan_id, user, revision_id)
+
+
+@_retry_db_busy
+def raise_if_inactive(revision_id, token):
+    """Check persisted ownership so Stop also reaches workers in another API process."""
+    with connect("server") as db:
+        row = db.execute("SELECT status,lease_token,lease_expires_at "
+                         "FROM remediation_plan_revisions WHERE id=?", (revision_id,)).fetchone()
+    if not row or row["status"] != "PLANNING" or row["lease_token"] != token:
+        raise Conflict("Remediation planning stopped or its lease was lost.")
+    remaining = (datetime.fromisoformat(row["lease_expires_at"]) - datetime.now(UTC)).total_seconds()
+    if remaining <= 0:
+        raise Conflict("Remediation planning lease expired; this worker stopped.")
+    return remaining
+
+
+@_retry_db_busy
 def heartbeat(revision_id, token):
     with connect("server") as db:
+        db.execute("BEGIN IMMEDIATE")
+        timestamp = utc_now()
         updated = db.execute(
             "UPDATE remediation_plan_revisions SET heartbeat_at=?, lease_expires_at=? "
-            "WHERE id=? AND lease_token=? AND status='PLANNING'",
-            (utc_now(),_expiry(),revision_id,token),
+            "WHERE id=? AND lease_token=? AND status='PLANNING' AND lease_expires_at>?",
+            (timestamp,_expiry(),revision_id,token,timestamp),
         )
     return updated.rowcount == 1
 
 
+@_retry_db_busy
 def event(revision_id, token, kind, title, details, *, status="RUNNING", event_id=None):
-    timestamp, key = utc_now(), event_id or uuid4().hex
+    key = event_id or uuid4().hex
     with connect("server") as db:
+        db.execute("BEGIN IMMEDIATE")
+        timestamp = utc_now()
         # A lease heartbeat also serializes event writes against finalization.
         lease = db.execute("UPDATE remediation_plan_revisions SET heartbeat_at=?,lease_expires_at=? "
-                           "WHERE id=? AND lease_token=? AND status='PLANNING'",
-                           (timestamp,_expiry(),revision_id,token))
+                           "WHERE id=? AND lease_token=? AND status='PLANNING' AND lease_expires_at>?",
+                           (timestamp,_expiry(),revision_id,token,timestamp))
         if lease.rowcount != 1:
             raise Conflict("This planning attempt no longer owns its revision.")
         if event_id:
@@ -199,31 +302,36 @@ def event(revision_id, token, kind, title, details, *, status="RUNNING", event_i
     return key
 
 
+@_retry_db_busy
 def checkpoint(revision_id, token, planning_evidence):
     """Persist newly retrieved evidence and provenance while retaining lease ownership."""
     with connect("server") as db:
+        db.execute("BEGIN IMMEDIATE")
+        timestamp = utc_now()
         result = db.execute(
             "UPDATE remediation_plan_revisions SET planning_evidence_json=?,heartbeat_at=?,lease_expires_at=? "
-            "WHERE id=? AND lease_token=? AND status='PLANNING'",
-            (encode(planning_evidence),utc_now(),_expiry(),revision_id,token),
+            "WHERE id=? AND lease_token=? AND status='PLANNING' AND lease_expires_at>?",
+            (encode(planning_evidence),timestamp,_expiry(),revision_id,token,timestamp),
         )
     if result.rowcount != 1:
         raise Conflict("This planning attempt no longer owns its revision.")
 
 
+@_retry_db_busy
 def finish(revision_id, token, *, model_plan=None, validated_plan=None, error=None, planning_evidence=None):
-    timestamp = utc_now()
     status = validated_plan["status"] if validated_plan is not None else "FAILED"
     with connect("server") as db:
+        db.execute("BEGIN IMMEDIATE")
+        timestamp = utc_now()
         result = db.execute(
             "UPDATE remediation_plan_revisions SET status=?,model_plan_json=?,plan_json=?,plan_sha256=?,"
             "stop_reason=?,completed_at=?,heartbeat_at=?,planning_evidence_json=?,lease_token=NULL WHERE id=? AND lease_token=? "
-            "AND status='PLANNING'",
+            "AND status='PLANNING' AND lease_expires_at>?",
             (status,encode(model_plan) if model_plan is not None else None,
              encode(validated_plan) if validated_plan is not None else None,
              digest(validated_plan) if validated_plan is not None else None,error,timestamp,timestamp,
              encode(planning_evidence or {}),
-             revision_id,token),
+             revision_id,token,timestamp),
         )
         if result.rowcount != 1:
             return False
@@ -232,6 +340,137 @@ def finish(revision_id, token, *, model_plan=None, validated_plan=None, error=No
         db.execute("UPDATE remediation_plan_events SET status='FAILED',completed_at=? "
                    "WHERE revision_id=? AND status='RUNNING'", (timestamp,revision_id))
     return True
+
+
+def _approval_revision(db, plan_id, revision_id, user, *, owner=False):
+    _plan(db, plan_id, user, write=owner)
+    row = db.execute("SELECT * FROM remediation_plan_revisions WHERE id=? AND plan_id=?",
+                     (revision_id, plan_id)).fetchone()
+    if row is None:
+        raise PermissionError("Remediation revision not found.")
+    return row
+
+
+def _approval_ready(row):
+    if row["status"] != "READY_FOR_REVIEW" or not row["plan_json"] or not row["plan_sha256"]:
+        return False
+    try:
+        plan = json.loads(row["plan_json"])
+        return (isinstance(plan, dict) and plan.get("status") == "READY_FOR_REVIEW"
+                and bool(plan.get("steps")) and not plan.get("blockers")
+                and not verification_contracts.plan_issues(plan)
+                and digest(plan) == row["plan_sha256"])
+    except (ValueError, TypeError, RecursionError):
+        return False
+
+
+def _current_approval(db, revision_id):
+    # Follow the decision chain rather than assuming wall-clock ordering.
+    return db.execute(
+        "SELECT a.* FROM remediation_plan_approvals a WHERE a.revision_id=? "
+        "AND NOT EXISTS (SELECT 1 FROM remediation_plan_approvals successor "
+        "WHERE successor.revision_id=a.revision_id AND successor.previous_decision_id=a.id)",
+        (revision_id,),
+    ).fetchone()
+
+
+def _public_approval(row):
+    return {key: value for key, value in dict(row).items() if key != "submission_hash"} if row else None
+
+
+def _approval_info(db, row, *, history=False):
+    latest = _current_approval(db, row["id"])
+    status = latest["decision"] if latest else "NOT_APPROVED"
+    if status == "APPROVED" and (
+            latest["plan_sha256"] != row["plan_sha256"] or not _approval_ready(row)):
+        status = "STALE"
+    result = {"status": status, "decision": _public_approval(latest)}
+    if history:
+        rows = db.execute(
+            "SELECT * FROM remediation_plan_approvals WHERE revision_id=? "
+            "ORDER BY created_at DESC,id DESC LIMIT 51", (row["id"],),
+        ).fetchall()
+        result.update(history=[_public_approval(item) for item in rows[:50]],
+                      history_has_more=len(rows) > 50)
+    return result
+
+
+@_retry_db_busy
+def record_approval(plan_id, revision_id, user, *, decision, submission_id,
+                    expected_plan_sha256, expected_decision_id=None, comment=""):
+    if user.get("role") not in MANAGERS:
+        raise PermissionError("Only Administrators and Power Users can approve or revoke remediation plans.")
+    if decision not in {"APPROVED", "REVOKED"}:
+        raise ValueError("Unknown remediation approval decision.")
+    fingerprint = digest({
+        "plan_id": plan_id, "revision_id": revision_id, "userid": user["userid"],
+        "decision": decision, "expected_plan_sha256": expected_plan_sha256,
+        "expected_decision_id": expected_decision_id, "comment": comment,
+    })
+    try:
+        with connect("server") as db:
+            db.execute("BEGIN IMMEDIATE")
+            _plan(db, plan_id, user)
+            # Serialize decisions on this revision for SQLite and PostgreSQL.
+            locked = db.execute(
+                "UPDATE remediation_plan_revisions SET plan_sha256=plan_sha256 "
+                "WHERE id=? AND plan_id=?", (revision_id, plan_id))
+            if locked.rowcount != 1:
+                raise PermissionError("Remediation revision not found.")
+            row = _approval_revision(db, plan_id, revision_id, user)
+            existing = db.execute("SELECT * FROM remediation_plan_approvals WHERE id=?",
+                                  (submission_id,)).fetchone()
+            if existing:
+                if existing["submission_hash"] != fingerprint:
+                    raise Conflict("This approval submission ID was already used with different inputs.")
+                return {"decision_id": existing["id"], "created": False}
+            latest = _current_approval(db, revision_id)
+            if (latest["id"] if latest else None) != expected_decision_id:
+                raise Conflict("Approval changed since this page was loaded. Refresh and review it again.")
+            if decision == "APPROVED":
+                issues = verification_contracts.plan_issues(json.loads(row["plan_json"] or "{}"))
+                if issues:
+                    raise Conflict("Verification requires review before approval: " + " ".join(issues[:3]))
+                if not _approval_ready(row):
+                    raise Conflict("Resolve the plan's NEEDS_INPUT items and save a ready revision before approval.")
+                if row["plan_sha256"] != expected_plan_sha256:
+                    raise Conflict("The reviewed plan hash does not match this revision. Refresh and review it again.")
+                if latest and latest["decision"] == "APPROVED":
+                    raise Conflict("This revision is already approved.")
+            elif not latest or latest["decision"] != "APPROVED":
+                raise Conflict("This revision has no active approval to revoke.")
+            elif latest["plan_sha256"] != expected_plan_sha256:
+                raise Conflict("The approval hash changed. Refresh and review it again.")
+            db.execute(
+                "INSERT INTO remediation_plan_approvals "
+                "(id,revision_id,plan_sha256,decision,userid,role,comment,previous_decision_id,"
+                "submission_hash,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (submission_id, revision_id, expected_plan_sha256, decision, user["userid"],
+                 user["role"], comment, expected_decision_id, fingerprint, utc_now()),
+            )
+    except DatabaseIntegrityError as exc:
+        raise Conflict("Approval changed concurrently. Refresh and review the saved decision.") from exc
+    return {"decision_id": submission_id, "created": True}
+
+
+def require_execution_approval(db, plan_id, revision_id, user, *, decision_id, plan_sha256):
+    """Shared gate for the execution transaction; this function dispatches nothing."""
+    _plan(db, plan_id, user, write=True)
+    locked = db.execute(
+        "UPDATE remediation_plan_revisions SET plan_sha256=plan_sha256 "
+        "WHERE id=? AND plan_id=?", (revision_id, plan_id))
+    if locked.rowcount != 1:
+        raise PermissionError("Remediation revision not found.")
+    row = _approval_revision(db, plan_id, revision_id, user, owner=True)
+    issues = verification_contracts.plan_issues(json.loads(row["plan_json"] or "{}"))
+    if issues:
+        raise Conflict("Verification requires review before execution: " + " ".join(issues[:3]))
+    approval = _approval_info(db, row)
+    latest = approval["decision"]
+    if (approval["status"] != "APPROVED" or not latest
+            or latest["id"] != decision_id or row["plan_sha256"] != plan_sha256):
+        raise Conflict("Execution requires the owner's exact approved, ready remediation revision.")
+    return _decode(row)
 
 
 def detail(plan_id, user, revision_id=None, *, progress=False):
@@ -249,9 +488,18 @@ def detail(plan_id, user, revision_id=None, *, progress=False):
             raise PermissionError("Remediation revision not found.")
         events = db.execute("SELECT * FROM remediation_plan_events WHERE revision_id=? ORDER BY created_at,id",
                             (selected,)).fetchall()
+        approval = _approval_info(db, row, history=not progress)
     result.update(can_modify=result["userid"]==user["userid"],revisions=[dict(r) for r in revisions],
                   revision=_public_revision(row,progress=progress),events=[_decode(e) for e in events],
-                  server_time=utc_now())
+                  server_time=utc_now(), approval=approval,
+                  verification_issues=verification_contracts.plan_issues(json.loads(row["plan_json"] or "{}"))
+                                      if row["plan_json"] else [],
+                  can_approve=user.get("role") in MANAGERS and _approval_ready(row)
+                              and not (approval["decision"]
+                                       and approval["decision"]["decision"] == "APPROVED"),
+                  can_revoke_approval=user.get("role") in MANAGERS
+                                      and bool(approval["decision"])
+                                      and approval["decision"]["decision"] == "APPROVED")
     return result
 
 

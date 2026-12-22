@@ -34,8 +34,8 @@ def persistent_fault():
     until = dt.datetime.fromisoformat(os.environ["DEMO_PERSISTENT_FAULT_UNTIL_UTC"].replace("Z", "+00:00"))
     if until.tzinfo is None:
         raise ValueError("Persistent demo expiry must include a timezone")
-    if until - dt.datetime.now(dt.timezone.utc) > dt.timedelta(hours=96):
-        raise ValueError("Persistent demo faults are limited to 96 hours")
+    if until - dt.datetime.now(dt.timezone.utc) > dt.timedelta(hours=168):
+        raise ValueError("Persistent demo faults are limited to 168 hours")
     scenario = os.environ.get("DEMO_PERSISTENT_FAULT_SCENARIO", "payment-errors-sustained")
     if len(scenario) > 100:
         raise ValueError("Persistent demo scenario is too long")

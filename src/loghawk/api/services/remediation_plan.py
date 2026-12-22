@@ -14,6 +14,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
 from loghawk.builtin_tasks.contracts import validate_arguments, validate_schema
+from loghawk.api.services.remediation_verification import condition_issues
 
 
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
@@ -27,9 +28,23 @@ class StrictProposal(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
+class ReceiptInput(StrictProposal):
+    source: Literal["remediation_completed_at", "remediation_previous_state"]
+    path: list[ShortText] = Field(default_factory=list, max_length=6)
+
+    @model_validator(mode="after")
+    def compatible_path(self):
+        if self.source == "remediation_completed_at" and self.path:
+            raise ValueError("A completion-time binding takes no field path.")
+        if self.source == "remediation_previous_state" and not self.path:
+            raise ValueError("A previous-state binding requires an explicit field path.")
+        return self
+
+
 class ProposedAction(StrictProposal):
     task_ref: TaskRef | None = None
     arguments: dict[str, Any] = Field(default_factory=dict, max_length=50)
+    input_bindings: dict[ShortText, ReceiptInput] = Field(default_factory=dict, max_length=50)
     unresolved_inputs: list[ShortText] = Field(default_factory=list, max_length=30)
     missing_task_description: Text | None = None
 
@@ -40,6 +55,7 @@ class ProposedAction(StrictProposal):
         if self.task_ref is not None and self.missing_task_description is not None:
             raise ValueError("A registered task cannot also be described as missing.")
         _bounded_json(self.arguments, 32000)
+        _bounded_json({key: value.model_dump() for key, value in self.input_bindings.items()}, 32000)
         return self
 
 
@@ -62,10 +78,14 @@ class VerificationPredicate(StrictProposal):
         return self
 
 
+class AllVerificationPredicates(StrictProposal):
+    all: list[VerificationPredicate] = Field(min_length=1, max_length=32)
+
+
 class VerificationCheck(StrictProposal):
     description: Text
     collector: ProposedAction
-    predicate: VerificationPredicate
+    predicate: VerificationPredicate | AllVerificationPredicates
     unresolved_inputs: list[ShortText] = Field(default_factory=list, max_length=20)
 
 
@@ -77,16 +97,22 @@ class RemediationStep(StrictProposal):
     target_description: Text
     depends_on: list[StepId] = Field(default_factory=list, max_length=50)
     remediation: ProposedAction
+    rollback_requested: bool = True
+    verification_requested: bool = True
     rollback: ProposedAction | None = None
     rollback_unavailable_reason: Text | None = None
     required_previous_state: list[Text] = Field(default_factory=list, max_length=20)
     preconditions: list[Text] = Field(default_factory=list, max_length=20)
     verification: list[VerificationCheck] = Field(default_factory=list, max_length=10)
+    verification_wait_seconds: int = Field(default=0, ge=0, le=3600)
 
     @model_validator(mode="after")
     def rollback_explained(self):
-        if self.rollback is None and not self.rollback_unavailable_reason:
-            raise ValueError("A step without rollback must explain rollback_unavailable_reason.")
+        # Missing selected components remain NEEDS_INPUT; explicit opt-outs are not omissions.
+        if not self.rollback_requested and (self.rollback is not None or self.rollback_unavailable_reason is not None):
+            raise ValueError("Unselected rollback must have rollback=null and rollback_unavailable_reason=null.")
+        if not self.verification_requested and (self.verification or self.verification_wait_seconds):
+            raise ValueError("Unselected verification must have verification=[] and verification_wait_seconds=0.")
         if self.rollback is not None and self.rollback_unavailable_reason is not None:
             raise ValueError("Provide a rollback action or an unavailable reason, not both.")
         return self
@@ -202,8 +228,32 @@ def _resolve_action(action: dict, expected_kind: str, catalog: dict,
         raise ValueError(f"Task {ref} must have kind {expected_kind}.")
     action["binding"] = deepcopy(binding)
     blockers.extend(binding.get("blockers", []))
-    if binding.get("schema") is not None:
-        action["arguments"], missing = _partial_arguments(binding["schema"], action["arguments"])
+    deferred = action.get("input_bindings", {})
+    schema = binding.get("schema")
+    if deferred:
+        if expected_kind == "remediation":
+            raise ValueError("Remediation inputs must be concrete before approval.")
+        if schema is None:
+            raise ValueError("Deferred inputs require a registered arguments schema.")
+        for key, item in deferred.items():
+            field = schema.get("properties", {}).get(key)
+            if not field or field["type"] in {"object", "array"} or key == "dry_run":
+                raise ValueError("A receipt binding must target a declared scalar input other than dry_run.")
+            if key in action["arguments"]:
+                raise ValueError("Supply an argument value or a receipt binding, not both: " + key)
+            if item["source"] == "remediation_completed_at" and (
+                    expected_kind != "collector" or field["type"] != "string"):
+                raise ValueError("Completion-time bindings are only for verification collector string inputs.")
+    if schema is not None:
+        action["arguments"], missing = _partial_arguments(schema, action["arguments"])
+        for key in deferred:
+            action["arguments"].pop(key, None)  # Receipt values replace schema defaults.
+        resolved = set(action["arguments"]) | set(deferred)
+        action["unresolved_inputs"] = [
+            item for item in action["unresolved_inputs"]
+            if item not in resolved and item not in {"arguments." + key for key in resolved}
+        ]
+        missing = [item for item in missing if item not in {"arguments." + key for key in deferred}]
         action["unresolved_inputs"] = list(dict.fromkeys([*action["unresolved_inputs"], *missing]))
     if _has_redacted_value(action["arguments"]):
         action["unresolved_inputs"] = list(dict.fromkeys([
@@ -229,10 +279,12 @@ def _has_redacted_value(value):
 
 def validate_plan(value: dict, *, catalog: dict, inspected_task_refs: set[str],
                   evidence_aliases: dict[str, str], visible_evidence_labels: set[str],
-                  max_steps: int = 10) -> dict:
+                  max_steps: int = 10, max_plan_chars: int = 200000) -> dict:
     """Resolve and validate a model proposal; resulting states are for review only."""
     plan_schema(max_steps)
-    _bounded_json(value, 200000)
+    if type(max_plan_chars) is not int or max_plan_chars < 1:
+        raise ValueError("Maximum plan characters must be an integer >= 1.")
+    _bounded_json(value, max_plan_chars)
     try:
         result = ProposedPlan.model_validate(value).model_dump()
     except ValidationError as exc:
@@ -287,14 +339,34 @@ def validate_plan(value: dict, *, catalog: dict, inspected_task_refs: set[str],
         if step["rollback"] is not None:
             step["rollback"] = _resolve_action(step["rollback"], "rollback", catalog, inspected_task_refs)
             step_blockers.extend("Rollback: " + reason for reason in step["rollback"]["blockers"])
-        step["warnings"] = [] if step["rollback"] else [
-            "No automatic rollback available: " + step["rollback_unavailable_reason"]]
+        elif step["rollback_requested"]:
+            step_blockers.append(
+                "Rollback is unavailable; review the stated limitation and recovery strategy before execution."
+                if step["rollback_unavailable_reason"] else
+                "Rollback has not been supplied; define a supported rollback or explain why unavailable.")
+        step["warnings"] = []
+        if not step["rollback_requested"]:
+            step["warnings"].append("Rollback not selected.")
+        elif not step["rollback"]:
+            step["warnings"].append(
+                "No automatic rollback available: " + step["rollback_unavailable_reason"]
+                if step["rollback_unavailable_reason"] else
+                "No rollback action or unavailability explanation was supplied.")
         if not step["preconditions"]:
             step_blockers.append("Current target preconditions have not been specified.")
-        if not step["verification"]:
+        if step["verification_requested"] and not step["verification"]:
             step_blockers.append("Recovery verification has not been specified.")
+        if not step["verification_requested"]:
+            step["warnings"].append("Verification not requested; task completion will not establish recovery.")
         for check in step["verification"]:
             check["collector"] = _resolve_action(check["collector"], "collector", catalog, inspected_task_refs)
+            check["contract_issues"] = condition_issues(check["collector"]["task_ref"], check["predicate"])
+            step_blockers.extend("Verification contract: " + issue for issue in check["contract_issues"])
+            resolved = set(check["collector"]["arguments"]) | set(check["collector"].get("input_bindings", {}))
+            check["unresolved_inputs"] = [
+                item for item in check["unresolved_inputs"]
+                if item not in resolved and item not in {"arguments." + key for key in resolved}
+            ]
             step_blockers.extend("Verification: " + reason for reason in check["collector"]["blockers"])
             if _has_redacted_value(check["predicate"]):
                 check["unresolved_inputs"] = list(dict.fromkeys([
@@ -342,6 +414,9 @@ def model_input(value: dict) -> dict:
             if step.get(key) is not None:
                 step[key] = action_input(step[key])
         for check in step.get("verification", []):
+            for key in list(check):
+                if key not in VerificationCheck.model_fields:
+                    check.pop(key)
             check["collector"] = action_input(check["collector"])
             check["unresolved_inputs"] = list(dict.fromkeys(
                 str(item)[:300] for item in check.get("unresolved_inputs", []) if str(item).strip()))[:20]

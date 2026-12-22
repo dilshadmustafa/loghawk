@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { ApiError, createRemediation, getRemediation, getRemediationProfiles, getRemediationProgress, getRemediationSources, listInvestigations, reviseRemediation } from "../services/api";
+import { ApiError, createRemediation, getRemediation, getRemediationProfiles, getRemediationProgress, getRemediationSources, listInvestigations, reviseRemediation, stopRemediationPlan } from "../services/api";
 import RemediationStepCard from "../components/RemediationStepCard.vue";
 import RemediationLiveProgress from "../components/RemediationLiveProgress.vue";
 import RemediationSkillPicker from "../components/RemediationSkillPicker.vue";
@@ -15,6 +15,7 @@ const detail = ref<RemediationDetail | null>(null), profiles = ref<RemediationPr
 const loading = ref(false), saving = ref(false), error = ref(""), connectionMessage = ref("");
 const checkedAt = ref<number | null>(null), tab = ref("plan");
 const loadedRevisionId = ref("");
+const stopping = ref(false);
 const tabs = [{ id: "plan", label: "Plan" }, { id: "activity", label: "Activity" }, { id: "source", label: "Source & model usage" }, { id: "revisions", label: "Revisions" }];
 const pickerOpen = ref(false), investigationSearch = ref("");
 const investigationOptions = ref<Investigation[]>([]), selectedInvestigation = ref<Investigation | null>(null);
@@ -27,6 +28,7 @@ const skillSelectionBusy = ref(false);
 const legacySkillNames = computed(() => savedSkillNames(detail.value?.revision.settings.skill_names));
 const savedSkills = computed(() => restoreSkillSelection(detail.value?.revision.settings.skill_selections, detail.value?.revision.settings.skills, "remediation"));
 const skillSelectionChanged = computed(() => selectionKey(selectedSkills.value) !== selectionKey(savedSkills.value));
+const includeRollback = ref(false), includeVerification = ref(false);
 const followup = ref(""), draftPlan = ref<RemediationPlan | null>(null), editingStep = ref(-1), stepJson = ref(""), editError = ref("");
 type CreateBody = Parameters<typeof createRemediation>[0];
 type RevisionBody = Parameters<typeof reviseRemediation>[1];
@@ -48,7 +50,7 @@ const references = computed(() => {
 const visiblePlan = computed(() => detail.value?.revision.plan);
 const createLocked = computed(() => saving.value || !!pendingCreate.value);
 const canStart = computed(() => !skillSelectionBusy.value && selectedSkills.value !== null && !!profiles.value && !!selectedInvestigation.value && !!sourceRequestId.value && !!model.value && (!!activeSource.value?.has_assessment || !!explanationAttemptId.value));
-const statusLabel = (value: string) => ({ QUEUED: "Queued", PLANNING: "Planning", READY_FOR_REVIEW: "Ready for review", NEEDS_INPUT: "Needs input", FAILED: "Failed", INTERRUPTED: "Interrupted" } as Record<string, string>)[value] || value;
+const statusLabel = (value: string) => ({ QUEUED: "Queued", PLANNING: "Planning", READY_FOR_REVIEW: "Ready for review", NEEDS_INPUT: "Needs input", FAILED: "Failed", INTERRUPTED: "Interrupted", CANCELLED: "Stopped by user" } as Record<string, string>)[value] || value;
 const date = (value: string) => new Date(value).toLocaleString();
 const skillLabel = (name: string) => name.split("-").map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
 const pretty = (value: unknown) => JSON.stringify(value, null, 2);
@@ -99,13 +101,35 @@ async function poll(current: number) {
     schedulePoll(current, Math.min(15000, 2500 * 2 ** Math.min(pollFailures, 3)));
   } finally { window.clearTimeout(timeout); }
 }
+async function stopPlanning() {
+  const selected = detail.value;
+  if (!selected?.can_modify || !active.value || stopping.value) return;
+  const current = ++generation;
+  stopPolling();
+  stopping.value = true; error.value = "";
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 20000);
+  try {
+    const result = await stopRemediationPlan(selected.id, selected.revision.id, controller.signal);
+    if (!isCurrent(current)) return;
+    applyProgress(result); connectionMessage.value = ""; pollFailures = 0;
+    if (active.value) schedulePoll(current);
+  } catch (e) {
+    if (!isCurrent(current)) return;
+    error.value = "Could not confirm planning stopped. " + message(e) + " Refresh or retry Stop.";
+    schedulePoll(current);
+  } finally {
+    window.clearTimeout(timeout);
+    if (isCurrent(current)) stopping.value = false;
+  }
+}
 async function loadPage(preserveEdits = false) {
   const preserveSkillSelection = preserveEdits && (skillSelectionChanged.value || !!pendingCreate.value || !!pendingRevision.value);
   const selectedRevision = preserveEdits && (draftPlan.value || followup.value || pendingRevision.value || skillSelectionChanged.value)
     ? pendingRevision.value?.base_revision_id || loadedRevisionId.value || revisionId.value : revisionId.value;
   const current = ++generation; stopPolling(); loadController?.abort();
   loadController = new AbortController(); const signal = loadController.signal;
-  loading.value = true; connectionMessage.value = "";
+  loading.value = true; connectionMessage.value = ""; stopping.value = false;
   if (!preserveEdits || (!pendingCreate.value && !pendingRevision.value)) error.value = "";
   detail.value = null;
   if (!preserveEdits) { selectedSkills.value = []; draftPlan.value = null; editingStep.value = -1; pendingCreate.value = null; pendingRevision.value = null; followup.value = ""; loadedRevisionId.value = ""; }
@@ -162,7 +186,7 @@ function chooseSource() {
 async function startPlanning() {
   if (saving.value || (!pendingCreate.value && !canStart.value)) return;
   pendingCreate.value ??= { submission_id: newSubmissionId(), investigation_id: selectedInvestigation.value!.id, source_request_id: sourceRequestId.value,
-    explanation_attempt_id: explanationAttemptId.value || null, title: title.value.trim(), instructions: instructions.value.trim(), model: model.value, redact_evidence: redactEvidence.value, skill_selections: selectionPairs(selectedSkills.value || []) };
+    explanation_attempt_id: explanationAttemptId.value || null, title: title.value.trim(), instructions: instructions.value.trim(), model: model.value, redact_evidence: redactEvidence.value, include_rollback: includeRollback.value, include_verification: includeVerification.value, skill_selections: selectionPairs(selectedSkills.value || []) };
   saving.value = true; error.value = ""; const current = generation;
   try {
     const result = await createRemediation(pendingCreate.value);
@@ -228,7 +252,7 @@ onBeforeUnmount(() => { disposed = true; ++generation; ++searchGeneration; ++sou
 
 <template>
   <section class="view remediation-workspace">
-    <header class="view-header"><div><h1>{{ planId ? detail?.title || "Remediation plan" : "Create Remediation" }}</h1><p>{{ planId ? "Review the proposed actions, rollback requirements and evidence behind each step." : "Turn a saved RCA result into a reviewable remediation plan." }}</p></div><div class="actions"><RouterLink class="btn" to="/remediations">List Remediation</RouterLink><RouterLink v-if="planId" class="btn" to="/remediations/new">Create Remediation</RouterLink></div></header>
+    <header class="view-header"><div><h1>{{ planId ? detail?.title || "Remediation plan" : "Create Remediation" }}</h1><p>{{ planId ? "Review the proposed actions, rollback requirements and evidence behind each step." : "Turn a saved RCA result into a reviewable remediation plan." }}</p></div><div class="actions"><RouterLink class="btn" to="/remediations">List Remediation</RouterLink><RouterLink v-if="detail?.revision.plan" class="btn primary" :to="{ path: '/remediations/execute', query: { plan: detail.id, revision: detail.revision.id } }">Prepare / execute plan</RouterLink><RouterLink v-if="planId" class="btn" to="/remediations/new">Create Remediation</RouterLink></div></header>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <button v-if="pendingRevision && detail && !loading" class="btn retry-load" :disabled="saving" @click="saveRevision()">Retry saved revision submission</button>
     <p v-if="loading" class="muted" role="status">Loading remediation workspace…</p>
@@ -254,9 +278,10 @@ onBeforeUnmount(() => { disposed = true; ++generation; ++searchGeneration; ++sou
         <label class="field">Plan title <span class="optional">Optional</span><input v-model="title" maxlength="200" placeholder="For example, restore reliable payment processing" /></label>
         <label class="field">Objective and operational constraints <span class="optional">Optional</span><textarea v-model="instructions" rows="4" maxlength="12000" placeholder="Describe the desired outcome, permitted targets, maintenance window or changes to avoid…"></textarea></label>
         <div class="planning-controls">
-          <div class="model-control"><label class="field">Remediation model<select v-model="model"><option v-for="option in profiles?.models || []" :key="option" :value="option">{{ option }}</option></select></label><p class="muted">Finds suitable tasks and proposes actions, rollback steps and recovery checks.</p></div>
+          <div class="model-control"><label class="field">Remediation model<select v-model="model"><option v-for="option in profiles?.models || []" :key="option" :value="option">{{ option }}</option></select></label><p class="muted">Finds suitable remediation tasks and includes the optional components you select.</p></div>
           <RemediationSkillPicker v-model="selectedSkills" :maximum="profiles?.max_selected_skills || 3" :disabled="createLocked || !profiles" @busy="skillSelectionBusy = $event" />
         </div>
+        <div class="optional-components"><strong>Optional plan components</strong><label class="checkbox"><input v-model="includeRollback" type="checkbox" /> Include rollback</label><label class="checkbox"><input v-model="includeVerification" type="checkbox" /> Include verification</label><p class="muted">Choose independently. You can add or change tasks later in Prepare, then save and approve a new revision.</p></div>
         <label class="checkbox"><input v-model="redactEvidence" type="checkbox" /> Redact sensitive values in saved records and AI input</label><p class="muted source-help">When enabled, sensitive values in planning evidence, arguments and diagnostics are masked before saving or sharing with the model.</p>
       </fieldset>
       <div class="actions"><button class="btn primary" type="submit" :disabled="saving || (!pendingCreate && !canStart)">{{ saving ? "Starting planning…" : pendingCreate ? "Retry submission" : "Start planning" }}</button><span class="muted">Creates a plan for review.</span></div>
@@ -264,7 +289,9 @@ onBeforeUnmount(() => { disposed = true; ++generation; ++searchGeneration; ++sou
 
     <template v-if="detail && !loading">
       <section class="card plan-context"><div><span class="pill" :class="{ ready: detail.revision.status === 'READY_FOR_REVIEW' }">{{ statusLabel(detail.revision.status) }}</span><strong>Revision {{ detail.revision.number }}</strong><span class="muted">{{ detail.userid }} · Updated {{ date(detail.updated_at) }}</span></div><RouterLink :to="`/rca/investigations/${detail.investigation_id}`">Open investigation</RouterLink><p class="muted">Planning recommendations require review before any operational change.</p></section>
-      <RemediationLiveProgress v-if="active || connectionMessage" :detail="detail" :checked-at="checkedAt" :connection-message="connectionMessage" />
+      <RemediationLiveProgress v-if="active || connectionMessage" :detail="detail" :checked-at="checkedAt" :connection-message="connectionMessage">
+        <template #actions><button v-if="detail.can_modify && active" class="btn" type="button" :disabled="stopping" @click="stopPlanning">{{ stopping ? "Stopping…" : "Stop Remediation Plan" }}</button></template>
+      </RemediationLiveProgress>
       <nav class="tabs" aria-label="Remediation sections"><button v-for="item in tabs" :key="item.id" class="btn" :class="{ selected: tab === item.id }" :aria-pressed="tab === item.id" @click="tab = item.id">{{ item.label }}</button><button class="btn refresh" :disabled="saving" @click="refreshPage">Refresh</button></nav>
       <section v-if="tab === 'plan'" class="plan-content">
         <template v-if="visiblePlan">

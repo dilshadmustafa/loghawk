@@ -271,11 +271,19 @@ _remediation_defaults = {
     "MODEL_CALL_TIMEOUT_SECONDS": 600, "MAX_MODEL_TURNS": 8,
     "MAX_DISCOVERY_CALLS": 10, "MAX_EVIDENCE_READS": 4, "MAX_RAG_SEARCHES": 2,
     "MAX_RESULT_CHARS": 6000, "MAX_PLAN_STEPS": 10,
+    "MAX_PLAN_CHARS": 200000, "MAX_REJECTED_PLAN_CHARS": 200000,
 }
 for _remediation_key, _remediation_default in _remediation_defaults.items():
     globals()["LH_LLM_REMEDIATION_" + _remediation_key] = _tool_calling_positive_int(
         "LH_LLM_REMEDIATION_" + _remediation_key, _remediation_default
     )
+try:
+    LH_LLM_REMEDIATION_MAX_VALIDATION_REPAIRS = int(os.getenv(
+        "LH_LLM_REMEDIATION_MAX_VALIDATION_REPAIRS", "2"))
+except ValueError as exc:
+    raise ValueError("LH_LLM_REMEDIATION_MAX_VALIDATION_REPAIRS must be an integer >= 0") from exc
+if LH_LLM_REMEDIATION_MAX_VALIDATION_REPAIRS < 0:
+    raise ValueError("LH_LLM_REMEDIATION_MAX_VALIDATION_REPAIRS must be an integer >= 0")
 if LH_LLM_REMEDIATION_MAX_TOKENS >= LH_LLM_REMEDIATION_CONTEXT_LENGTH:
     raise ValueError("LH_LLM_REMEDIATION_MAX_TOKENS must be less than LH_LLM_REMEDIATION_CONTEXT_LENGTH")
 if LH_LLM_REMEDIATION_MAX_PLAN_STEPS > 50:

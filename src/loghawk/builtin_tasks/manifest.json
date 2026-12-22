@@ -196,13 +196,19 @@
     },
     {
       "name": "kubernetes-deployment-config",
-      "version": "1",
+      "version": "2",
       "capabilities": ["kubernetes.deployment.configuration"],
       "display_name": "Kubernetes deployment configuration",
-      "description": "Read current deployment identity, images, replica status and explicitly requested environment variables. Useful for configuration or deployment hypotheses. Does not establish historical configuration. Does not resolve Secret or ConfigMap contents.",
+      "description": "Read current deployment identity, images, replica status and explicitly requested environment variables. Optional context selects a kubeconfig context; the result records the resolved context and API server. Useful for configuration or deployment hypotheses. Does not establish historical configuration. Does not resolve Secret or ConfigMap contents.",
       "arguments_schema": {
         "type": "object",
         "properties": {
+          "context": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253,
+            "description": "Explicit kubeconfig context for this read-only collection. If omitted, use the configured kubeconfig or in-cluster identity."
+          },
           "namespace": {
             "type": "string",
             "minLength": 1,

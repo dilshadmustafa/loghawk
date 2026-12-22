@@ -11,6 +11,9 @@ import RcaHistoryView from "../views/RcaHistoryView.vue";
 import RcaHistoryDetailView from "../views/RcaHistoryDetailView.vue";
 import RemediationWorkspaceView from "../views/RemediationWorkspaceView.vue";
 import RemediationsView from "../views/RemediationsView.vue";
+import RemediationExecutionView from "../views/RemediationExecutionView.vue";
+import RemediationExecutionHistoryView from "../views/RemediationExecutionHistoryView.vue";
+import RemediationExecutionHistoryDetailView from "../views/RemediationExecutionHistoryDetailView.vue";
 import PipelineRunsView from "../views/PipelineRunsView.vue";
 import ConfigSetListView from "../views/ConfigSetListView.vue";
 import ConfigSetFormView from "../views/ConfigSetFormView.vue";
@@ -54,6 +57,9 @@ const router = createRouter({
     { path: "/rca/chat", name: "rca-chat", component: RcaChatView, meta: { requiresAuth: true } },
     { path: "/remediations/new", name: "remediation-create", component: RemediationWorkspaceView, meta: { requiresAuth: true } },
     { path: "/remediations", name: "remediations", component: RemediationsView, meta: { requiresAuth: true } },
+    { path: "/remediations/execution-history", component: RemediationExecutionHistoryView, meta: { requiresAuth: true } },
+    { path: "/remediations/execution-history/:executionId", component: RemediationExecutionHistoryDetailView, meta: { requiresAuth: true } },
+    { path: "/remediations/execute", component: RemediationExecutionView, meta: { requiresAuth: true } },
     { path: "/remediations/:id", name: "remediation-detail", component: RemediationWorkspaceView, meta: { requiresAuth: true } },
     { path: "/login", name: "login", component: LoginView },
     { path: "/account", name: "account", component: AccountSettingsView, meta: { requiresAuth: true } },

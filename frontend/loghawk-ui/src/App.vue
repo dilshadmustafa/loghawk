@@ -90,7 +90,7 @@ const navGroups = [
     ],
   },
   { id: "rca", label: "AI Investigation", short: "RCA", links: [{ label: "Create Investigation", to: "/rca/investigations/new" }, { label: "List Investigations", to: "/rca/investigations" }, { label: "Create Incident", to: "/rca/incidents/new" }, { label: "List Incidents", to: "/rca/incidents" }, { label: "RCA Chat", to: "/rca/chat" }, { label: "RCA History", to: "/rca/history" }] },
-  { id: "remediation", label: "AI Remediation", short: "REM", links: [{ label: "Create Remediation", to: "/remediations/new" }, { label: "List Remediation", to: "/remediations" }] },
+  { id: "remediation", label: "AI Remediation", short: "REM", links: [{ label: "Create Remediation", to: "/remediations/new" }, { label: "List Remediation", to: "/remediations" }, { label: "Execute Remediation", to: "/remediations/execute" }, { label: "Remediation Execution History", to: "/remediations/execution-history" }] },
   { id: "prompt-sets", label: "AI Skills & Prompt Sets", short: "AI", links: [
     { label: "Create Investigation Skill", to: "/skills/investigation/new" },
     { label: "List Investigation Skills", to: "/skills/investigation" },

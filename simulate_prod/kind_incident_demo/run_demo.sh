@@ -11,7 +11,7 @@ usage() {
 Usage: bash run_demo.sh <command>
   deploy                          Build, load into Kind, deploy and start normal traffic
   scenario <name> [seconds]       normal, payment-errors, payment-timeout, inventory-errors
-  sustained-start [hours]         5m normal + 5m incident export; sustain payment errors up to 96h
+  sustained-start [hours]         5m normal + 5m incident export; default/max fault duration 168h
   sustained-status               Show persistent payment fault and UTC expiry
   sustained-stop                 Clear persistent payment fault and wait for recovery rollout
   reset                           Reset faults; traffic continues
@@ -32,7 +32,7 @@ case "$command" in
     PYTHON="${DEMO_PYTHON:-python3}"
     action="${command#sustained-}"
     if [[ "$action" == start ]]; then
-      exec "$PYTHON" "$ROOT_DIR/sustained_run.py" run --context "$CONTEXT" --hours "${2:-96}"
+      exec "$PYTHON" "$ROOT_DIR/sustained_run.py" run --context "$CONTEXT" --hours "${2:-168}"
     fi
     exec "$PYTHON" "$ROOT_DIR/sustained_run.py" "$action" --context "$CONTEXT"
     ;;

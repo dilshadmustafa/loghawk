@@ -444,7 +444,7 @@ export interface IncidentEvidenceSource extends InvestigationSource {
   attached_at?: string;
 }
 
-export type RemediationStatus = "QUEUED" | "PLANNING" | "READY_FOR_REVIEW" | "NEEDS_INPUT" | "FAILED" | "INTERRUPTED";
+export type RemediationStatus = "QUEUED" | "PLANNING" | "READY_FOR_REVIEW" | "NEEDS_INPUT" | "FAILED" | "INTERRUPTED" | "CANCELLED";
 export interface RemediationProfiles {
   models: string[]; default_model: string; limits: Record<string, number>;
   available_skills: RcaSkill[]; max_selected_skills: number;
@@ -453,25 +453,39 @@ export interface RemediationSource {
   request_id: string; status: string; created_at: string; has_assessment: boolean;
   explanation_attempts: { attempt_id: string; status?: string; model?: string; created_at?: string; started_at?: string; completed_at?: string }[];
 }
+export type RemediationExecutionMode = "dry_run" | "execute";
+export interface RemediationReceiptInput {
+  source: "remediation_completed_at" | "remediation_previous_state"; path: string[];
+}
 export interface RemediationAction {
   task_ref: string | null; arguments: Record<string, unknown>; unresolved_inputs: string[];
   missing_task_description: string | null; binding?: Record<string, unknown> | null;
+  input_bindings?: Record<string, RemediationReceiptInput>;
   readiness?: string; blockers?: string[];
 }
+export interface RemediationVerificationPredicate {
+  path: string; operator: string; value?: unknown;
+}
+export type RemediationVerificationCondition = RemediationVerificationPredicate | { all: RemediationVerificationPredicate[] };
 export interface RemediationVerification {
   description: string; collector: RemediationAction | null;
-  predicate: { path: string; operator: string; value?: unknown } | null; unresolved_inputs: string[];
+  predicate: RemediationVerificationCondition | null; unresolved_inputs: string[]; contract_issues?: string[];
 }
 export interface RemediationStep {
   step_id: string; title: string; rationale: string; evidence_references: string[]; evidence_labels?: string[];
   target_description: string; depends_on: string[]; remediation: RemediationAction; rollback: RemediationAction | null;
+  rollback_requested?: boolean; verification_requested?: boolean;
   rollback_unavailable_reason: string | null; required_previous_state: string[]; preconditions: string[];
-  verification: RemediationVerification[]; readiness?: string; blockers?: string[];
+  verification: RemediationVerification[]; verification_wait_seconds?: number; readiness?: string; blockers?: string[];
 }
 export interface RemediationPlan {
+  argument_sources?: ArgumentSource[];
   title: string; summary: string; steps: RemediationStep[];
   alternatives: { title: string; rationale: string; evidence_references: string[]; replaces_steps: string[]; suggested_action: string }[];
   missing_evidence: string[]; status?: RemediationStatus; blockers?: string[]; citation_labels?: Record<string, string>;
+  execution_mode?: RemediationExecutionMode; prepared_by?: string; prepared_at?: string;
+  preparation_input_sources?: Record<string, { source_id: string; arguments: Record<string, string>; observed_at: string | null; label: string; run_id: string | null }>;
+  source_review?: Record<string, unknown> | null;
 }
 export interface RemediationEvent {
   id: string; kind: string; status: string; title: string; created_at: string; completed_at: string | null;
@@ -488,11 +502,104 @@ export interface RemediationRevision {
     [key: string]: unknown;
   };
   source_snapshot?: Record<string, unknown>; model_plan: RemediationPlan | null; plan: RemediationPlan | null;
+  plan_sha256?: string;
 }
 export interface RemediationDetail {
   id: string; userid: string; title: string; investigation_id: string; created_at: string; updated_at: string;
   can_modify: boolean; revisions: Pick<RemediationRevision, "id" | "number" | "status" | "created_at">[];
   revision: RemediationRevision; events: RemediationEvent[];
+  approval?: RemediationApproval; can_approve?: boolean; can_revoke_approval?: boolean;
+  server_time?: string; verification_issues?: string[];
+}
+export interface RemediationApprovalDecision {
+  id: string; decision: "APPROVED" | "REVOKED"; userid: string; role: string;
+  plan_sha256: string; comment: string; created_at: string;
+}
+export interface RemediationApproval {
+  status: string; decision: RemediationApprovalDecision | null;
+  history?: RemediationApprovalDecision[]; history_has_more?: boolean;
+}
+export interface RemediationTaskOption {
+  task_ref: string; name: string; version: string; kind?: string; task_kind: string;
+  policy: string; description: string; enabled: boolean; approved: boolean; blockers: string[];
+}
+export type RemediationTaskKind = "remediation" | "rollback" | "verification";
+export type ArgumentPath = (string | number)[];
+export interface ArgumentLocation {
+  step_id: string; task_ref: string; kind: RemediationTaskKind; check_index: number | null;
+  path: ArgumentPath; candidate_id: string;
+}
+export interface EvidenceOrigin {
+  scope: "rca" | "plan"; source_id: string; source_path: ArgumentPath;
+  label: string; target: string; revision: number | null; observed_at: string | null; run_id: string | null;
+}
+export type ArgumentSource = ArgumentLocation & EvidenceOrigin;
+export interface EvidenceCandidate extends EvidenceOrigin {
+  candidate_id: string; path: ArgumentPath; group: string; value: unknown; conflict: boolean; problem: string;
+}
+export interface RemediationTaskContract {
+  input_guide?: RemediationInputGuide | null;
+  binding: RemediationTaskOption & { schema: Record<string, unknown> | null; [key: string]: unknown };
+  contract_sha256: string; result_contract: Record<string, unknown> | null;
+  verification_preset: {
+    remediation_ref: string; defaults: RemediationLabVerificationCriteria;
+    predicate: { all: RemediationVerificationPredicate[] }; title: string; notice: string;
+  } | null;
+}
+export interface RemediationPreparationOptions {
+  argument_sources?: ArgumentLocation[];
+  reviewed_evidence_labels?: string[];
+  mode: RemediationExecutionMode;
+  task_selections?: { task_ref: string; contract_sha256: string }[];
+  input_sources?: Record<string, string>;
+  source_review?: { expected_basis_sha256: string; note?: string } | null;
+}
+export interface RemediationPreparation {
+  max_steps: number; evidence_labels: Record<string, string>;
+  base_revision_id: string; draft: RemediationPlan;
+  guides: RemediationInputGuide[]; suggested_changes: boolean;
+  verification_guides: RemediationVerificationGuide[];
+  actions: { step_id: string; kind: string; check_index: number | null; task_ref: string | null; schema: Record<string, unknown> | null }[];
+  mode: RemediationExecutionMode | null; dry_run_available: boolean;
+  dry_run_unavailable_for: string[];
+  source_review: { basis_sha256: string; limitations: string[] }; notice: string;
+}
+export interface RemediationApprovalWrite {
+  submission_id: string; expected_plan_sha256: string; expected_decision_id: string | null; comment: string;
+}
+export interface RemediationExecutionWrite {
+  submission_id: string; approval_id: string; expected_plan_sha256: string;
+  operation: "execute" | "verify" | "rollback"; step_id: string | null;
+  preconditions_confirmed: boolean; precondition_note: string; confirm_rollback: boolean;
+}
+export interface RemediationExecutionAction {
+  id: string; execution_id: string; step_id: string; kind: string; check_index: number;
+  task_ref: string; run_id: string; status: string; predicate_passed: boolean | null;
+  timeout_seconds: number; late_result: boolean; created_at: string;
+  started_at: string | null; completed_at: string | null;
+  arguments?: Record<string, unknown>; binding?: Record<string, unknown>;
+  result?: unknown; predicate?: unknown;
+}
+export interface RemediationExecutionSummary {
+  id: string; plan_id: string; revision_id: string; approval_id: string; plan_sha256: string;
+  userid: string; mode: RemediationExecutionMode; operation: string; status: string; step_ids: string[];
+  stop_requested: boolean; stop_reason: string | null; created_at: string; updated_at: string;
+  started_at: string | null; completed_at: string | null;
+}
+export interface RemediationExecutionHistoryItem extends RemediationExecutionSummary {
+  plan_title: string; revision_number: number;
+}
+export interface RemediationExecutionHistory {
+  items: RemediationExecutionHistoryItem[]; next_offset: number | null; server_time: string;
+}
+export interface RemediationExecutionDetail extends RemediationExecutionSummary {
+  plan_title?: string; revision_number?: number;
+  verification_summary?: { requested_steps: number; not_requested_steps: number };
+  actions: RemediationExecutionAction[]; latest_action: RemediationExecutionAction | null;
+  actions_has_more: boolean; actions_offset: number;
+  steps: { revision_id: string; step_id: string; mode: string; status: string; updated_at: string }[];
+  server_time: string; can_stop: boolean; lease_expired: boolean;
+  preconditions: { confirmed_by: string; confirmed_at: string; note: string; step_ids: string[] };
 }
 export interface RemediationListItem {
   id: string; title: string; userid: string; investigation_id: string; status: RemediationStatus;
@@ -619,3 +726,35 @@ export interface SkillCatalog {
   permissions: { can_create: boolean; can_validate: boolean; can_view: boolean };
 }
 export interface SkillPackageInput { category: SkillCategory; name: string; resources: Record<string, string> }
+
+
+export interface RemediationInputSource {
+  candidate_ids?: Record<string, string>;
+  id: string; kind: "saved" | "collection"; label: string;
+  run_id: string | null; origin_revision_id: string | null;
+  observed_at: string | null; context: string | null;
+  arguments: Record<string, string>; field_errors: Record<string, string>;
+  issues: string[]; can_apply: boolean;
+}
+export interface RemediationInputGuide {
+  review_requirements?: { preconditions: string[]; required_previous_state: string[] };
+  id: string; step_id: string; collector: string;
+  target: { context: string; namespace: string; deployment: string; container: string };
+  fields: Record<string, { label: string; path: string[]; maximum: number }>;
+  rollback_ref: string; verification_ref: string;
+  saved_sources: RemediationInputSource[]; selected_source: RemediationInputSource | null;
+}
+export interface RemediationInputCollection {
+  collection_id: string; step_id: string; status: string;
+  source: RemediationInputSource | null; error: string | null;
+}
+
+
+export interface RemediationLabVerificationCriteria {
+  min_successful_requests: number; max_failure_percentage: number; max_sample_age_seconds: number; window_seconds: number;
+}
+export interface RemediationVerificationGuide {
+  step_id: string; collector_ref: string; check_index: number; title: string; notice: string;
+  defaults: RemediationLabVerificationCriteria;
+  predicate: { all: RemediationVerificationPredicate[] }; contract: Record<string, unknown>;
+}

@@ -291,8 +291,8 @@ def set_artifact_policy(
     return get_artifact_version(task_id, artifact_id, database_role)
 
 
-def start_task_run(task_id: str, artifact_id: str, userid: str) -> tuple[str, str]:
-    run_id, started_at = uuid4().hex, utc_now()
+def start_task_run(task_id: str, artifact_id: str, userid: str, *, run_id: str | None = None) -> tuple[str, str]:
+    run_id, started_at = run_id or uuid4().hex, utc_now()
     with _connect("server") as connection:
         connection.execute(
             """INSERT INTO task_runs (id, task_id, artifact_id, userid, status, started_at, created_at)

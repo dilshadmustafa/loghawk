@@ -25,6 +25,7 @@ from loghawk.api.services.rag_store import fail_interrupted_jobs
 from loghawk.api.services.auth_service import initialize_auth
 from loghawk.api.services import auth_service
 from loghawk.api.services.remediation_store import expire_stale as expire_stale_remediation_plans
+from loghawk.api.services.remediation_execution_store import expire_stale as expire_stale_remediation_executions
 from loghawk.builtin_tasks.builtin_task_registry import ensure_registered as ensure_builtin_tasks_registered
 from loghawk.utils.user_identity import set_userid_override, reset_userid_override
 
@@ -124,6 +125,7 @@ def recover_interrupted_rag_jobs() -> None:
 @app.on_event("startup")
 def recover_expired_remediation_plans() -> None:
     expire_stale_remediation_plans()
+    expire_stale_remediation_executions()
 
 
 @app.on_event("startup")

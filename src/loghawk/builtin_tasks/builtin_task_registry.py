@@ -137,7 +137,7 @@ def set_execution_policy(name: str, policy: str) -> bool:
 def run_task(name: str, arguments: dict, userid: str, *, timeout: float = 60,
                   expected_version: str | None = None, origin: str = "Human",
                   origin_software: str = "console", request_id: str | None = None,
-                  confirmed: bool = False) -> dict:
+                  confirmed: bool = False, run_id: str | None = None) -> dict:
     if origin not in {"Human", "AI"} or origin_software not in {"web", "console", "cli"}:
         raise ValueError("Invalid execution origin")
     if origin == "AI":
@@ -173,7 +173,7 @@ def run_task(name: str, arguments: dict, userid: str, *, timeout: float = 60,
     if not task["approved"]:
         raise PermissionError("This Task has not been approved for API execution.")
     normalized = _validate_arguments(name, arguments)
-    run_id = uuid4().hex
+    run_id = run_id or uuid4().hex
     started_at = utc_now()
     with connect("server") as db:
         db.execute(

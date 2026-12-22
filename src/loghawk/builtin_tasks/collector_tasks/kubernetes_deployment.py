@@ -48,6 +48,9 @@ def collect(arguments: dict) -> dict:
     namespace = arguments.get("namespace")
     deployment = arguments.get("deployment")
     names = arguments.get("environment_names")
+    context_name = arguments.get("context")
+    if context_name is not None and (not isinstance(context_name, str) or not 1 <= len(context_name) <= 253):
+        raise ValueError("context must be a nonempty kubeconfig context name of at most 253 characters.")
     if not all(isinstance(value, str) and 1 <= len(value) <= 253 for value in (namespace, deployment)):
         raise ValueError("namespace and deployment must be nonempty strings of at most 253 characters.")
     if not isinstance(names, list) or len(names) > 20 or not all(
@@ -60,16 +63,30 @@ def collect(arguments: dict) -> dict:
     except ImportError as exc:
         raise RuntimeError("Kubernetes collector dependency is missing; install requirements_tools.txt.") from exc
 
-    kubeconfig_path = os.environ.get("LH_TOOLS_KUBERNETES_KUBECONFIG", "").strip()
-    if kubeconfig_path:
-        kube_config.load_kube_config(config_file=kubeconfig_path)
+    kubeconfig_path = os.environ.get("LH_TOOLS_KUBERNETES_KUBECONFIG", "").strip() or None
+    configuration = client.Configuration()
+    resolved_context, configuration_source = None, "in_cluster"
+
+    def load_context():
+        nonlocal resolved_context, configuration_source
+        _, current = kube_config.list_kube_config_contexts(config_file=kubeconfig_path)
+        resolved_context = context_name or (current or {}).get("name")
+        if not resolved_context:
+            raise ValueError("No kubeconfig context was selected.")
+        kube_config.load_kube_config(
+            config_file=kubeconfig_path, context=resolved_context,
+            client_configuration=configuration, persist_config=False)
+        configuration_source = "kubeconfig"
+
+    if context_name or kubeconfig_path:
+        load_context()
     else:
         try:
-            kube_config.load_incluster_config()
+            kube_config.load_incluster_config(client_configuration=configuration)
         except ConfigException:
-            kube_config.load_kube_config()
+            load_context()
 
-    with client.ApiClient() as api:
+    with client.ApiClient(configuration) as api:
         try:
             resource = client.AppsV1Api(api).read_namespaced_deployment(
                 name=deployment, namespace=namespace, _request_timeout=20,
@@ -82,6 +99,11 @@ def collect(arguments: dict) -> dict:
         containers = spec.template.spec.containers or []
         data = {
             "observed_at": datetime.now(UTC).isoformat(),
+            "context": resolved_context, "configuration_source": configuration_source,
+            "api_server": configuration.host,
+            "labels": {key: str(value)[:256] for key, value in
+                       sorted((metadata.labels or {}).items())[:64]},
+            "omitted_labels": max(0, len(metadata.labels or {}) - 64),
             "observation_scope": "current_deployment_configuration",
             "notice": "Current configuration does not establish historical configuration, fault onset or recovery. Replica counts do not establish application request success.",
             "namespace": metadata.namespace, "deployment": metadata.name,
