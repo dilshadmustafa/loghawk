@@ -40,6 +40,8 @@ fi
 # shellcheck disable=SC1091
 source "$CONDA_BASE/etc/profile.d/conda.sh"
 conda activate "$CONDA_ENV_NAME"
+# Prefer this checkout even if another editable install shares the Conda environment.
+export PYTHONPATH="$ROOT_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
 PYTHON="$(command -v python)"
 if [[ -z "$PYTHON" ]]; then
     echo "Python was not found in the ${CONDA_ENV_NAME} Conda environment."
@@ -226,22 +228,28 @@ export HADOOP_HOME="${HADOOP_HOME:-$JAVA_HOME}"
 mkdir -p "$LOG_DIR"
 WORKER_LOG="$LOG_DIR/temporal-worker.log"
 API_LOG="$LOG_DIR/webui-api.log"
-"$PYTHON" -m loghawk.workflows.temporal.worker >"$WORKER_LOG" 2>&1 &
-WORKER_PID=$!
+"$PYTHON" -m loghawk.api.wait_for_health --check-port
 "$PYTHON" -m loghawk.api.server >"$API_LOG" 2>&1 &
 API_PID=$!
+WORKER_PID=""
 
 cleanup() {
-    kill "$WORKER_PID" "$API_PID" 2>/dev/null || true
-    wait "$WORKER_PID" "$API_PID" 2>/dev/null || true
+    if [[ -n "$WORKER_PID" ]]; then
+        kill "$WORKER_PID" 2>/dev/null || true
+        wait "$WORKER_PID" 2>/dev/null || true
+    fi
+    kill "$API_PID" 2>/dev/null || true
+    wait "$API_PID" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
+"$PYTHON" -m loghawk.api.wait_for_health --pid "$API_PID" --log "$API_LOG"
+"$PYTHON" -m loghawk.workflows.temporal.worker >"$WORKER_LOG" 2>&1 &
+WORKER_PID=$!
 echo "Worker log: $WORKER_LOG"
-echo "API log: $API_LOG"
 echo "Web UI: http://localhost:5173"
-API_URL="$($PYTHON -c 'from loghawk.config import LH_API_SERVER_URL; print(LH_API_SERVER_URL)')"
-echo "Web UI API: $API_URL"
 echo "RustFS console: http://localhost:9001"
 echo "Temporal UI: http://localhost:8233"
 # echo "n8n: http://localhost:5678"

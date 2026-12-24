@@ -2,7 +2,7 @@
 
 from alembic import context, op
 
-from loghawk.database.database_layer import migrate_existing_schema
+from loghawk.database.migrations.baseline_0001 import migrate_existing_schema
 
 
 revision = "0001_database_abstraction"

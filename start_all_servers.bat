@@ -3,6 +3,7 @@ setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 set "LOGHAWK_ROOT=%CD%"
 set "PYTHON=%LOGHAWK_ROOT%\venv312\Scripts\python.exe"
+set "PYTHONPATH=%LOGHAWK_ROOT%\src;%PYTHONPATH%"
 
 rem n8n auto-start is disabled. Configure and start a customer-managed n8n instance separately.
 rem Load only n8n settings from .env; do not pass LogHawk credentials to n8n.
@@ -201,16 +202,17 @@ popd
 
 echo.
 echo ============================================================
-echo Starting LogHawk worker, API, and Vite
+echo Checking LogHawk API before starting the worker and Web UI
 echo ============================================================
+set "API_LOG=%USERPROFILE%\.loghawk\logs\webui-api.log"
+"%PYTHON%" -m loghawk.api.wait_for_health --start-windows --log "%API_LOG%"
+if errorlevel 1 exit /b 1
 start "LogHawk Temporal Worker" /D "%LOGHAWK_ROOT%" "%PYTHON%" -m loghawk.workflows.temporal.worker
-start "LogHawk Web UI API" /D "%LOGHAWK_ROOT%" "%PYTHON%" -m loghawk.api.server
 start "LogHawk Web UI - Vite" /D "%LOGHAWK_ROOT%\frontend\loghawk-ui" cmd /k "npm run dev"
 
 echo Worker, API, and Vite were started in separate windows.
 echo Web UI: http://localhost:5173
-for /f "delims=" %%A in ('call "%PYTHON%" -c "from loghawk.config import LH_API_SERVER_URL; print(LH_API_SERVER_URL)"') do set "API_URL=%%A"
-echo Web UI API: !API_URL!
+echo API log: !API_LOG!
 echo RustFS console: http://localhost:9001
 echo Temporal UI: http://localhost:8233
 rem echo n8n: http://localhost:5678

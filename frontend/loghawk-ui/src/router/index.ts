@@ -27,7 +27,8 @@ import RagWebScrapeView from "../views/RagWebScrapeView.vue";
 import LoginView from "../views/LoginView.vue";
 import AccountSettingsView from "../views/AccountSettingsView.vue";
 import UserManagementView from "../views/UserManagementView.vue";
-import { clearAuthToken, getAuthStatus, getAuthToken, getCurrentUser } from "../services/api";
+import ApiUnavailableView from "../views/ApiUnavailableView.vue";
+import { ApiError, clearAuthToken, getAuthStatus, getAuthToken, getCurrentUser } from "../services/api";
 
 import PromptSetsView from "../views/PromptSetsView.vue";
 import PromptSetWorkspaceView from "../views/PromptSetWorkspaceView.vue";
@@ -35,9 +36,17 @@ import PromptSetWorkspaceView from "../views/PromptSetWorkspaceView.vue";
 import SkillsView from "../views/SkillsView.vue";
 import SkillWorkspaceView from "../views/SkillWorkspaceView.vue";
 
+declare module "vue-router" {
+  interface RouteMeta {
+    webuiLogin?: boolean;
+    sessionUser?: { userid: string; role: string };
+  }
+}
+
 const router = createRouter({
   history: createWebHistory(),
   routes: [
+    { path: "/api-unavailable", name: "api-unavailable", component: ApiUnavailableView },
     { path: "/skills/:category", component: SkillsView, meta: { requiresAuth: true } },
     { path: "/skills/:category/new", component: SkillWorkspaceView, meta: { requiresAuth: true } },
     { path: "/skills/:category/:id", component: SkillWorkspaceView, meta: { requiresAuth: true } },
@@ -81,23 +90,49 @@ const router = createRouter({
   ],
 });
 
+async function checkConnection<T>(request: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("API request timed out")), 10000);
+    });
+    return await Promise.race([request, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 router.beforeEach(async (to) => {
+  if (to.name === "api-unavailable") return true;
   if (to.path.startsWith("/skills/") && !["investigation", "raw_log_correlation", "remediation"].includes(String(to.params.category))) return "/skills/investigation";
-  const status = await getAuthStatus().catch(() => ({ webui_login: false, console_login: false }));
-  if (!status.webui_login) {
+  const unavailable = { name: "api-unavailable", query: { redirect: to.fullPath }, replace: true };
+  try {
+    const status = await checkConnection(getAuthStatus());
+    if (typeof status?.webui_login !== "boolean") return unavailable;
+    to.meta.webuiLogin = status.webui_login;
+  } catch {
+    return unavailable;
+  }
+  if (!to.meta.webuiLogin) {
     return ["login", "account", "users"].includes(String(to.name)) ? "/quick-run" : true;
   }
-  if (to.name === "login") return getAuthToken() ? "/quick-run" : true;
-  if (!getAuthToken()) return { name: "login", query: { redirect: to.fullPath } };
-  try {
-    const user = await getCurrentUser();
-    if (to.meta.requiresPromptAuthor && !["Administrator", "Power User"].includes(user.role)) return "/prompt-sets";
-    if (to.meta.requiresAdmin && user.role !== "Administrator") return "/quick-run";
-  } catch {
-    clearAuthToken();
-    return { name: "login", query: { redirect: to.fullPath } };
+
+  if (getAuthToken()) {
+    try {
+      const user = await checkConnection(getCurrentUser());
+      if (!user?.userid || !user.role) return unavailable;
+      to.meta.sessionUser = user;
+      if (to.name === "login") return "/quick-run";
+      if (to.meta.requiresPromptAuthor && !["Administrator", "Power User"].includes(user.role)) return "/prompt-sets";
+      if (to.meta.requiresAdmin && user.role !== "Administrator") return "/quick-run";
+      return true;
+    } catch (error) {
+      // A temporary outage does not invalidate an otherwise valid session.
+      if (!(error instanceof ApiError) || error.status !== 401) return unavailable;
+      clearAuthToken();
+    }
   }
-  return true;
+  return to.name === "login" || { name: "login", query: { redirect: to.fullPath } };
 });
 
 export default router;

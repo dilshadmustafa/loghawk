@@ -1,5 +1,7 @@
 <template>
-  <div class="app-shell">
+  <main v-if="!route.matched.length" class="connection-check" role="status">Connecting to LogHawk…</main>
+  <RouterView v-else-if="route.name === 'api-unavailable'" />
+  <div v-else class="app-shell">
     <div class="left-navigation">
       <nav class="nav-rail" aria-label="Navigation groups">
         <button
@@ -44,13 +46,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { clearAuthToken, getAuthStatus, getCurrentUser, getAuthToken, logout } from "./services/api";
+import { clearAuthToken, logout } from "./services/api";
 
 const route = useRoute(); const router = useRouter();
-const authEnabled = ref(false);
-const user = ref<{ userid: string; role: string } | null>(null);
+// The router has already checked this navigation. Reuse that answer in the sidebar.
+const authEnabled = computed(() => route.meta.webuiLogin !== false);
+const user = computed(() => route.meta.sessionUser);
 const navGroups = [
   {
     id: "config-pipelines",
@@ -118,19 +121,12 @@ function groupForPath(path: string) {
   return "config-pipelines";
 }
 
-async function refreshAuth() {
-  const status = await getAuthStatus().catch(() => ({ webui_login: false, console_login: false }));
-  authEnabled.value = status.webui_login;
-  user.value = status.webui_login && getAuthToken() ? await getCurrentUser().catch(() => null) : null;
-}
 async function signOut() {
   try { await logout(); } catch { /* The server may have already expired the session. */ }
-  clearAuthToken(); user.value = null; await router.replace("/login");
+  clearAuthToken(); await router.replace("/login");
 }
-onMounted(() => void refreshAuth());
 watch(() => route.fullPath, () => {
   selectedGroup.value = groupForPath(route.path);
-  void refreshAuth();
 });
 </script>
 
@@ -146,6 +142,7 @@ watch(() => route.fullPath, () => {
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 320px; min-height: 100vh; }
 button, select, input { font: inherit; }
+.connection-check { min-height: 100vh; display: grid; place-items: center; color: #b2c9d1; }
 .app-shell { min-height: 100vh; display: grid; grid-template-columns: 360px minmax(0, 1fr); }
 .left-navigation { position: sticky; top: 0; height: 100vh; display: grid; grid-template-columns: 112px minmax(0, 1fr); background: #0d151c; border-right: 1px solid #263743; }
 .nav-rail { display: flex; flex-direction: column; align-items: center; gap: .65rem; overflow-y: auto; padding: 1rem .45rem; border-right: 1px solid #263743; }

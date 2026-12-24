@@ -1,0 +1,24 @@
+name: Database migration tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  migrations:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "sqlalchemy>=2.0" "alembic>=1.13"
+      - name: Test clean installs, upgrades and recovery
+        env:
+          PYTHONPATH: src
+        run: |
+          python -m unittest discover -s tests -p "test_database_migrations.py" -v
+          python -m unittest discover -s tests -p "test_partial_install_recovery.py" -v
