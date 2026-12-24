@@ -86,6 +86,145 @@ class ToolTests(unittest.TestCase):
     def confirm(self, pending, approved=True, userid="engineer"):
         return service.resume(pending["request_id"], userid, pending["pending"]["confirmation_id"], approved)
 
+    def test_discovery_schema_deduplication_preserves_distinct_contracts(self):
+        from copy import deepcopy
+        supplied = {"collector_id": "query", "name": "query", "version": "1",
+                    "execution_policy": "ai-assisted", "arguments_schema": EMPTY}
+        changed_schema = {**supplied, "collector_id": "changed",
+                          "arguments_schema": {"type": "object", "required": ["query"]}}
+        changed_version = {**supplied, "version": "2"}
+        changed_policy = {**supplied, "execution_policy": "auto-approved"}
+        new_collector = {**supplied, "collector_id": "new"}
+        items = [{**supplied, "description": "Query application metrics"},
+                 changed_schema, changed_version, changed_policy, new_collector]
+        skill_data = {"resolved_collector_contracts": [
+            supplied, {**supplied, "collector_id": "changed"}]}
+        messages = [{"role": "tool", "tool_call_id": "discovery",
+                     "content": json.dumps({"collectors": items, "total_matches": 5})},
+                    {"role": "tool", "tool_call_id": "other",
+                     "content": json.dumps({"collectors": [supplied]})}]
+        original = deepcopy(messages)
+        copied = deepcopy(messages)
+        count = service._deduplicate_skill_discovery_contracts(
+            copied, {"discovery"}, skill_data)
+        self.assertEqual(count, 1)
+        result = json.loads(copied[0]["content"])
+        self.assertEqual(result["total_matches"], 5)
+        self.assertNotIn("arguments_schema", result["collectors"][0])
+        self.assertEqual(result["collectors"][0]["argument_schema_source"],
+                         "activated_skill_contract")
+        self.assertEqual(result["collectors"][0]["description"], "Query application metrics")
+        self.assertEqual(result["collectors"][1:], items[1:])
+        self.assertEqual(copied[1], original[1])
+        self.assertEqual(messages, original)
+
+    def test_historical_then_current_scheduling(self):
+        state = {"investigation_context": {
+            "investigation_priority": "historical_then_current",
+            "current_check_enforcement_version": 2,
+            "current_query_focus_version": 1,
+            "raw_correlation_scheduling_version": 2,
+            "evidence": [{"evidence_type": "raw-logs"}]},
+            "current_check": None, "catalog": {"query": {}},
+            "discovery_calls": 0, "execution_requests": 0,
+            "model_turns": 0, "raw_correlation_remaining_seconds": 600,
+            "limits": {"MAX_MODEL_TURNS": 12, "MAX_DISCOVERY_CALLS": 6,
+                       "MAX_EXECUTION_REQUESTS": 6, "MAX_RAW_CORRELATION_CALLS": 6,
+                       "MAX_RAG_SEARCHES": 6}}
+
+        def names():
+            return {tool["function"]["name"] for tool in service._available_tools(state)}
+
+        with patch.object(service.store, "execution_summary", return_value={"events": []}), \
+                patch.object(service.current_status, "workflow_context", return_value={
+                    "recent_discoveries": [], "qualifying_collector_call_ids": []}) as workflow:
+            self.assertTrue(service._raw_correlation_independent(state))
+            self.assertFalse(service._refresh_current_query_focus("request", state)["active"])
+            self.assertEqual(names(), {"record_current_check"})
+
+            state["current_check"] = {"required": True, "status": "pending"}
+            self.assertNotIn("analyze_raw_logs", names())
+            self.assertIn("search_knowledge", names())
+            self.assertIn("execute_collector", names())
+            focus = service._refresh_current_query_focus("request", state)
+            self.assertTrue(focus["active"])
+            self.assertEqual(focus["suggested_next_step"], "query_outcomes")
+            workflow.return_value["qualifying_collector_call_ids"] = ["call-1"]
+            self.assertEqual(service._refresh_current_query_focus("request", state)["suggested_next_step"],
+                             "record_attempt")
+
+            for status, required in (("attempted", True), ("skipped", True), ("not_required", False)):
+                state["current_check"] = {"required": required, "status": status}
+                self.assertFalse(service._refresh_current_query_focus("request", state)["active"])
+                self.assertIn("analyze_raw_logs", names())
+                self.assertIn("search_knowledge", names())
+
+            # Previously saved requests retain their historical-first scheduling.
+            state["investigation_context"]["investigation_priority"] = "historical_evidence"
+            state["current_check"] = {"required": True, "status": "pending"}
+            self.assertFalse(service._refresh_current_query_focus("request", state)["active"])
+            self.assertIn("analyze_raw_logs", names())
+
+    def test_no_progress_recovery_rebuilds_focused_input(self):
+        from copy import deepcopy
+        schema = {"type": "object", "properties": {"query": {"type": "string"}}}
+        contract = {"collector_id": "query", "name": "query", "version": "1",
+                    "execution_policy": "ai-assisted", "arguments_schema": schema}
+        target = {"name": "query", "version": "1", "policy": "ai-assisted",
+                  "description": "Query outcomes", "schema": schema}
+        skill_data = {"resolved_collector_contracts": [contract]}
+        question = "Check impact and historical evidence"
+        records = [
+            {"tool_type": "collector", "call_id": "current-1", "collector": "query",
+             "version": "1", "status": "COMPLETED", "run_id": "run-1", "arguments": {"query": "errors"},
+             "evidence": json.dumps({"evidence_ref": "collector:current-1", "result": {"data": [7]}})},
+            {"tool_type": "knowledge_search", "call_id": "rag-1", "collector": "search_knowledge",
+             "status": "COMPLETED", "evidence": json.dumps({"evidence_ref": "rag:1", "text": "Runbook"})},
+            {"tool_type": "collector", "call_id": "reject-1", "collector": "query", "status": "REJECTED",
+             "reason": "Duplicate query; reuse saved evidence."},
+        ]
+        state = {"investigation_context": {
+                    "conversation": [{"role": "user", "content": "Earlier user scope"},
+                                     {"role": "user", "content": question}],
+                    "no_progress_recovery_prompt": {"text": "[no_progress_recovery] Choose a useful action."}},
+                 "messages": [{"role": "system", "content": "Investigation instructions"},
+                              {"role": "user", "content": question},
+                              {"role": "assistant", "content": "REPETITIVE" * 10000},
+                              {"role": "tool", "tool_call_id": "old", "content": "OLD_TOOL_REPLY" * 10000}],
+                 "original_question": question, "catalog": {"query": target, "other": {**target, "name": "other"}},
+                 "no_progress_recovery": {"status": "offered"},
+                 "budget": 16000, "discovery_calls": 1, "execution_requests": 1,
+                 "evidence_aliases": {"collector:current-1": "E1", "rag:1": "E2"},
+                 "raw_correlation_continuations": {
+                     "C1": {"fingerprint": "f", "cursor": 1},
+                     "C2": {"fingerprint": "f", "cursor": 2}},
+                 "raw_correlation_results": {"f:1": 0},
+                 "redact_evidence": False}
+        original = deepcopy(state)
+        tools = [{"function": {"name": name}} for name in ("execute_collector", "analyze_raw_logs")]
+        with patch.object(service.store, "execution_summary", return_value={"events": records}), \
+                patch.object(service.skill_runtime, "model_context", return_value=("Skill instructions", skill_data)), \
+                patch.object(service.skill_runtime, "input_metadata", return_value={}), \
+                patch.object(service.investigation_context, "prepared", return_value={"incidents": [], "evidence": []}), \
+                patch.object(service, "_input_tokens", side_effect=lambda m, t, model: len(json.dumps(m)) // 3):
+            messages, preparation = service._prepare_loop_inputs("request", state, tools)
+
+        self.assertEqual(state, original)
+        self.assertEqual([message["role"] for message in messages], ["system", "user"])
+        self.assertIn("Skill instructions", messages[0]["content"])
+        text = messages[1]["content"]
+        self.assertIn(question, text)
+        self.assertIn("Runbook", text)
+        self.assertIn('"data":[7]', text)
+        self.assertIn("Duplicate query", text)
+        self.assertNotIn("REPETITIVE", text)
+        self.assertNotIn("OLD_TOOL_REPLY", text)
+        self.assertEqual(preparation["info"]["visible_evidence_labels"], ["E1", "E2"])
+        self.assertEqual(preparation["info"]["focused_recovery"]["planning_messages_removed"], 2)
+        focused = json.loads(preparation["focused_recovery_input"])
+        self.assertEqual([item["collector_id"] for item in focused["additional_collector_contracts"]], ["other"])
+        self.assertEqual(focused["unused_raw_log_continuation_arguments"], [{"continuation": "C2"}])
+
     def test_catalog_requires_policy_approval_enabled_schema_and_kind(self):
         eligible = self.collector()
         for kwargs in ({"policy": "manual"}, {"policy": "disabled"}, {"approved": False},

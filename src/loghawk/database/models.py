@@ -4,6 +4,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -133,13 +134,14 @@ auth_sessions = Table(
     Column("revoked_at", String),
 )
 Index("auth_sessions_userid", auth_sessions.c.userid)
+Index("ix_auth_sessions_created_at", auth_sessions.c.created_at)
 
 builtin_task_registry = Table(
     "builtin_task_registry", SERVER_METADATA,
     Column("name", String, primary_key=True),
     Column("version", String, nullable=False),
-    Column("task_kind", String, nullable=False),
-    Column("artifact_type", String, nullable=False),
+    Column("task_kind", String, nullable=False, server_default="collector"),
+    Column("artifact_type", String, nullable=False, server_default="python"),
     Column("display_name", String, nullable=False),
     Column("description", Text, nullable=False),
     Column("arguments_schema_json", Text, nullable=False),
@@ -180,7 +182,13 @@ llm_tool_requests = Table(
     Column("expires_at", String, nullable=False),
     Column("created_at", String, nullable=False),
     Column("updated_at", String, nullable=False),
+    Column("question_text", Text, nullable=True),
+    Column("response_text", Text, nullable=True),
+    Column("settings_json", Text, nullable=True),
 )
+Index("ix_rca_history_user_date", llm_tool_requests.c.userid, llm_tool_requests.c.created_at)
+Index("ix_llm_tool_requests_created_at", llm_tool_requests.c.created_at)
+
 llm_tool_calls = Table(
     "llm_tool_calls", SERVER_METADATA,
     Column("id", String, primary_key=True),
@@ -201,6 +209,49 @@ llm_tool_calls = Table(
     Column("completed_at", String, nullable=True),
 )
 
+Index("ix_llm_tool_calls_created_at", llm_tool_calls.c.created_at)
+
+rca_llm_invocations = Table(
+    "rca_llm_invocations", SERVER_METADATA,
+    Column("id", String, primary_key=True),
+    Column("request_id", String, ForeignKey("llm_tool_requests.id", ondelete="CASCADE"), nullable=False),
+    Column("explanation_attempt_id", String),
+    Column("stage", String, nullable=False),
+    Column("invocation_number", Integer, nullable=False),
+    Column("configured_model", String),
+    Column("returned_model", String),
+    Column("provider", String),
+    Column("settings_json", Text),
+    Column("started_at", String, nullable=False),
+    Column("completed_at", String),
+    Column("duration_ms", Float),
+    Column("status", String, nullable=False),
+    Column("error_text", Text),
+    Column("usage_json", Text),
+    Column("created_at", String, nullable=True),
+)
+Index("ix_rca_invocation_request", rca_llm_invocations.c.request_id, rca_llm_invocations.c.started_at)
+Index("ix_rca_llm_invocations_created_at", rca_llm_invocations.c.created_at)
+
+rca_evidence_views = Table(
+    "rca_evidence_views", SERVER_METADATA,
+    Column("id", String, primary_key=True),
+    Column("request_id", String, ForeignKey("llm_tool_requests.id", ondelete="CASCADE"), nullable=False),
+    Column("tool_call_id", String, ForeignKey("llm_tool_calls.id", ondelete="CASCADE")),
+    Column("invocation_id", String, ForeignKey("rca_llm_invocations.id", ondelete="CASCADE")),
+    Column("stage", String, nullable=False),
+    Column("created_at", String, nullable=False),
+    Column("saved_evidence_chars", Integer),
+    Column("input_chars", Integer),
+    Column("output_chars", Integer),
+    Column("effective_limit_chars", Integer),
+    Column("transformation_json", Text),
+    Column("model_evidence_text", Text),
+)
+Index("ix_rca_evidence_request", rca_evidence_views.c.request_id)
+Index("ix_rca_evidence_views_created_at", rca_evidence_views.c.created_at)
+
+
 task_runs = Table(
     "task_runs", SERVER_METADATA,
     Column("id", String, primary_key=True),
@@ -218,6 +269,7 @@ task_runs = Table(
 )
 Index("task_runs_user_started", task_runs.c.userid, task_runs.c.started_at)
 Index("task_runs_task_started", task_runs.c.task_id, task_runs.c.started_at)
+Index("ix_task_runs_created_at", task_runs.c.created_at)
 
 console_llm_history = Table(
     "console_llm_history", SERVER_METADATA,
@@ -228,6 +280,7 @@ console_llm_history = Table(
     Column("created_at", String, nullable=False),
 )
 Index("console_llm_history_user_created", console_llm_history.c.userid, console_llm_history.c.created_at)
+Index("ix_console_llm_history_created_at", console_llm_history.c.created_at)
 
 console_command_history = Table(
     "console_command_history", SERVER_METADATA,
@@ -238,23 +291,27 @@ console_command_history = Table(
     Column("created_at", String, nullable=False),
 )
 Index("console_command_history_user_terminal_created", console_command_history.c.userid, console_command_history.c.terminal_id, console_command_history.c.created_at)
+Index("ix_console_command_history_created_at", console_command_history.c.created_at)
 
-Table(
+cli_command_history = Table(
     "cli_command_history", CONSOLE_METADATA,
     Column("id", Integer, primary_key=True, autoincrement=True),
     Column("userid", String, nullable=True),
     Column("terminal_id", String, nullable=False),
     Column("command", Text, nullable=False),
-    Column("created_at", String, nullable=False),
+    Column("created_at", String, nullable=False, server_default="CURRENT_TIMESTAMP"),
 )
-Table(
+Index("ix_cli_command_history_created_at", cli_command_history.c.created_at)
+
+llm_conversation_history = Table(
     "llm_conversation_history", CONSOLE_METADATA,
     Column("id", Integer, primary_key=True, autoincrement=True),
     Column("userid", String, nullable=True),
     Column("role", String, nullable=False),
     Column("content", Text, nullable=False),
-    Column("created_at", String, nullable=False),
+    Column("created_at", String, nullable=False, server_default="CURRENT_TIMESTAMP"),
 )
+Index("ix_llm_conversation_history_created_at", llm_conversation_history.c.created_at)
 
 Table(
     "config_sets", SERVER_METADATA,
@@ -292,6 +349,7 @@ runs = Table(
     Column("error", Text),
 )
 Index("pipeline_runs_pipeline_started", runs.c.pipeline_id, runs.c.started_at)
+Index("ix_pipeline_runs_created_at", runs.c.created_at)
 # Partial indexes are supported by SQLite and PostgreSQL and prevent duplicate active runs.
 Index(
     "one_active_run_per_pipeline",
@@ -668,3 +726,52 @@ Index("skills_owner_category_updated", skills.c.userid, skills.c.category, skill
 Index("skill_revisions_status", skill_revisions.c.skill_id,
       skill_revisions.c.status, skill_revisions.c.number)
 Index("skill_events_created", skill_events.c.skill_id, skill_events.c.created_at)
+
+
+# Evidence type definitions are independent of uploaded evidence and its owner.
+rca_evidence_types = Table(
+    "rca_evidence_types", SERVER_METADATA,
+    Column("id", String, primary_key=True),
+    Column("userid", String, nullable=False),
+    Column("name", String, nullable=False),
+    Column("name_key", String, nullable=False),
+    Column("head_revision_id", String, nullable=False),
+    Column("cloned_from_type_id", String),
+    Column("cloned_from_revision_id", String),
+    Column("created_at", String, nullable=False),
+    Column("updated_at", String, nullable=False),
+    Column("deleted_at", String),
+)
+Index(
+    "uq_rca_evidence_type_active_name",
+    rca_evidence_types.c.userid, rca_evidence_types.c.name_key,
+    unique=True,
+    sqlite_where=rca_evidence_types.c.deleted_at.is_(None),
+    postgresql_where=rca_evidence_types.c.deleted_at.is_(None),
+)
+
+rca_evidence_type_revisions = Table(
+    "rca_evidence_type_revisions", SERVER_METADATA,
+    Column("id", String, primary_key=True),
+    Column("type_id", String, ForeignKey("rca_evidence_types.id"), nullable=False),
+    Column("number", Integer, nullable=False),
+    Column("base_revision_id", String),
+    Column("definition_json", Text, nullable=False),
+    Column("content_sha256", String, nullable=False),
+    Column("created_by", String, nullable=False),
+    Column("created_at", String, nullable=False),
+    UniqueConstraint("type_id", "number", name="uq_rca_evidence_type_revision_number"),
+)
+
+rca_evidence_type_events = Table(
+    "rca_evidence_type_events", SERVER_METADATA,
+    Column("id", String, primary_key=True),
+    Column("type_id", String, ForeignKey("rca_evidence_types.id"), nullable=False),
+    Column("revision_id", String, ForeignKey("rca_evidence_type_revisions.id"), nullable=False),
+    Column("actor_userid", String, nullable=False),
+    Column("action", String, nullable=False),
+    Column("details_json", Text, nullable=False),
+    Column("created_at", String, nullable=False),
+)
+Index("rca_evidence_type_events_created", rca_evidence_type_events.c.type_id,
+      rca_evidence_type_events.c.created_at)

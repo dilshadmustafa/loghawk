@@ -12,6 +12,22 @@ from loghawk.database.models import metadata_for_role
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def reflection_signature(value):
+    """Normalize reflected SQL types and predicates; ignore only row ordering."""
+    def normalize(item):
+        if isinstance(item, dict):
+            return {key: normalize(entry) for key, entry in sorted(item.items())}
+        if isinstance(item, (list, tuple)):
+            # Column order within a composite constraint or index is significant.
+            return [normalize(entry) for entry in item]
+        if item is None or isinstance(item, (str, int, float, bool)):
+            return item
+        return str(item)
+
+    normalized = normalize(value)
+    return sorted(normalized, key=repr) if isinstance(normalized, list) else normalized
+
+
 class DatabaseMigrations(unittest.TestCase):
     def setUp(self):
         self.engine = create_engine("sqlite:///:memory:")
@@ -41,18 +57,35 @@ class DatabaseMigrations(unittest.TestCase):
         return {col["name"]: col for col in inspect(self.conn).get_columns(table)}
 
     def check_current(self, role):
-        schema = metadata_for_role(role)
-        expected = set(schema.tables)
-        # Migration 0018 adds two history tables and three fields outside models.py.
-        if role == "server":
-            expected.update(("rca_llm_invocations", "rca_evidence_views"))
-        self.assertEqual(set(inspect(self.conn).get_table_names()), expected | {"alembic_version"})
-        for name, table in schema.tables.items():
-            fields = {col.name: col.nullable for col in table.c}
-            if name == "llm_tool_requests":
-                fields.update(question_text=True, response_text=True, settings_json=True)
-            self.assertEqual({k: col["nullable"] for k, col in self.columns(name).items()}, fields, name)
+        """Compare the migrated schema with tables created from current metadata."""
+        engine = create_engine("sqlite:///:memory:")
+        try:
+            with engine.connect() as reference:
+                metadata_for_role(role).create_all(reference)
+                expected = inspect(reference)
+                actual = inspect(self.conn)
+                tables = set(expected.get_table_names())
+                self.assertEqual(set(actual.get_table_names()), tables | {"alembic_version"})
+                for table in sorted(tables):
+                    for method in ("get_columns", "get_pk_constraint", "get_foreign_keys",
+                                   "get_unique_constraints", "get_check_constraints", "get_indexes"):
+                        self.assertEqual(
+                            reflection_signature(getattr(actual, method)(table)),
+                            reflection_signature(getattr(expected, method)(table)),
+                            f"{role}: {table}.{method}",
+                        )
+        finally:
+            engine.dispose()
         self.assertEqual(self.sql("PRAGMA integrity_check").scalar_one(), "ok")
+        self.assertEqual(self.sql("PRAGMA foreign_key_check").all(), [])
+
+    def test_schema_parity_detects_missing_index(self):
+        self.upgrade("0032_evidence_types")
+        with self.assertRaises(AssertionError) as failure:
+            self.check_current("server")
+        self.assertIn("rca_incident_sources.get_indexes", str(failure.exception))
+        self.upgrade()
+        self.check_current("server")
 
     def test_fresh_server(self):
         self.upgrade()
@@ -83,6 +116,12 @@ class DatabaseMigrations(unittest.TestCase):
         self.assertTrue(self.columns("rca_evidence_sources")["investigation_id"]["nullable"])
         self.upgrade("0024_shared_evidence_source_membership")
         self.assertNotIn("investigation_id", self.columns("rca_evidence_sources"))
+        self.upgrade("0032_evidence_types")
+        for table in ("rca_incident_sources", "rca_investigation_sources"):
+            self.assertNotIn(table + "_created_at", {
+                item["name"] for item in inspect(self.conn).get_indexes(table)})
+        # Simulate an installation that already has one of the correct indexes.
+        self.sql("CREATE INDEX rca_incident_sources_created_at ON rca_incident_sources (created_at)")
         self.upgrade()
         self.assertEqual(self.sql("SELECT investigation_id,source_id FROM rca_investigation_sources").all(),
                          [("i", "s")])

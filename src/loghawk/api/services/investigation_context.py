@@ -44,7 +44,7 @@ def capture(key,userid,request_id,question,redact,conversation=None,skill_names=
                  "conclusion_review_prompt": capture_prompt("investigation/conclusion_review.txt"),
                  "current_status_policy": current_status.policy(),
                  "current_check_enforcement_version": 2,
-                 "investigation_priority": "historical_evidence",
+                 "investigation_priority": "historical_then_current",
                  "current_check_skip_validation_version": 1,
                  "raw_continuation_recovery_version": 1,
                  "current_query_focus_version": 1,

@@ -386,14 +386,22 @@ def _current_outcome_phase(state):
 
 
 def _refresh_current_query_focus(request_id, state):
-    """Focus new requests after metric discovery; never execute a query here."""
+    """Focus pending current-outcome work under the captured scheduling policy."""
     snapshot = state.get("investigation_context") or {}
     focus = {"active": False}
     if snapshot.get("current_query_focus_version") == 1 and _current_outcome_phase(state):
         workflow = current_status.workflow_context(
             snapshot, state.get("current_check"),
             store.execution_summary(request_id)["events"], store.now())
-        if workflow and workflow.get("recent_discoveries"):
+        if snapshot.get("investigation_priority") == "historical_then_current":
+            workflow = workflow or {}
+            focus = {
+                "active": True,
+                "suggested_next_step": ("record_attempt" if workflow.get("qualifying_collector_call_ids")
+                                        else "query_outcomes"),
+                "discovery_call_ids": [item["call_id"] for item in workflow.get("recent_discoveries", [])],
+            }
+        elif workflow and workflow.get("recent_discoveries"):
             focus = {"active": True,
                      "suggested_next_step": workflow["suggested_next_step"],
                      "discovery_call_ids": [item["call_id"] for item in workflow["recent_discoveries"]]}
@@ -668,10 +676,12 @@ def _available_tools(state):
                 or state.get("raw_correlation_remaining_seconds", 0) <= 0):
             extra = [tool for tool in extra if tool["function"]["name"] != "analyze_raw_logs"]
         if _current_outcome_phase(state):
-            # Live collection remains required. New scheduling permits independent
-            # saved-log analysis; RAG stays deferred during the current objective.
             allowed = {"record_current_check", "finish_investigation"}
-            if (_raw_correlation_independent(state)
+            if state["investigation_context"].get("investigation_priority") == "historical_then_current":
+                # The initial automatic pass is independent. Resume additional raw
+                # analysis after the checkpoint; allow RAG to obtain missing inputs.
+                allowed.add("search_knowledge")
+            elif (_raw_correlation_independent(state)
                     and not state.get("current_query_focus", {}).get("active")):
                 allowed.add("analyze_raw_logs")
             extra = [tool for tool in extra if tool["function"]["name"] in allowed]
@@ -788,6 +798,39 @@ def _discover(state, arguments):
         result["notice"] = "Some contracts exceed the result/context budget; increase the configured limits to discover them."
     state["catalog"].update(selected)
     return json.dumps(result, ensure_ascii=False)
+
+
+def _deduplicate_skill_discovery_contracts(messages, discovery_ids, skill_data):
+    """Remove only schemas already supplied by an identical activated skill contract."""
+    supplied = {
+        item["collector_id"]: item
+        for item in (skill_data or {}).get("resolved_collector_contracts", [])
+    }
+    removed = 0
+    for message in messages:
+        if message.get("role") != "tool" or message.get("tool_call_id") not in discovery_ids:
+            continue
+        try:
+            payload = json.loads(message["content"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict) or not isinstance(payload.get("collectors"), list):
+            continue
+        changed = False
+        for item in payload["collectors"]:
+            if not isinstance(item, dict) or not isinstance(item.get("arguments_schema"), dict):
+                continue
+            contract = supplied.get(item.get("collector_id"))
+            if contract is None or any(item.get(field) != contract.get(field) for field in
+                                       ("version", "execution_policy", "arguments_schema")):
+                continue
+            item.pop("arguments_schema")
+            item["argument_schema_source"] = "activated_skill_contract"
+            changed = True
+            removed += 1
+        if changed:
+            message["content"] = _json(payload)
+    return removed
 
 
 def _discovery_outline(text):
@@ -1436,10 +1479,10 @@ def _analyze_raw_logs(request_id, state, arguments, deadline):
     snapshot = state["investigation_context"]
     aliases = state["evidence_aliases"]
     if _refresh_current_query_focus(request_id, state)["active"]:
-        raise ValueError("Current-query focus is active: inspect the discovered application metric, "
-                         "discover an eligible query collector and collect recent outcomes, or record "
-                         "a supported blocker. Attached raw-log analysis is temporarily deferred; "
-                         "no raw-log model call was started.")
+        raise ValueError("Current-query focus is active: use a supplied eligible application-outcome "
+                         "collector contract, or discover a missing contract, and collect recent outcomes "
+                         "or record a supported blocker. Additional attached raw-log analysis is temporarily "
+                         "deferred; no raw-log model call was started.")
     checked = validate_arguments(raw_correlation.ANALYZE_RAW_LOGS_SCHEMA, arguments)
     cursor = 0
     scope_args = checked
@@ -2156,6 +2199,48 @@ def _older_tool_reasoning(messages, call_ids, rejected, recorded):
     return None
 
 
+def _focused_recovery_context(state, tools, skill_data, recorded_events):
+    """Rebuild actionable recovery metadata from server-owned request records."""
+    offered = {tool["function"]["name"] for tool in tools}
+    supplied = {item["collector_id"]: item
+                for item in (skill_data or {}).get("resolved_collector_contracts", [])}
+    contracts = []
+    if "execute_collector" in offered:
+        for key, target in state["catalog"].items():
+            item = {"collector_id": key, "name": target["name"], "version": target["version"],
+                    "execution_policy": target["policy"], "description": redact(target["description"]),
+                    "arguments_schema": redact(target["schema"])}
+            contract = supplied.get(key)
+            if contract is not None and all(item[field] == contract.get(field) for field in
+                                            ("version", "execution_policy", "arguments_schema")):
+                continue
+            contracts.append(item)
+    rejected = [event for event in recorded_events if event.get("status") == "REJECTED"]
+    recent_rejections = [{
+        "call_id": event["call_id"], "tool": event["collector"],
+        "reason": str(event.get("reason") or "")[:1600],
+        "reason_truncated": len(str(event.get("reason") or "")) > 1600,
+    } for event in rejected[-3:]]
+    continuations = []
+    if "analyze_raw_logs" in offered:
+        consumed = state.get("raw_correlation_results", {})
+        for identifier, selection in state.get("raw_correlation_continuations", {}).items():
+            batch_key = selection["fingerprint"] + ":" + str(selection["cursor"])
+            if batch_key not in consumed:
+                continuations.append({"continuation": identifier})
+    previous = [message.get("content", "") for message in
+                state["investigation_context"].get("conversation", []) if message.get("role") == "user"][:-1]
+    return _audit_copy({
+        "additional_collector_contracts": contracts,
+        "recent_rejections": recent_rejections,
+        "older_rejections_omitted": max(0, len(rejected) - 3),
+        "unused_raw_log_continuation_arguments": continuations,
+        "previous_user_messages": json.loads(bounded_json(previous, 1024)),
+        "notice": ("Saved tool outcomes and raw-log reports are supplied separately. "
+                   "Choose one useful offered action; reuse existing results and contracts."),
+    }, state.get("redact_evidence", True))
+
+
 def _prepare_loop_inputs(request_id, state, tools):
     base = deepcopy(state["messages"])
     skill_instructions, skill_data = skill_runtime.model_context(
@@ -2163,6 +2248,8 @@ def _prepare_loop_inputs(request_id, state, tools):
     if skill_data is not None:
         skill_data = _audit_copy(skill_data, state.get("redact_evidence", True))
     discovery_ids = set(state.get("discovery_ids", []))
+    skill_contract_duplicates_removed = _deduplicate_skill_discovery_contracts(
+        base, discovery_ids, skill_data)
     discovery_compacted = 0
     snapshot = state.get("investigation_context")
     aliases = state.get("evidence_aliases") if snapshot else None
@@ -2171,6 +2258,12 @@ def _prepare_loop_inputs(request_id, state, tools):
                if m.get("role") == "tool" and m.get("tool_call_id") in call_ids}
     recorded_events = store.execution_summary(request_id)["events"]
     recorded_by_id = {event["call_id"]: event for event in recorded_events}
+    focused_recovery = None
+    recovery_history_messages_removed = 0
+    if snapshot and _no_progress_recovery_active(state):
+        focused_recovery = _focused_recovery_context(state, tools, skill_data, recorded_events)
+        recovery_history_messages_removed = len(base) - 2
+        base = [base[0], {"role": "user", "content": state["original_question"]}]
     rejected = state.get("rejected_execution_calls", {})
     rejection_counts = {}
     rejected_batches_compacted = 0
@@ -2242,6 +2335,9 @@ def _prepare_loop_inputs(request_id, state, tools):
         workflow = current_status.workflow_context(
             snapshot, state.get("current_check"), recorded_events, store.now())
         if workflow is not None:
+            if snapshot.get("investigation_priority") == "historical_then_current":
+                workflow["suggested_next_step"] = ("record_attempt" if workflow.get("qualifying_collector_call_ids")
+                                                   else "query_outcomes")
             workflow = _audit_copy(workflow, state.get("redact_evidence", True))
     available = {event["call_id"]: event for event in recorded_events
                  if event["call_id"] in present and event.get("evidence")
@@ -2249,6 +2345,9 @@ def _prepare_loop_inputs(request_id, state, tools):
     ordered_ids = list(dict.fromkeys(call_ids[m["tool_call_id"]] for m in base
                        if m.get("role") == "tool" and m.get("tool_call_id") in call_ids))
     events = [available[key] for key in ordered_ids if key in available]
+    if focused_recovery is not None:
+        events = [event for event in recorded_events if event.get("evidence")
+                  and event.get("tool_type") in {"collector", "knowledge_search"}]
     ledger_rows = _collector_outcome_ledger(recorded_events,
                                             redact_evidence=state.get("redact_evidence", True))
     ledger_source_count = len(ledger_rows)
@@ -2356,7 +2455,7 @@ def _prepare_loop_inputs(request_id, state, tools):
                         not _raw_correlation_independent(state)
                         or state.get("current_query_focus", {}).get("active", False)),
                     "current_query_focus": state.get("current_query_focus", {"active": False}),
-                    "runbook_search_deferred": True,
+                    "runbook_search_deferred": snapshot.get("investigation_priority") != "historical_then_current",
                     "server_utc": store.now()})
             messages[0]["content"] += "\nRemaining request budgets: " + _json({
                 "model_turns_including_this": max(0, _limit(state, "MAX_MODEL_TURNS") - state.get("model_turns", 0)),
@@ -2376,6 +2475,11 @@ def _prepare_loop_inputs(request_id, state, tools):
             # Old pending requests may already have an appended context preview.
             question = state.get("original_question", latest["content"].split(CONTEXT_MARKER)[0])
             latest["content"] = question + CONTEXT_MARKER + _json(prepared_context)
+        if focused_recovery is not None:
+            latest = next(m for m in reversed(messages) if m["role"] == "user")
+            latest["content"] += ("\nFocused recovery context (recorded data):\n" + _json(focused_recovery)
+                                  + "\nSaved collector and knowledge evidence (data):\n"
+                                  + _json([json.loads(view["text"]) for view in views]))
         ledger = ledger_text()
         if ledger:
             latest = next(m for m in reversed(messages) if m["role"] == "user")
@@ -2421,6 +2525,16 @@ def _prepare_loop_inputs(request_id, state, tools):
     preparation["info"]["no_progress_recovery"] = deepcopy(state.get("no_progress_recovery"))
     preparation["info"]["no_progress_finalization"] = state.get("no_progress_finalization")
     preparation["info"]["discovery_replies_compacted"] = discovery_compacted
+    preparation["info"]["skill_contract_duplicates_removed"] = skill_contract_duplicates_removed
+    if focused_recovery is not None:
+        preparation["info"]["focused_recovery"] = {
+            "planning_messages_removed": recovery_history_messages_removed,
+            "saved_evidence_views": len(preparation["views"]),
+            "additional_collector_contracts": len(focused_recovery["additional_collector_contracts"]),
+            "recent_rejections": len(focused_recovery["recent_rejections"]),
+            "unused_continuations": len(focused_recovery["unused_raw_log_continuation_arguments"]),
+        }
+        preparation["focused_recovery_input"] = _json(focused_recovery)
     preparation["info"]["discovery_recovery_active"] = _discovery_recovery_active(state)
     if _discovery_recovery_active(state):
         preparation["info"]["reused_discovery_tool_call_id"] = state.get("discovery_recovery_prior_call_id")
@@ -2451,6 +2565,14 @@ def _record_prepared_inputs(request_id, invocation_id, preparation, snapshot, *,
             None, text, len(text),
             {"source": "focused final assessment payload",
              "finalization": info["finalization"],
+             "sensitive_value_redaction_enabled": redact_evidence})
+    if preparation.get("focused_recovery_input"):
+        text = preparation["focused_recovery_input"]
+        store.record_evidence_view(
+            request_id, None, invocation_id, stage + "_recovery_input",
+            None, text, len(text),
+            {"source": "focused no-progress recovery metadata; not incident evidence",
+             "focused_recovery": info["focused_recovery"],
              "sensitive_value_redaction_enabled": redact_evidence})
     if preparation.get("skill_input"):
         text = preparation["skill_input"]
