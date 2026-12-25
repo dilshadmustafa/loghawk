@@ -21,7 +21,15 @@ from loghawk.api.services import remediation_verification as verification_contra
 
 ACTIVE = ("QUEUED", "PLANNING")
 MANAGERS = {"Administrator", "Power User"}
-LEASE_SECONDS = 120
+LEASE_EXPIRED_REASON = (
+    "Planning interrupted because the worker lease expired before another renewal was recorded. "
+    "Generate a new revision to continue."
+)
+QUEUED_LEASE_EXPIRED_REASON = (
+    "Planning interrupted because the queued revision was not claimed before its lease expired. "
+    "Generate a new revision to continue."
+)
+LEGACY_LEASE_EXPIRED_REASON = "Planning was interrupted before completion. Generate a new revision to continue."
 DB_ATTEMPTS = 2
 LOG = logging.getLogger(__name__)
 
@@ -69,8 +77,20 @@ def digest(value):
     return sha256(encode(value).encode("utf-8")).hexdigest()
 
 
-def _expiry(seconds=LEASE_SECONDS):
-    return (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
+def planning_lease_settings():
+    """Return the API process's validated planning worker timing settings."""
+    from loghawk import config
+
+    return {
+        "heartbeat_seconds": config.LH_REMEDIATION_PLANNING_HEARTBEAT_SECONDS,
+        "lease_seconds": config.LH_REMEDIATION_PLANNING_LEASE_SECONDS,
+    }
+
+
+def _expiry(seconds=None):
+    if seconds is None:
+        seconds = planning_lease_settings()["lease_seconds"]
+    return (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat(timespec="microseconds")
 
 
 def _plan(db, plan_id, user, *, write=False):
@@ -99,18 +119,49 @@ def _public_revision(row, *, progress=False):
     return result
 
 
+def interruption_error_details(error):
+    """Keep the underlying error and code without SQL text or bound parameters."""
+    cause = error
+    for _ in range(4):
+        original = getattr(cause, "orig", None)
+        if original is not None:
+            cause = original
+            break
+        if cause.__cause__ is None:
+            break
+        cause = cause.__cause__
+    details = {
+        "error_type": type(cause).__name__,
+        "error_message": (str(cause) or type(cause).__name__)[:1000],
+    }
+    if getattr(cause, "sqlite_errorcode", None) is not None:
+        details["sqlite_errorcode"] = cause.sqlite_errorcode
+        details["sqlite_errorname"] = getattr(cause, "sqlite_errorname", None)
+    return details
+
+
+def _record_interruption_event(db, revision_id, timestamp, title, reason, row, details):
+    data = {**details, "reason": reason, "last_heartbeat_at": row["heartbeat_at"],
+            "lease_expires_at": row["lease_expires_at"]}
+    db.execute(
+        "INSERT INTO remediation_plan_events "
+        "(id,revision_id,kind,status,title,details_json,created_at,completed_at) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        (uuid4().hex, revision_id, "control", "INTERRUPTED", title, encode(data), timestamp, timestamp),
+    )
+
+
 @_retry_db_busy
 def expire_stale():
-    """Expire only abandoned leases; another API process's live attempt is untouched."""
+    """Expire only abandoned leases and retain an auditable observation."""
     timestamp = utc_now()
-    reason = "Planning was interrupted before completion. Generate a new revision to continue."
     # Close the read transaction before opening a cleanup write transaction.
     with connect("server") as db:
         stale = db.execute(
-            "SELECT id FROM remediation_plan_revisions "
-            "WHERE status IN ('QUEUED','PLANNING') AND lease_expires_at < ? LIMIT 1",
+            "SELECT id,status,heartbeat_at,lease_expires_at FROM remediation_plan_revisions "
+            "WHERE status IN ('QUEUED','PLANNING') AND lease_expires_at < ?",
             (timestamp,),
-        ).fetchone()
+        ).fetchall()
         unfinished = db.execute(
             "SELECT e.id FROM remediation_plan_events e JOIN remediation_plan_revisions r "
             "ON r.id=e.revision_id WHERE e.status='RUNNING' AND r.status='INTERRUPTED' LIMIT 1"
@@ -118,17 +169,61 @@ def expire_stale():
     if not stale and not unfinished:
         return
     with connect("server") as db:
-        db.execute(
-            "UPDATE remediation_plan_revisions SET status='INTERRUPTED', stop_reason=?, completed_at=? "
-            "WHERE status IN ('QUEUED','PLANNING') AND lease_expires_at < ?",
-            (reason, timestamp, timestamp),
-        )
+        for row in stale:
+            queued = row["status"] == "QUEUED"
+            reason = QUEUED_LEASE_EXPIRED_REASON if queued else LEASE_EXPIRED_REASON
+            updated = db.execute(
+                "UPDATE remediation_plan_revisions SET status='INTERRUPTED', stop_reason=?, completed_at=? "
+                "WHERE id=? AND status=? AND lease_expires_at=? AND lease_expires_at < ?",
+                (reason, timestamp, row["id"], row["status"], row["lease_expires_at"], timestamp),
+            )
+            if updated.rowcount == 1:
+                _record_interruption_event(
+                    db, row["id"], timestamp, "Queued lease expired" if queued else "Planning lease expired",
+                    reason, row, {"reason_code": "queued_lease_expired" if queued else "lease_expired",
+                                  "previous_status": row["status"], "detected_at": timestamp},
+                )
         db.execute(
             "UPDATE remediation_plan_events SET status='INTERRUPTED', completed_at=? "
             "WHERE status='RUNNING' AND revision_id IN "
             "(SELECT id FROM remediation_plan_revisions WHERE status='INTERRUPTED')",
             (timestamp,),
         )
+
+
+@_retry_db_busy
+def record_interruption(revision_id, token, *, reason, details):
+    """Record an owned worker failure, or enrich an already expired attempt.
+
+    A completed, cancelled, or replaced attempt is never overwritten. A generic
+    expiry observation can be enriched once by the worker that owned the lease.
+    """
+    timestamp = utc_now()
+    with connect("server") as db:
+        condition = "status='PLANNING'"
+        parameters = [reason, timestamp, revision_id, token]
+        if reason not in {LEASE_EXPIRED_REASON, LEGACY_LEASE_EXPIRED_REASON}:
+            condition += (" OR (status='INTERRUPTED' AND stop_reason IN (?,?))")
+            parameters.extend((LEASE_EXPIRED_REASON, LEGACY_LEASE_EXPIRED_REASON))
+        updated = db.execute(
+            "UPDATE remediation_plan_revisions SET status='INTERRUPTED', stop_reason=?, "
+            "completed_at=COALESCE(completed_at,?) WHERE id=? AND lease_token=? AND (" + condition + ")",
+            parameters,
+        )
+        if updated.rowcount != 1:
+            return False
+        row = db.execute(
+            "SELECT heartbeat_at,lease_expires_at FROM remediation_plan_revisions WHERE id=?",
+            (revision_id,),
+        ).fetchone()
+        db.execute(
+            "UPDATE remediation_plan_events SET status='INTERRUPTED',completed_at=? "
+            "WHERE revision_id=? AND status='RUNNING'",
+            (timestamp, revision_id),
+        )
+        _record_interruption_event(db, revision_id, timestamp, "Planning interruption recorded",
+                                   reason, row, details)
+    return True
 
 
 def existing_submission(submission_id, submission_hash, user):
@@ -261,16 +356,49 @@ def raise_if_inactive(revision_id, token):
 
 
 @_retry_db_busy
+def _renew_planning_lease(revision_id, token, *, evidence_json=None):
+    """Renew an owned lease using a conditional update and ordinary transaction."""
+    for _ in range(5):
+        with connect("server") as db:
+            row = db.execute(
+                "SELECT lease_expires_at FROM remediation_plan_revisions "
+                "WHERE id=? AND lease_token=? AND status='PLANNING'",
+                (revision_id, token),
+            ).fetchone()
+            if not row or not row["lease_expires_at"]:
+                return False
+            previous_expiry = row["lease_expires_at"]
+            expiry = datetime.fromisoformat(previous_expiry)
+            timestamp = utc_now()
+            if expiry <= datetime.fromisoformat(timestamp):
+                return False
+
+            assignments = "heartbeat_at=?, lease_expires_at=?"
+            values = [timestamp, _expiry()]
+            if evidence_json is not None:
+                assignments += ", planning_evidence_json=?"
+                values.append(evidence_json)
+            values.extend((revision_id, token, previous_expiry))
+            updated = db.execute(
+                f"UPDATE remediation_plan_revisions SET {assignments} "
+                "WHERE id=? AND lease_token=? AND status='PLANNING' AND lease_expires_at=?",
+                values,
+            )
+            if updated.rowcount != 1:
+                # Another action may have renewed the same lease. Read its
+                # current value and retry without overwriting newer ownership.
+                continue
+            # An ordinary UPDATE may wait for a writer lock. Never commit a
+            # renewal (or evidence checkpoint) after its previous lease expired.
+            if expiry <= datetime.fromisoformat(utc_now()):
+                db.rollback()
+                return False
+            return True
+    raise DatabaseBusy("Remediation planning lease changed concurrently; retry within its valid lease.")
+
+
 def heartbeat(revision_id, token):
-    with connect("server") as db:
-        db.execute("BEGIN IMMEDIATE")
-        timestamp = utc_now()
-        updated = db.execute(
-            "UPDATE remediation_plan_revisions SET heartbeat_at=?, lease_expires_at=? "
-            "WHERE id=? AND lease_token=? AND status='PLANNING' AND lease_expires_at>?",
-            (timestamp,_expiry(),revision_id,token,timestamp),
-        )
-    return updated.rowcount == 1
+    return _renew_planning_lease(revision_id, token)
 
 
 @_retry_db_busy
@@ -302,18 +430,9 @@ def event(revision_id, token, kind, title, details, *, status="RUNNING", event_i
     return key
 
 
-@_retry_db_busy
 def checkpoint(revision_id, token, planning_evidence):
     """Persist newly retrieved evidence and provenance while retaining lease ownership."""
-    with connect("server") as db:
-        db.execute("BEGIN IMMEDIATE")
-        timestamp = utc_now()
-        result = db.execute(
-            "UPDATE remediation_plan_revisions SET planning_evidence_json=?,heartbeat_at=?,lease_expires_at=? "
-            "WHERE id=? AND lease_token=? AND status='PLANNING' AND lease_expires_at>?",
-            (encode(planning_evidence),timestamp,_expiry(),revision_id,token,timestamp),
-        )
-    if result.rowcount != 1:
+    if not _renew_planning_lease(revision_id, token, evidence_json=encode(planning_evidence)):
         raise Conflict("This planning attempt no longer owns its revision.")
 
 

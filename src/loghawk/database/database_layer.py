@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import logging
 from pathlib import Path
 import re
 from threading import RLock
 
 from alembic import command
+from alembic.autogenerate import compare_metadata
 from alembic.config import Config
-from sqlalchemy import Engine, create_engine, event, inspect, text
+from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from sqlalchemy import CheckConstraint, Engine, create_engine, event, inspect, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 
 class DatabaseIntegrityError(Exception):
@@ -25,6 +29,7 @@ class DatabaseIntegrityError(Exception):
 _ENGINES: dict[str, Engine] = {}
 _MIGRATED: set[str] = set()
 _LOCK = RLock()
+logger = logging.getLogger(__name__)
 
 
 class _Result:
@@ -73,11 +78,40 @@ class _Connection:
         except IntegrityError as exc:
             raise DatabaseIntegrityError(str(exc.orig), exc) from exc
 
+    def _recover_failed_commit(self, error):
+        """Prevent a failed physical transaction from reentering the pool."""
+        connection = self._connection
+        if connection.closed or connection.invalidated:
+            return
+        url = connection.engine.url
+        in_memory = (connection.dialect.name == "sqlite"
+                     and (url.database in {None, "", ":memory:", "file::memory:"}
+                          or url.query.get("mode") == "memory"))
+        if in_memory:
+            # Discarding the sole in-memory SQLite connection loses its database.
+            # SQLAlchemy may consider the failed transaction inactive while the
+            # physical SQLite transaction is still open. Roll back both states.
+            try:
+                driver = connection.connection.driver_connection
+                driver.rollback()
+                connection.rollback()
+                if not driver.in_transaction:
+                    return
+            except Exception:
+                logger.warning("Failed to clean up an in-memory database transaction", exc_info=True)
+        # SQLite COMMIT can fail with SQLITE_BUSY while retaining an active
+        # transaction. Invalidating the physical connection prevents a later
+        # caller from accidentally continuing or committing that transaction.
+        connection.invalidate(error)
+
     def commit(self):
         try:
             self._connection.commit()
-        except IntegrityError as exc:
-            raise DatabaseIntegrityError(str(exc.orig), exc) from exc
+        except SQLAlchemyError as exc:
+            self._recover_failed_commit(exc)
+            if isinstance(exc, IntegrityError):
+                raise DatabaseIntegrityError(str(exc.orig), exc) from exc
+            raise
 
     def rollback(self):
         self._connection.rollback()
@@ -155,8 +189,119 @@ def get_engine(role: str) -> Engine:
         return engine
 
 
+def _compare_fresh_defaults(context, _inspected_column, _metadata_column,
+                            inspected_default, _metadata_default, rendered_default):
+    # SQLite reflection can wrap the SQL empty-string literal in parentheses.
+    # Alembic's default comparator treats those equivalent spellings differently.
+    if (context.dialect.name == "sqlite"
+            and inspected_default in ("('')", "''") and rendered_default in ("", "''")):
+        return False
+    return None
+
+
+def _validate_fresh_schema(connection, role: str) -> None:
+    """Validate created tables, constraints and indexes before writing a revision."""
+    from loghawk.database.models import metadata_for_role
+
+    metadata = metadata_for_role(role)
+    inspector = inspect(connection)
+    if set(inspector.get_table_names()) != set(metadata.tables):
+        raise RuntimeError("Fresh database table inventory differs from models.py.")
+    migration_context = MigrationContext.configure(connection, opts={
+        "compare_type": True,
+        "compare_server_default": _compare_fresh_defaults,
+    })
+    differences = compare_metadata(migration_context, metadata)
+    if differences:
+        raise RuntimeError(f"Fresh database schema differs from models.py: {differences!r}")
+
+    dialect = connection.dialect.name
+    for table in metadata.tables.values():
+        if (inspector.get_pk_constraint(table.name)["constrained_columns"]
+                != list(table.primary_key.columns.keys())):
+            raise RuntimeError(f"Fresh database primary key mismatch in {table.name}.")
+        expected_checks = sorted(constraint.name or "" for constraint in table.constraints
+                                 if isinstance(constraint, CheckConstraint))
+        actual_checks = sorted(constraint.get("name") or ""
+                               for constraint in inspector.get_check_constraints(table.name))
+        if expected_checks != actual_checks:
+            raise RuntimeError(f"Fresh database check constraint mismatch in {table.name}.")
+        expected_partial = {index.name for index in table.indexes
+                            if index.dialect_options[dialect].get("where") is not None}
+        actual_partial = {index["name"] for index in inspector.get_indexes(table.name)
+                          if index.get("dialect_options", {}).get(dialect + "_where") is not None}
+        if expected_partial != actual_partial:
+            raise RuntimeError(f"Fresh database partial index mismatch in {table.name}.")
+
+    if dialect == "sqlite":
+        if connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() != 1:
+            raise RuntimeError("Fresh database requires SQLite foreign-key enforcement.")
+        if connection.exec_driver_sql("PRAGMA integrity_check").all() != [("ok",)]:
+            raise RuntimeError("Fresh SQLite database integrity check failed.")
+        if connection.exec_driver_sql("PRAGMA foreign_key_check").first() is not None:
+            raise RuntimeError("Fresh SQLite database has foreign-key violations.")
+
+
+def _create_fresh_database(connection, role: str, alembic_config: Config) -> str:
+    """Create and stamp within the caller's transaction, with no migration replay."""
+    from loghawk.database.models import metadata_for_role
+
+    graph = ScriptDirectory.from_config(alembic_config)
+    head = graph.get_current_head()
+    if not head:
+        raise RuntimeError("Cannot initialize a fresh database without an Alembic head.")
+    metadata_for_role(role).create_all(connection, checkfirst=False)
+    _validate_fresh_schema(connection, role)
+    # MigrationContext.stamp avoids invoking env.py, which intentionally commits
+    # before running SQLite migrations and toggles foreign-key enforcement.
+    migration_context = MigrationContext.configure(connection)
+    migration_context.stamp(graph, head)
+    if migration_context.get_current_heads() != (head,):
+        raise RuntimeError("Fresh database did not receive the expected Alembic revision.")
+    return head
+
+
+def _initialize_schema(connection, role: str, alembic_config: Config) -> None:
+    from loghawk.database.database_state import classify_database
+
+    state = classify_database(connection, role, alembic_config)
+    # Reflection may open a transaction. Normal Alembic migrations manage their
+    # own transaction; the fresh path explicitly owns its creation transaction.
+    connection.rollback()
+    dialect = connection.dialect.name
+    if state.kind == "fresh" and dialect in {"sqlite", "postgresql"}:
+        try:
+            # Serialize initializers across processes, then inspect again while
+            # holding the lock. Explicit BEGIN is needed for transactional
+            # SQLite DDL with the driver's legacy transaction handling.
+            if dialect == "sqlite":
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+            else:
+                connection.exec_driver_sql(
+                    "SELECT pg_advisory_xact_lock(hashtext(current_schema()::text), "
+                    "hashtext('loghawk_database_bootstrap'))")
+            state = classify_database(connection, role, alembic_config)
+            if state.kind == "fresh":
+                head = _create_fresh_database(connection, role, alembic_config)
+                connection.commit()
+                logger.info("Created fresh %s database directly at Alembic revision %s", role, head)
+                return
+        except BaseException:
+            connection.rollback()
+            raise
+        # Another initializer finished before this one acquired the lock.
+        connection.rollback()
+
+    if state.kind == "partial":
+        raise RuntimeError(f"{role.capitalize()} database initialization blocked. "
+                           f"{state.reason} Database recovery or review is required.")
+    logger.info("Initializing %s database through Alembic (%s, revision %s)",
+                role, state.kind, state.revision or "unversioned")
+    command.upgrade(alembic_config, "head")
+
+
 def initialize_database(role: str) -> None:
-    """Run versioned Alembic migrations while retaining existing records."""
+    """Create fresh databases directly or migrate existing databases."""
     import loghawk.config as config
 
     alembic_path = config.PROJECT_ROOT / "alembic.ini"
@@ -174,7 +319,7 @@ def initialize_database(role: str) -> None:
         alembic_config.attributes["database_role"] = role
         connection = alembic_config.attributes["connection"]
         try:
-            command.upgrade(alembic_config, "head")
+            _initialize_schema(connection, role, alembic_config)
         finally:
             connection.close()
         _MIGRATED.add(role)

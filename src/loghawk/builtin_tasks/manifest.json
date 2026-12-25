@@ -24,7 +24,7 @@
       "task_kind": "collector",
       "artifact_type": "python",
       "source_file": "collector_tasks/prometheus.py",
-      "execution_policy": "ai-assisted",
+      "execution_policy": "auto-approved",
       "approved": true,
       "enabled": true
     },
@@ -73,7 +73,7 @@
       "task_kind": "collector",
       "artifact_type": "python",
       "source_file": "collector_tasks/prometheus_range.py",
-      "execution_policy": "ai-assisted",
+      "execution_policy": "auto-approved",
       "approved": true,
       "enabled": true
     },
@@ -239,7 +239,7 @@
       "task_kind": "collector",
       "artifact_type": "python",
       "source_file": "collector_tasks/kubernetes_deployment.py",
-      "execution_policy": "ai-assisted",
+      "execution_policy": "auto-approved",
       "approved": true,
       "enabled": true
     },

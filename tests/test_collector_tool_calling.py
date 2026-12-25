@@ -392,10 +392,21 @@ class ToolTests(unittest.TestCase):
         self.assertNotIn("private-example-key", text)
         self.assertNotIn("do-not-show", text)
 
-    def test_builtin_default_manual_and_policy_enable(self):
-        self.assertFalse(service.catalog())
-        registry.set_execution_policy("prometheus-query", "auto-approved")
-        self.assertIn("builtin_prometheus_query", service.catalog())
+    def test_builtin_default_auto_approved_and_policy_override(self):
+        names = ("prometheus-query", "prometheus-query-range", "kubernetes-deployment-config")
+        registered = {task["name"]: task for task in registry.list_tasks(task_kind="collector")}
+        eligible = service.catalog()
+        for name in names:
+            with self.subTest(name=name):
+                self.assertTrue(registered[name]["approved"])
+                self.assertTrue(registered[name]["enabled"])
+                self.assertEqual(registered[name]["execution_policy"], "auto-approved")
+                self.assertEqual(eligible["builtin_" + name.replace("-", "_")]["policy"], "auto-approved")
+
+        registry.set_execution_policy("prometheus-query", "ai-assisted")
+        self.assertEqual(service.catalog()["builtin_prometheus_query"]["policy"], "ai-assisted")
+        registry.set_execution_policy("prometheus-query", "manual")
+        self.assertNotIn("builtin_prometheus_query", service.catalog())
 
     def test_schema_defaults_ranges_and_unknown_fields(self):
         schema = {"type": "object", "properties": {"count": {"type": "integer", "minimum": 1,

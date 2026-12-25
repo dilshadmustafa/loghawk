@@ -9,7 +9,7 @@ from copy import deepcopy
 from datetime import datetime, UTC
 import json
 import logging
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
 from uuid import uuid4
 
@@ -68,6 +68,7 @@ def _settings(model, redaction, skill_snapshot=None):
     remediation_model_context(skill_snapshot)
     return {"model": selected, "provider": config.LH_LLM_PROVIDER,
             "limits": profile["limits"], "redact_evidence": bool(redaction),
+            "planning_lease": store.planning_lease_settings(),
             "skill_snapshot": deepcopy(skill_snapshot),
             "skills": skill_metadata(skill_snapshot or {}),
             "skill_names": [skill["name"] for skill in (skill_snapshot or {}).get("skills", [])],
@@ -475,31 +476,67 @@ def run_revision(revision_id):
         return
     token, revision = claimed
     stopped, lost = Event(), Event()
+    timing = store.planning_lease_settings()
+    heartbeat_interval = timing["heartbeat_seconds"]
+    lease_seconds = timing["lease_seconds"]
     lease_deadline = [monotonic() + max(0, (
         datetime.fromisoformat(revision["lease_expires_at"]) - datetime.now(UTC)
     ).total_seconds())]
 
+    interruption_lock = Lock()
+    interruption = None
+
+    def report_interruption(reason, code, error=None):
+        nonlocal interruption
+        details = {"reason_code": code, "planning_lease": timing}
+        if error is not None:
+            diagnostics = store.interruption_error_details(error)
+            details.update(diagnostics)
+            if reason != store.LEASE_EXPIRED_REASON:
+                reason += f" {diagnostics['error_type']}: {diagnostics['error_message']}."
+        if reason != store.LEASE_EXPIRED_REASON:
+            reason += " Generate a new revision to continue."
+        if revision["settings"]["redact_evidence"]:
+            reason, details = str(redact(reason)), redact(details)
+        # Publish the specific cause before signalling cancellation. The main
+        # worker can retry the same diagnostic if the heartbeat write fails.
+        with interruption_lock:
+            if interruption is None or (interruption[0] == store.LEASE_EXPIRED_REASON
+                                         and reason != store.LEASE_EXPIRED_REASON):
+                interruption = (reason[:4000], details)
+            saved_reason, saved_details = interruption
+        lost.set()
+        try:
+            store.record_interruption(revision_id, token, reason=saved_reason, details=saved_details)
+        except Exception:
+            LOG.exception("Could not persist remediation interruption for revision %s", revision_id)
+
     def renew():
-        delay = 20
+        delay = heartbeat_interval
         while not stopped.wait(delay):
             try:
                 started = monotonic()
-                if started >= lease_deadline[0] or not store.heartbeat(revision_id, token):
-                    lost.set()
+                # Persisted ownership is authoritative. A recent activity
+                # write may have renewed the lease since our local estimate.
+                if not store.heartbeat(revision_id, token):
+                    report_interruption(store.LEASE_EXPIRED_REASON, "heartbeat_lease_lost")
                     return
                 # Conservative lower bound: renewal writes cannot precede this call.
-                lease_deadline[0] = max(lease_deadline[0], started + store.LEASE_SECONDS)
-                delay = 20
-            except store.DatabaseBusy:
+                lease_deadline[0] = max(lease_deadline[0], started + lease_seconds)
+                delay = heartbeat_interval
+            except store.DatabaseBusy as exc:
                 if monotonic() >= lease_deadline[0]:
                     LOG.error("Remediation lease expired during DB contention revision=%s", revision_id)
-                    lost.set()
+                    report_interruption(
+                        "Planning interrupted because database contention prevented heartbeat renewal before lease expiry.",
+                        "heartbeat_database_contention", exc)
                     return
                 LOG.warning("Remediation heartbeat deferred during DB contention revision=%s", revision_id)
-                delay = 2
-            except Exception:
+                delay = min(2, heartbeat_interval)
+            except Exception as exc:
                 LOG.exception("Remediation heartbeat failed for revision %s", revision_id)
-                lost.set()
+                report_interruption("Planning interrupted because the heartbeat failed.",
+                                    "heartbeat_failed", exc)
                 return
 
     heartbeat = Thread(target=renew, daemon=True, name="remediation-lease-" + revision_id)
@@ -510,17 +547,21 @@ def run_revision(revision_id):
     planning["seen"], planning["inspected"] = [], []
     try:
         _run(revision_id, token, revision, planning, lost, lease_deadline)
-    except store.Conflict:
+    except store.Conflict as exc:
         LOG.warning("Remediation planning lease lost for revision %s", revision_id)
+        report_interruption(store.LEASE_EXPIRED_REASON, "planning_lease_lost", exc)
     except Exception as exc:
         reason = str(exc) or type(exc).__name__
         if revision["settings"]["redact_evidence"]:
             reason = redact(reason)
         try:
-            store.finish(revision_id, token, error=reason[:4000], planning_evidence=planning)
-        except store.DatabaseBusy:
-            LOG.error("Could not save remediation failure during DB contention revision=%s; "
-                      "lease expiry will mark the attempt interrupted", revision_id)
+            if not store.finish(revision_id, token, error=reason[:4000], planning_evidence=planning):
+                report_interruption("Planning interrupted before its failure could be saved.",
+                                    "failure_save_lease_lost", exc)
+        except store.DatabaseBusy as busy:
+            LOG.error("Could not save remediation failure during DB contention revision=%s", revision_id)
+            report_interruption("Planning interrupted because database contention prevented saving its failure.",
+                                "failure_save_database_contention", busy)
         LOG.warning("Remediation planning failed for revision %s (%s)", revision_id, type(exc).__name__)
     finally:
         stopped.set()
@@ -541,7 +582,7 @@ def _run(revision_id, token, revision, planning, lost, lease_deadline):
     client = get_llm_client()
 
     def check_alive():
-        if lost.is_set() or monotonic() >= lease_deadline[0]:
+        if lost.is_set():
             raise store.Conflict("Planning lease was lost or expired; this worker stopped.")
         checked_at = monotonic()
         try:
@@ -612,6 +653,7 @@ def _run(revision_id, token, revision, planning, lost, lease_deadline):
         counts["model"] += 1
         audit = {"turn": counts["model"], "model": revision["settings"]["model"],
                  "provider": revision["settings"]["provider"], "effective_timeout_seconds": timeout,
+                 "planning_lease": store.planning_lease_settings(),
                  "context_preparation": preparation, "budgets_used": deepcopy(counts),
                  "finalization": final, "contract_inspection_recovery": inspection_recovery,
                  "validation_attempts": (recovery or {}).get("validation_attempt", 0)}
@@ -652,7 +694,9 @@ def _run(revision_id, token, revision, planning, lost, lease_deadline):
                 continue
             store.event(revision_id, token, "validation", "", {"status": validated["status"], "blockers": validated["blockers"]},
                         status="COMPLETED", event_id=event_id)
-            store.finish(revision_id, token, model_plan=proposed, validated_plan=validated, planning_evidence=planning)
+            if not store.finish(revision_id, token, model_plan=proposed, validated_plan=validated,
+                                planning_evidence=planning):
+                raise store.Conflict("Planning lease was lost before saving the validated plan.")
             return
         if not calls:
             feedback = "The model returned narration instead of a planning tool call. Return the complete plan JSON."
@@ -689,7 +733,9 @@ def _run(revision_id, token, revision, planning, lost, lease_deadline):
                     proposed, validated = submit(arguments)
                     details.update(status=validated["status"], blockers=validated["blockers"])
                     store.event(revision_id, token, kind, "", details, status="COMPLETED", event_id=event_id)
-                    store.finish(revision_id, token, model_plan=proposed, validated_plan=validated, planning_evidence=planning)
+                    if not store.finish(revision_id, token, model_plan=proposed, validated_plan=validated,
+                                        planning_evidence=planning):
+                        raise store.Conflict("Planning lease was lost before saving the validated plan.")
                     return
                 arguments = validate_arguments(offered[name], arguments)
                 signature = store.digest({"tool": name, "arguments": arguments})

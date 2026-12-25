@@ -126,6 +126,7 @@ function blocked(item: RemediationStep, all = false) {
 const allBlocked = computed(() => !savedPlan.value?.steps.length || savedPlan.value.steps.some(item => blocked(item, true)));
 const readinessPanel = ref<HTMLDetailsElement | null>(null);
 const reviewBox = ref<HTMLInputElement | null>(null);
+const evidenceGapPanel = ref<HTMLElement | null>(null);
 const stepPanel = ref<HTMLElement | null>(null);
 const limits = computed(() => preparation.value?.source_review.limitations || []);
 const needsReview = computed(() => limits.value.length > 0 && !sourceAccepted.value);
@@ -147,7 +148,52 @@ const stepsValidated = computed(() => {
   return plan.steps.every(item => item.readiness === "READY_FOR_REVIEW" ||
     (!item.readiness && plan.status === "READY_FOR_REVIEW"));
 });
+const remainingEvidenceGaps = computed(() => (draft.value || savedPlan.value)?.missing_evidence || []);
+const evidenceGaps = computed(() => [...new Set([
+  ...(savedPlan.value?.missing_evidence || []), ...remainingEvidenceGaps.value
+])]);
+const evidenceInputs = computed(() => {
+  const currentPlan = draft.value || savedPlan.value;
+  return sources.value.flatMap(source => {
+    const item = currentPlan?.steps.find(s => s.step_id === source.step_id);
+    if (!item) return [];
+    const action = source.kind === "verification" ? item.verification[source.check_index!]?.collector : item[source.kind];
+    if (action?.task_ref !== source.task_ref) return [];
+    const value = source.path.reduce<unknown>((node, key) =>
+      node !== null && typeof node === "object" ? (node as Record<string, unknown>)[key] : undefined, action.arguments);
+    if (value === undefined) return [];
+    const field = source.kind === "remediation" && source.path.length === 1
+      ? inputGuide(item.step_id)?.fields[String(source.path[0])] : undefined;
+    return [{
+      key: JSON.stringify([source.step_id, source.kind, source.check_index, source.path, source.candidate_id]),
+      stepTitle: item.title, kind: source.kind,
+      fieldNames: [String(source.path.at(-1) || ""), field?.label || "", String(field?.path.at(-1) || "")],
+      field: field?.label || source.path.join(".").replaceAll("_", " "),
+      value: typeof value === "string" ? value : JSON.stringify(value),
+      label: source.label, target: source.target, observedAt: source.observed_at
+    }];
+  });
+});
+// Gap descriptions are free text. Match recognizable field names to suggest
+// supporting inputs; only the operator can confirm that a gap is resolved.
+const gapWords = (value: string) => value.toLowerCase().match(/[a-z0-9]+/g) || [];
+const evidenceGapRows = computed(() => evidenceGaps.value.map(gap => {
+  const words = new Set(gapWords(gap));
+  const matches = evidenceInputs.value.filter(input => input.fieldNames.some(name => {
+    const terms = gapWords(name.replace(/^expected_/i, ""));
+    return terms.some(term => term.length >= 3) && terms.every(term => words.has(term));
+  }));
+  return { gap, resolved: !remainingEvidenceGaps.value.includes(gap), matches };
+}));
+function setGapResolved(gap: string, resolved: boolean) {
+  if (!editable.value || editing.value || !draft.value) return;
+  draft.value.missing_evidence = resolved
+    ? draft.value.missing_evidence.filter(item => item !== gap)
+    : [...new Set([...draft.value.missing_evidence, gap])];
+}
+
 const validationWarnings = computed(() => (savedPlan.value?.blockers || []).filter(reason =>
+  !(evidenceGaps.value.length && reason === "The plan identifies missing evidence for review.") &&
   !limits.value.includes(reason) && !stepIssues.value.some(item =>
     item.blockers?.some(issue => reason === item.step_id + ": " + issue))));
 const readinessChecks = computed(() => {
@@ -159,6 +205,11 @@ const readinessChecks = computed(() => {
   if (limits.value.length) {
     checks.push({ done: sourceAccepted.value, label: needsReview.value ? "Review source limitations" :
       retainedSourceReview.value ? "Acknowledgement saved" : "Acknowledged in draft" });
+  }
+  if (evidenceGaps.value.length) {
+    checks.push({ done: remainingEvidenceGaps.value.length === 0, label: remainingEvidenceGaps.value.length
+      ? "Resolve " + remainingEvidenceGaps.value.length + " evidence gap(s)"
+      : "Evidence gaps resolved in draft" });
   }
   const ready = prepared.value && !dirty.value && detail.value?.revision.status === "READY_FOR_REVIEW"
     && savedPlan.value?.status === "READY_FOR_REVIEW" && !savedPlan.value.blockers?.length && !verificationIssues.value.length;
@@ -184,6 +235,9 @@ const approvalHint = computed(() => {
   if (owner.value && !draft.value?.steps.length) return "Add a remediation step before saving.";
   if (owner.value && !modeSelected.value) return "Select an available execution mode.";
   if (needsReview.value) return "Review the limitations, check the box below, then select Save Prepared Revision.";
+  if (remainingEvidenceGaps.value.length) return owner.value
+    ? "Review the remaining evidence gaps below, confirm those resolved, then save the prepared revision."
+    : "The plan owner must resolve the remaining evidence gaps before approval.";
   if (dirty.value) return "Select Save Prepared Revision to validate your changes before approval.";
   if (stepIssues.value.length || verificationIssues.value.length) {
     return owner.value ? "Review the flagged steps and save a corrected revision." :
@@ -202,6 +256,11 @@ function focusReview() {
   if (readinessPanel.value) readinessPanel.value.open = true;
   reviewBox.value?.focus({ preventScroll: true });
   reviewBox.value?.scrollIntoView({ block: "center" });
+}
+function focusEvidenceGaps() {
+  if (readinessPanel.value) readinessPanel.value.open = true;
+  evidenceGapPanel.value?.focus({ preventScroll: true });
+  evidenceGapPanel.value?.scrollIntoView({ block: "start" });
 }
 async function goToStep(key: string) {
   if (editing.value || collectingInputs.value) return;
@@ -626,6 +685,9 @@ onBeforeUnmount(() => { ++generation; ++searchGeneration; controller?.abort(); s
                 <button v-if="needsReview && editable && !editing" class="link" type="button" @click="focusReview">
                   Review now
                 </button>
+                <button v-else-if="remainingEvidenceGaps.length && !editing" class="link" type="button" @click="focusEvidenceGaps">
+                  Review evidence gaps
+                </button>
               </div>
             </div>
           </div>
@@ -669,6 +731,63 @@ onBeforeUnmount(() => { ++generation; ++searchGeneration; controller?.abort(); s
                 </label>
               </details>
             </section>
+
+            <section v-if="evidenceGapRows.length" ref="evidenceGapPanel" tabindex="-1"
+              class="evidence-gap-review" :class="{ acknowledged: !remainingEvidenceGaps.length }"
+              aria-labelledby="evidence-gap-heading">
+              <h3 id="evidence-gap-heading">Evidence gaps · {{ remainingEvidenceGaps.length }} remaining</h3>
+              <p>Review the populated values and their sources. Confirm a gap only when you have verified that it is resolved.</p>
+              <div class="gap-table-wrap">
+                <table class="gap-table">
+                  <thead><tr><th scope="col">Missing evidence</th><th scope="col">Related populated values</th><th scope="col">Review</th></tr></thead>
+                  <tbody>
+                    <tr v-for="row in evidenceGapRows" :key="row.gap" :class="{ 'gap-resolved': row.resolved }">
+                      <th scope="row">{{ row.gap }}</th>
+                      <td>
+                        <div v-for="input in row.matches" :key="input.key" class="gap-input">
+                          <strong>{{ input.field }}</strong>
+                          <code>{{ input.value }}</code>
+                          <small>{{ input.stepTitle }} · {{ input.kind }}</small>
+                          <small>{{ input.label }}<template v-if="input.target"> · {{ input.target }}</template></small>
+                          <small>{{ input.observedAt ? 'Observed ' + date(input.observedAt) : 'Observation time unavailable' }}</small>
+                        </div>
+                        <span v-if="!row.matches.length" class="muted">Review the saved evidence or collect the missing details.</span>
+                      </td>
+                      <td>
+                        <label class="checkbox gap-confirm">
+                          <input type="checkbox" :checked="row.resolved" :disabled="!editable || !!editing"
+                            @change="setGapResolved(row.gap, ($event.target as HTMLInputElement).checked)" />
+                          {{ row.resolved ? 'Resolved in draft' : 'Confirm resolved' }}
+                        </label>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <details v-if="evidenceInputs.length">
+                <summary>Review all evidence-backed arguments ({{ evidenceInputs.length }})</summary>
+                <div class="gap-all-inputs">
+                  <div v-for="input in evidenceInputs" :key="input.key" class="gap-input">
+                    <strong>{{ input.field }}</strong>
+                    <code>{{ input.value }}</code>
+                    <small>{{ input.stepTitle }} · {{ input.kind }}</small>
+                    <small>{{ input.label }}<template v-if="input.target"> · {{ input.target }}</template></small>
+                    <small>{{ input.observedAt ? 'Observed ' + date(input.observedAt) : 'Observation time unavailable' }}</small>
+                  </div>
+                </div>
+              </details>
+              <p v-if="!remainingEvidenceGaps.length" class="ready" role="status">
+                All evidence gaps are marked resolved in this draft. Select <strong>Save Prepared Revision</strong> to validate it.
+              </p>
+            </section>
+            <details v-if="draft" class="gap-advanced">
+              <summary>Advanced settings · edit evidence gaps</summary>
+              <label class="field">Remaining evidence gaps
+                <textarea :value="draft.missing_evidence.join('\n')" :disabled="!editable || !!editing"
+                  @input="draft.missing_evidence = ($event.target as HTMLTextAreaElement).value.split('\n').filter(value => value.trim())"></textarea>
+              </label>
+              <p class="muted">Remove a gap only after reviewing and resolving it. Missing contracts must be fixed through planning.</p>
+            </details>
 
             <section v-if="stepIssues.length || validationWarnings.length || verificationIssues.length" class="validation-issues">
               <h3>Saved revision {{ detail.revision.number }} · Validation issues</h3>
@@ -732,7 +851,6 @@ onBeforeUnmount(() => { ++generation; ++searchGeneration; controller?.abort(); s
           </div>
           <section v-if="owner && preparation" class="source-review">
             <p class="muted">Saved RCA observations are dated. Review current preconditions before applying changes.</p>
-            <details v-if="draft"><summary>Advanced settings · review remaining evidence gaps</summary><ul v-if="draft.missing_evidence.length" class="warning"><li v-for="(gap, index) in draft.missing_evidence" :key="index">{{ gap }}</li></ul><label class="field">Remaining evidence gaps<textarea :value="draft.missing_evidence.join('\n')" :disabled="!editable" @input="draft.missing_evidence = ($event.target as HTMLTextAreaElement).value.split('\n').filter(value => value.trim())"></textarea></label><p class="muted">Remove a gap only after reviewing and resolving it. Missing contracts must be fixed through planning.</p></details>
           </section>
         </form>
       </template>
@@ -797,6 +915,29 @@ onBeforeUnmount(() => { ++generation; ++searchGeneration; controller?.abort(); s
 .review-required p{margin:.35rem 0;font-size:.9rem}
 .review-required details{margin-top:.65rem}
 .validation-issues{background:#28303a;color:#ffda97}
+.evidence-gap-review{margin-top:1rem;padding:.9rem 1rem;background:#26323d;border-left:4px solid #efbf69;border-radius:.4rem;line-height:1.5;overflow-wrap:anywhere;scroll-margin-top:10rem}
+.evidence-gap-review.acknowledged{border-color:#6bd7bb;background:#123637}
+.evidence-gap-review p{margin:.45rem 0;font-size:.9rem}
+.gap-table-wrap{overflow-x:auto;margin:.75rem 0}
+.gap-table{width:100%;border-collapse:collapse;text-align:left;font-size:.88rem;min-width:30rem}
+.gap-table th,.gap-table td{padding:.65rem;vertical-align:top;border-bottom:1px solid #456072}
+.gap-table thead th{color:#c5d6e3;font-weight:650}
+.gap-table tbody th{width:31%;font-weight:500}
+.gap-table td:last-child{width:13rem}
+.gap-resolved th{color:#91e7d0}
+.gap-confirm{margin:0;min-width:8rem}
+.gap-input{display:grid;gap:.2rem;padding:.55rem 0;min-width:0}
+.gap-input:first-child{padding-top:0}
+.gap-input+.gap-input{border-top:1px solid #456072}
+.gap-input strong{font-size:.88rem}
+.gap-input code{white-space:pre-wrap;overflow-wrap:anywhere;color:#b8e8ff}
+.gap-input small{display:block;color:#c5d6e3;font-size:.76rem}
+.gap-all-inputs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(17rem,100%),1fr));gap:.65rem;margin:.65rem 0}
+.gap-all-inputs .gap-input{padding:.65rem;background:#172936;border:1px solid #456072;border-radius:.35rem}
+.gap-advanced{margin-top:.8rem}
+.evidence-gap-review:focus-visible{outline:2px solid #8fe5ce;outline-offset:4px}
+@media(max-width:950px){.evidence-gap-review{scroll-margin-top:1rem}}
+@media(max-width:600px){.evidence-gap-review{padding:.7rem}}
 .step-issue{margin-top:.65rem}
 .selected-step{scroll-margin-top:10rem}
 .selected-step:focus-visible{outline:2px solid #8fe5ce;outline-offset:4px}

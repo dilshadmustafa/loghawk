@@ -259,6 +259,17 @@ LH_LLM_REASONING_REVIEW_TIMEOUT_SECONDS = _tool_calling_positive_int(
 )
 LH_LLM_TOOL_MAX_RESULT_CHARS = _tool_calling_positive_int("LH_LLM_TOOL_MAX_RESULT_CHARS", 6000)
 
+# Remediation planning worker liveness, independent of model-call and planning timeouts.
+LH_REMEDIATION_PLANNING_HEARTBEAT_SECONDS = _tool_calling_positive_int(
+    "LH_REMEDIATION_PLANNING_HEARTBEAT_SECONDS", 600
+)
+LH_REMEDIATION_PLANNING_LEASE_SECONDS = _tool_calling_positive_int(
+    "LH_REMEDIATION_PLANNING_LEASE_SECONDS", 900
+)
+if LH_REMEDIATION_PLANNING_LEASE_SECONDS <= LH_REMEDIATION_PLANNING_HEARTBEAT_SECONDS:
+    raise ValueError("LH_REMEDIATION_PLANNING_LEASE_SECONDS must exceed "
+                     "LH_REMEDIATION_PLANNING_HEARTBEAT_SECONDS")
+
 # Remediation planning has its own model and budgets; it cannot execute tasks.
 LH_LLM_REMEDIATION_MODEL = os.getenv("LH_LLM_REMEDIATION_MODEL", LH_LLM_TOOL_MODEL).strip()
 LH_LLM_REMEDIATION_MODEL_LIST = tuple(dict.fromkeys(
