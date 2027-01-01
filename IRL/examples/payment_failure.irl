@@ -1,0 +1,14 @@
+investigation PaymentFailure {
+    scope {
+        service "payment-service"
+        time_range "10:00" to "11:00"
+    }
+    collect prometheus_metrics
+    collect kubernetes_events
+    collect application_logs
+    correlate by trace_id, timestamp
+    hypothesize root_causes
+    investigate until sufficient_evidence
+        limit 5 iterations
+    conclude with citations
+}

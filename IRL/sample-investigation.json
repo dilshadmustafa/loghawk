@@ -1,0 +1,1108 @@
+{
+  "investigation": "KubernetesFailure",
+  "objective": "Identify the root cause of service failure",
+  "scope": {},
+  "evidence": [
+    {
+      "id": "E0001",
+      "source": "incidents",
+      "kind": "JSON",
+      "collected_at": "2026-12-28T07:00:57.691266+00:00",
+      "sha256": "62b20ccf6a80683ebb1d8579932beb7340d7ce4683c9061e6f6b331e3343814e",
+      "incident": null,
+      "audit_id": "A0002",
+      "parents": [],
+      "payload": [
+        {
+          "service": "payment-service",
+          "severity": "CRITICAL",
+          "timestamp": "2026-09-15T10:10:00Z"
+        }
+      ]
+    },
+    {
+      "id": "E0002",
+      "source": "stage_a",
+      "kind": "JSON",
+      "collected_at": "2026-12-28T07:00:57.693376+00:00",
+      "sha256": "5e918d7c97f284342f73b001de8b7b10e38f15dd072f1cb1c8b964db250ea0f1",
+      "incident": null,
+      "audit_id": "A0003",
+      "parents": [],
+      "payload": [
+        {
+          "error_count": 52,
+          "service": "payment-service",
+          "timestamp": "2026-09-15T10:10:00Z"
+        }
+      ]
+    },
+    {
+      "id": "E0003",
+      "source": "stage_b",
+      "kind": "JSON",
+      "collected_at": "2026-12-28T07:00:57.693432+00:00",
+      "sha256": "ae3d47cd513029abe4bbfd726aba1dd7b2f2d5545a42aa969a5bc2bbfab44d71",
+      "incident": null,
+      "audit_id": "A0004",
+      "parents": [],
+      "payload": [
+        {
+          "anomaly": true,
+          "service": "payment-service",
+          "timestamp": "2026-09-15T10:10:00Z"
+        }
+      ]
+    },
+    {
+      "id": "E0004",
+      "source": "stage_c",
+      "kind": "JSON",
+      "collected_at": "2026-12-28T07:00:57.693455+00:00",
+      "sha256": "418dd05bb787f5137ddb5f6a0e3f9402e344fc34fd46f7da36833d09e987af25",
+      "incident": null,
+      "audit_id": "A0005",
+      "parents": [],
+      "payload": [
+        {
+          "finding": "elevated error rate",
+          "service": "payment-service",
+          "timestamp": "2026-09-15T10:10:00Z"
+        }
+      ]
+    },
+    {
+      "id": "E0005",
+      "source": "raw_logs",
+      "kind": "JSON",
+      "collected_at": "2026-12-28T07:00:57.693558+00:00",
+      "sha256": "ed66c2c768e35a22fc0c4e0ccd49e9d25851b5cf7546c61ecbe9bd0809806858",
+      "incident": null,
+      "audit_id": "A0006",
+      "parents": [],
+      "payload": [
+        {
+          "dependency": "inventory-service",
+          "event": "dependency_timeout",
+          "message": "Inventory request timed out",
+          "request_id": "r-51",
+          "service": "payment-service",
+          "timestamp": "2026-09-15T10:10:00Z",
+          "trace_id": "trace-51"
+        }
+      ]
+    },
+    {
+      "id": "E0006",
+      "source": "application_logs",
+      "kind": "JSON",
+      "collected_at": "2026-12-28T07:00:57.697385+00:00",
+      "sha256": "69b577a38a09885133f03d8f7fdcfa8f2d3eb9b456893078d3a0f0c02dd1f768",
+      "incident": null,
+      "audit_id": "A0013",
+      "parents": [],
+      "payload": [
+        {
+          "dependency": "inventory-service",
+          "event": "dependency_timeout",
+          "message": "Inventory request timed out",
+          "request_id": "r-51",
+          "service": "payment-service",
+          "timestamp": "2026-09-15T10:10:00Z",
+          "trace_id": "trace-51"
+        },
+        {
+          "event": "db_pool_exhausted",
+          "message": "Database connection pool exhausted",
+          "request_id": "r-51",
+          "service": "inventory-service",
+          "timestamp": "2026-09-15T10:10:00Z",
+          "trace_id": "trace-51"
+        }
+      ]
+    },
+    {
+      "id": "E0007",
+      "source": "prometheus_metrics",
+      "kind": "JSON",
+      "collected_at": "2026-12-28T07:00:57.697453+00:00",
+      "sha256": "67d791c66fd6767abf534e455637e01f8d82acbf4b0a55ead8352d86d428a8b2",
+      "incident": null,
+      "audit_id": "A0014",
+      "parents": [],
+      "payload": [
+        {
+          "event": "pool_saturation",
+          "pool_capacity": 32,
+          "pool_used": 32,
+          "service": "inventory-service",
+          "timestamp": "2026-09-15T10:10:00Z"
+        }
+      ]
+    },
+    {
+      "id": "E0008",
+      "source": "kubernetes_events",
+      "kind": "JSON",
+      "collected_at": "2026-12-28T07:00:57.697505+00:00",
+      "sha256": "222694cd21eb5dc9218f229939c36ff8ab88d7a19232233768293c268dead6b6",
+      "incident": null,
+      "audit_id": "A0015",
+      "parents": [],
+      "payload": [
+        {
+          "event": "pod_ready",
+          "ready": true,
+          "service": "inventory-service",
+          "timestamp": "2026-09-15T10:10:00Z"
+        }
+      ]
+    },
+    {
+      "id": "E0009",
+      "source": "correlation_1",
+      "kind": "DERIVED",
+      "collected_at": "2026-12-28T07:00:57.698563+00:00",
+      "sha256": "61bf6666be712882e96481760d19a220fc60b45ce610031d7157d4598a5dbc23",
+      "incident": null,
+      "audit_id": "A0016",
+      "parents": [
+        "E0001",
+        "E0002",
+        "E0003",
+        "E0004",
+        "E0005",
+        "E0006",
+        "E0007",
+        "E0008"
+      ],
+      "payload": {
+        "rows": [
+          {
+            "key": "timestamp",
+            "matches": [
+              {
+                "evidence_id": "E0001",
+                "row": {
+                  "service": "payment-service",
+                  "severity": "CRITICAL",
+                  "timestamp": "2026-09-15T10:10:00Z"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0002",
+                "row": {
+                  "error_count": 52,
+                  "service": "payment-service",
+                  "timestamp": "2026-09-15T10:10:00Z"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0003",
+                "row": {
+                  "anomaly": true,
+                  "service": "payment-service",
+                  "timestamp": "2026-09-15T10:10:00Z"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0004",
+                "row": {
+                  "finding": "elevated error rate",
+                  "service": "payment-service",
+                  "timestamp": "2026-09-15T10:10:00Z"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0005",
+                "row": {
+                  "dependency": "inventory-service",
+                  "event": "dependency_timeout",
+                  "message": "Inventory request timed out",
+                  "request_id": "r-51",
+                  "service": "payment-service",
+                  "timestamp": "2026-09-15T10:10:00Z",
+                  "trace_id": "trace-51"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0006",
+                "row": {
+                  "dependency": "inventory-service",
+                  "event": "dependency_timeout",
+                  "message": "Inventory request timed out",
+                  "request_id": "r-51",
+                  "service": "payment-service",
+                  "timestamp": "2026-09-15T10:10:00Z",
+                  "trace_id": "trace-51"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0006",
+                "row": {
+                  "event": "db_pool_exhausted",
+                  "message": "Database connection pool exhausted",
+                  "request_id": "r-51",
+                  "service": "inventory-service",
+                  "timestamp": "2026-09-15T10:10:00Z",
+                  "trace_id": "trace-51"
+                },
+                "row_index": 1
+              },
+              {
+                "evidence_id": "E0007",
+                "row": {
+                  "event": "pool_saturation",
+                  "pool_capacity": 32,
+                  "pool_used": 32,
+                  "service": "inventory-service",
+                  "timestamp": "2026-09-15T10:10:00Z"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0008",
+                "row": {
+                  "event": "pod_ready",
+                  "ready": true,
+                  "service": "inventory-service",
+                  "timestamp": "2026-09-15T10:10:00Z"
+                },
+                "row_index": 0
+              }
+            ],
+            "value": "2026-09-15T10:10:00Z"
+          },
+          {
+            "key": "service",
+            "matches": [
+              {
+                "evidence_id": "E0001",
+                "row": {
+                  "service": "payment-service",
+                  "severity": "CRITICAL",
+                  "timestamp": "2026-09-15T10:10:00Z"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0002",
+                "row": {
+                  "error_count": 52,
+                  "service": "payment-service",
+                  "timestamp": "2026-09-15T10:10:00Z"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0003",
+                "row": {
+                  "anomaly": true,
+                  "service": "payment-service",
+                  "timestamp": "2026-09-15T10:10:00Z"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0004",
+                "row": {
+                  "finding": "elevated error rate",
+                  "service": "payment-service",
+                  "timestamp": "2026-09-15T10:10:00Z"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0005",
+                "row": {
+                  "dependency": "inventory-service",
+                  "event": "dependency_timeout",
+                  "message": "Inventory request timed out",
+                  "request_id": "r-51",
+                  "service": "payment-service",
+                  "timestamp": "2026-09-15T10:10:00Z",
+                  "trace_id": "trace-51"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0006",
+                "row": {
+                  "dependency": "inventory-service",
+                  "event": "dependency_timeout",
+                  "message": "Inventory request timed out",
+                  "request_id": "r-51",
+                  "service": "payment-service",
+                  "timestamp": "2026-09-15T10:10:00Z",
+                  "trace_id": "trace-51"
+                },
+                "row_index": 0
+              }
+            ],
+            "value": "payment-service"
+          },
+          {
+            "key": "service",
+            "matches": [
+              {
+                "evidence_id": "E0006",
+                "row": {
+                  "event": "db_pool_exhausted",
+                  "message": "Database connection pool exhausted",
+                  "request_id": "r-51",
+                  "service": "inventory-service",
+                  "timestamp": "2026-09-15T10:10:00Z",
+                  "trace_id": "trace-51"
+                },
+                "row_index": 1
+              },
+              {
+                "evidence_id": "E0007",
+                "row": {
+                  "event": "pool_saturation",
+                  "pool_capacity": 32,
+                  "pool_used": 32,
+                  "service": "inventory-service",
+                  "timestamp": "2026-09-15T10:10:00Z"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0008",
+                "row": {
+                  "event": "pod_ready",
+                  "ready": true,
+                  "service": "inventory-service",
+                  "timestamp": "2026-09-15T10:10:00Z"
+                },
+                "row_index": 0
+              }
+            ],
+            "value": "inventory-service"
+          },
+          {
+            "key": "trace_id",
+            "matches": [
+              {
+                "evidence_id": "E0005",
+                "row": {
+                  "dependency": "inventory-service",
+                  "event": "dependency_timeout",
+                  "message": "Inventory request timed out",
+                  "request_id": "r-51",
+                  "service": "payment-service",
+                  "timestamp": "2026-09-15T10:10:00Z",
+                  "trace_id": "trace-51"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0006",
+                "row": {
+                  "dependency": "inventory-service",
+                  "event": "dependency_timeout",
+                  "message": "Inventory request timed out",
+                  "request_id": "r-51",
+                  "service": "payment-service",
+                  "timestamp": "2026-09-15T10:10:00Z",
+                  "trace_id": "trace-51"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0006",
+                "row": {
+                  "event": "db_pool_exhausted",
+                  "message": "Database connection pool exhausted",
+                  "request_id": "r-51",
+                  "service": "inventory-service",
+                  "timestamp": "2026-09-15T10:10:00Z",
+                  "trace_id": "trace-51"
+                },
+                "row_index": 1
+              }
+            ],
+            "value": "trace-51"
+          },
+          {
+            "key": "request_id",
+            "matches": [
+              {
+                "evidence_id": "E0005",
+                "row": {
+                  "dependency": "inventory-service",
+                  "event": "dependency_timeout",
+                  "message": "Inventory request timed out",
+                  "request_id": "r-51",
+                  "service": "payment-service",
+                  "timestamp": "2026-09-15T10:10:00Z",
+                  "trace_id": "trace-51"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0006",
+                "row": {
+                  "dependency": "inventory-service",
+                  "event": "dependency_timeout",
+                  "message": "Inventory request timed out",
+                  "request_id": "r-51",
+                  "service": "payment-service",
+                  "timestamp": "2026-09-15T10:10:00Z",
+                  "trace_id": "trace-51"
+                },
+                "row_index": 0
+              },
+              {
+                "evidence_id": "E0006",
+                "row": {
+                  "event": "db_pool_exhausted",
+                  "message": "Database connection pool exhausted",
+                  "request_id": "r-51",
+                  "service": "inventory-service",
+                  "timestamp": "2026-09-15T10:10:00Z",
+                  "trace_id": "trace-51"
+                },
+                "row_index": 1
+              }
+            ],
+            "value": "r-51"
+          }
+        ]
+      }
+    }
+  ],
+  "aliases": {
+    "incidents": [
+      "E0001"
+    ],
+    "stage_a": [
+      "E0002"
+    ],
+    "stage_b": [
+      "E0003"
+    ],
+    "stage_c": [
+      "E0004"
+    ],
+    "raw_logs": [
+      "E0005"
+    ],
+    "application_logs": [
+      "E0006"
+    ],
+    "prometheus_metrics": [
+      "E0007"
+    ],
+    "kubernetes_events": [
+      "E0008"
+    ],
+    "correlation_1": [
+      "E0009",
+      "E0001",
+      "E0002",
+      "E0003",
+      "E0004",
+      "E0005",
+      "E0006",
+      "E0007",
+      "E0008"
+    ]
+  },
+  "skills": [
+    "prompt_set:evidence_first",
+    "kubernetes_troubleshooting",
+    "prometheus_analysis"
+  ],
+  "discoveries": {
+    "affected_services": [
+      "payment-service"
+    ],
+    "incident_time_range": [
+      "2026-09-15T10:10:00Z",
+      "2026-09-15T10:10:00Z"
+    ]
+  },
+  "hypotheses": [
+    {
+      "name": "resource_exhaustion",
+      "claim": "resource exhaustion",
+      "status": "SUPPORTED",
+      "supporting": [
+        "E0006",
+        "E0007"
+      ],
+      "contradicting": [],
+      "explanation": "Fictional rule matched related timeout/exhaustion records."
+    },
+    {
+      "name": "application_failure",
+      "claim": "application failure",
+      "status": "INCONCLUSIVE",
+      "supporting": [],
+      "contradicting": [],
+      "explanation": "Demo rules found insufficient evidence."
+    },
+    {
+      "name": "network_failure",
+      "claim": "network failure",
+      "status": "INCONCLUSIVE",
+      "supporting": [],
+      "contradicting": [],
+      "explanation": "Demo rules found insufficient evidence."
+    },
+    {
+      "name": "dependency_failure",
+      "claim": "dependency failure",
+      "status": "SUPPORTED",
+      "supporting": [
+        "E0005",
+        "E0006"
+      ],
+      "contradicting": [],
+      "explanation": "Fictional rule matched related timeout/exhaustion records."
+    }
+  ],
+  "findings": {
+    "correlation_1": {
+      "claim": "Exact correlation by timestamp, service, trace_id, request_id",
+      "evidence_references": [
+        "E0001",
+        "E0002",
+        "E0003",
+        "E0004",
+        "E0005",
+        "E0006",
+        "E0007",
+        "E0008"
+      ],
+      "uncertainty": "Correlation does not establish causality.",
+      "data": [
+        {
+          "key": "timestamp",
+          "value": "2026-09-15T10:10:00Z",
+          "matches": [
+            {
+              "evidence_id": "E0001",
+              "row_index": 0,
+              "row": {
+                "service": "payment-service",
+                "severity": "CRITICAL",
+                "timestamp": "2026-09-15T10:10:00Z"
+              }
+            },
+            {
+              "evidence_id": "E0002",
+              "row_index": 0,
+              "row": {
+                "error_count": 52,
+                "service": "payment-service",
+                "timestamp": "2026-09-15T10:10:00Z"
+              }
+            },
+            {
+              "evidence_id": "E0003",
+              "row_index": 0,
+              "row": {
+                "anomaly": true,
+                "service": "payment-service",
+                "timestamp": "2026-09-15T10:10:00Z"
+              }
+            },
+            {
+              "evidence_id": "E0004",
+              "row_index": 0,
+              "row": {
+                "finding": "elevated error rate",
+                "service": "payment-service",
+                "timestamp": "2026-09-15T10:10:00Z"
+              }
+            },
+            {
+              "evidence_id": "E0005",
+              "row_index": 0,
+              "row": {
+                "dependency": "inventory-service",
+                "event": "dependency_timeout",
+                "message": "Inventory request timed out",
+                "request_id": "r-51",
+                "service": "payment-service",
+                "timestamp": "2026-09-15T10:10:00Z",
+                "trace_id": "trace-51"
+              }
+            },
+            {
+              "evidence_id": "E0006",
+              "row_index": 0,
+              "row": {
+                "dependency": "inventory-service",
+                "event": "dependency_timeout",
+                "message": "Inventory request timed out",
+                "request_id": "r-51",
+                "service": "payment-service",
+                "timestamp": "2026-09-15T10:10:00Z",
+                "trace_id": "trace-51"
+              }
+            },
+            {
+              "evidence_id": "E0006",
+              "row_index": 1,
+              "row": {
+                "event": "db_pool_exhausted",
+                "message": "Database connection pool exhausted",
+                "request_id": "r-51",
+                "service": "inventory-service",
+                "timestamp": "2026-09-15T10:10:00Z",
+                "trace_id": "trace-51"
+              }
+            },
+            {
+              "evidence_id": "E0007",
+              "row_index": 0,
+              "row": {
+                "event": "pool_saturation",
+                "pool_capacity": 32,
+                "pool_used": 32,
+                "service": "inventory-service",
+                "timestamp": "2026-09-15T10:10:00Z"
+              }
+            },
+            {
+              "evidence_id": "E0008",
+              "row_index": 0,
+              "row": {
+                "event": "pod_ready",
+                "ready": true,
+                "service": "inventory-service",
+                "timestamp": "2026-09-15T10:10:00Z"
+              }
+            }
+          ]
+        },
+        {
+          "key": "service",
+          "value": "payment-service",
+          "matches": [
+            {
+              "evidence_id": "E0001",
+              "row_index": 0,
+              "row": {
+                "service": "payment-service",
+                "severity": "CRITICAL",
+                "timestamp": "2026-09-15T10:10:00Z"
+              }
+            },
+            {
+              "evidence_id": "E0002",
+              "row_index": 0,
+              "row": {
+                "error_count": 52,
+                "service": "payment-service",
+                "timestamp": "2026-09-15T10:10:00Z"
+              }
+            },
+            {
+              "evidence_id": "E0003",
+              "row_index": 0,
+              "row": {
+                "anomaly": true,
+                "service": "payment-service",
+                "timestamp": "2026-09-15T10:10:00Z"
+              }
+            },
+            {
+              "evidence_id": "E0004",
+              "row_index": 0,
+              "row": {
+                "finding": "elevated error rate",
+                "service": "payment-service",
+                "timestamp": "2026-09-15T10:10:00Z"
+              }
+            },
+            {
+              "evidence_id": "E0005",
+              "row_index": 0,
+              "row": {
+                "dependency": "inventory-service",
+                "event": "dependency_timeout",
+                "message": "Inventory request timed out",
+                "request_id": "r-51",
+                "service": "payment-service",
+                "timestamp": "2026-09-15T10:10:00Z",
+                "trace_id": "trace-51"
+              }
+            },
+            {
+              "evidence_id": "E0006",
+              "row_index": 0,
+              "row": {
+                "dependency": "inventory-service",
+                "event": "dependency_timeout",
+                "message": "Inventory request timed out",
+                "request_id": "r-51",
+                "service": "payment-service",
+                "timestamp": "2026-09-15T10:10:00Z",
+                "trace_id": "trace-51"
+              }
+            }
+          ]
+        },
+        {
+          "key": "service",
+          "value": "inventory-service",
+          "matches": [
+            {
+              "evidence_id": "E0006",
+              "row_index": 1,
+              "row": {
+                "event": "db_pool_exhausted",
+                "message": "Database connection pool exhausted",
+                "request_id": "r-51",
+                "service": "inventory-service",
+                "timestamp": "2026-09-15T10:10:00Z",
+                "trace_id": "trace-51"
+              }
+            },
+            {
+              "evidence_id": "E0007",
+              "row_index": 0,
+              "row": {
+                "event": "pool_saturation",
+                "pool_capacity": 32,
+                "pool_used": 32,
+                "service": "inventory-service",
+                "timestamp": "2026-09-15T10:10:00Z"
+              }
+            },
+            {
+              "evidence_id": "E0008",
+              "row_index": 0,
+              "row": {
+                "event": "pod_ready",
+                "ready": true,
+                "service": "inventory-service",
+                "timestamp": "2026-09-15T10:10:00Z"
+              }
+            }
+          ]
+        },
+        {
+          "key": "trace_id",
+          "value": "trace-51",
+          "matches": [
+            {
+              "evidence_id": "E0005",
+              "row_index": 0,
+              "row": {
+                "dependency": "inventory-service",
+                "event": "dependency_timeout",
+                "message": "Inventory request timed out",
+                "request_id": "r-51",
+                "service": "payment-service",
+                "timestamp": "2026-09-15T10:10:00Z",
+                "trace_id": "trace-51"
+              }
+            },
+            {
+              "evidence_id": "E0006",
+              "row_index": 0,
+              "row": {
+                "dependency": "inventory-service",
+                "event": "dependency_timeout",
+                "message": "Inventory request timed out",
+                "request_id": "r-51",
+                "service": "payment-service",
+                "timestamp": "2026-09-15T10:10:00Z",
+                "trace_id": "trace-51"
+              }
+            },
+            {
+              "evidence_id": "E0006",
+              "row_index": 1,
+              "row": {
+                "event": "db_pool_exhausted",
+                "message": "Database connection pool exhausted",
+                "request_id": "r-51",
+                "service": "inventory-service",
+                "timestamp": "2026-09-15T10:10:00Z",
+                "trace_id": "trace-51"
+              }
+            }
+          ]
+        },
+        {
+          "key": "request_id",
+          "value": "r-51",
+          "matches": [
+            {
+              "evidence_id": "E0005",
+              "row_index": 0,
+              "row": {
+                "dependency": "inventory-service",
+                "event": "dependency_timeout",
+                "message": "Inventory request timed out",
+                "request_id": "r-51",
+                "service": "payment-service",
+                "timestamp": "2026-09-15T10:10:00Z",
+                "trace_id": "trace-51"
+              }
+            },
+            {
+              "evidence_id": "E0006",
+              "row_index": 0,
+              "row": {
+                "dependency": "inventory-service",
+                "event": "dependency_timeout",
+                "message": "Inventory request timed out",
+                "request_id": "r-51",
+                "service": "payment-service",
+                "timestamp": "2026-09-15T10:10:00Z",
+                "trace_id": "trace-51"
+              }
+            },
+            {
+              "evidence_id": "E0006",
+              "row_index": 1,
+              "row": {
+                "event": "db_pool_exhausted",
+                "message": "Database connection pool exhausted",
+                "request_id": "r-51",
+                "service": "inventory-service",
+                "timestamp": "2026-09-15T10:10:00Z",
+                "trace_id": "trace-51"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "conclusions": [
+    {
+      "root_cause": [
+        "resource exhaustion",
+        "dependency failure"
+      ],
+      "supporting_evidence": [
+        "E0006",
+        "E0007",
+        "E0005",
+        "E0001",
+        "E0002",
+        "E0003",
+        "E0004",
+        "E0008"
+      ],
+      "confidence": "qualitatively supported; not a calibrated probability",
+      "alternative_explanations": [
+        {
+          "name": "application_failure",
+          "claim": "application failure",
+          "status": "INCONCLUSIVE",
+          "supporting": [],
+          "contradicting": [],
+          "explanation": "Demo rules found insufficient evidence."
+        },
+        {
+          "name": "network_failure",
+          "claim": "network failure",
+          "status": "INCONCLUSIVE",
+          "supporting": [],
+          "contradicting": [],
+          "explanation": "Demo rules found insufficient evidence."
+        }
+      ],
+      "recommended_actions": "Human verification of findings before remediation; no tasks executed."
+    }
+  ],
+  "iterations": [
+    {
+      "iterations": 1,
+      "stop": "sufficient_evidence"
+    }
+  ],
+  "missing_evidence": [],
+  "human_review_required": false,
+  "audit": [
+    {
+      "id": "A0001",
+      "time": "2026-12-28T07:00:57.687661+00:00",
+      "event": "investigation_started",
+      "name": "KubernetesFailure"
+    },
+    {
+      "id": "A0002",
+      "time": "2026-12-28T07:00:57.691204+00:00",
+      "event": "evidence_attached",
+      "source": "incidents"
+    },
+    {
+      "id": "A0003",
+      "time": "2026-12-28T07:00:57.693325+00:00",
+      "event": "evidence_attached",
+      "source": "stage_a"
+    },
+    {
+      "id": "A0004",
+      "time": "2026-12-28T07:00:57.693416+00:00",
+      "event": "evidence_attached",
+      "source": "stage_b"
+    },
+    {
+      "id": "A0005",
+      "time": "2026-12-28T07:00:57.693446+00:00",
+      "event": "evidence_attached",
+      "source": "stage_c"
+    },
+    {
+      "id": "A0006",
+      "time": "2026-12-28T07:00:57.693513+00:00",
+      "event": "evidence_attached",
+      "source": "raw_logs"
+    },
+    {
+      "id": "A0007",
+      "time": "2026-12-28T07:00:57.693577+00:00",
+      "event": "prompt_set_loaded",
+      "name": "evidence_first"
+    },
+    {
+      "id": "A0008",
+      "time": "2026-12-28T07:00:57.693583+00:00",
+      "event": "skill_loaded",
+      "name": "kubernetes_troubleshooting"
+    },
+    {
+      "id": "A0009",
+      "time": "2026-12-28T07:00:57.693588+00:00",
+      "event": "skill_loaded",
+      "name": "prometheus_analysis"
+    },
+    {
+      "id": "A0010",
+      "time": "2026-12-28T07:00:57.696507+00:00",
+      "event": "discovered",
+      "subject": "affected_services",
+      "result": [
+        "payment-service"
+      ]
+    },
+    {
+      "id": "A0011",
+      "time": "2026-12-28T07:00:57.696542+00:00",
+      "event": "discovered",
+      "subject": "incident_time_range",
+      "result": [
+        "2026-09-15T10:10:00Z",
+        "2026-09-15T10:10:00Z"
+      ]
+    },
+    {
+      "id": "A0012",
+      "time": "2026-12-28T07:00:57.697257+00:00",
+      "event": "iteration_started",
+      "iteration": 1
+    },
+    {
+      "id": "A0013",
+      "time": "2026-12-28T07:00:57.697372+00:00",
+      "event": "collection_succeeded",
+      "collector": "application_logs",
+      "policy": "auto_approved"
+    },
+    {
+      "id": "A0014",
+      "time": "2026-12-28T07:00:57.697445+00:00",
+      "event": "collection_succeeded",
+      "collector": "prometheus_metrics",
+      "policy": "auto_approved"
+    },
+    {
+      "id": "A0015",
+      "time": "2026-12-28T07:00:57.697498+00:00",
+      "event": "collection_succeeded",
+      "collector": "kubernetes_events",
+      "policy": "auto_approved"
+    },
+    {
+      "id": "A0016",
+      "time": "2026-12-28T07:00:57.698032+00:00",
+      "event": "derived_evidence",
+      "operation": "Exact correlation by timestamp, service, trace_id, request_id",
+      "parents": [
+        "E0001",
+        "E0002",
+        "E0003",
+        "E0004",
+        "E0005",
+        "E0006",
+        "E0007",
+        "E0008"
+      ]
+    },
+    {
+      "id": "A0017",
+      "time": "2026-12-28T07:00:57.699405+00:00",
+      "event": "hypothesis_evaluated",
+      "name": "resource_exhaustion",
+      "status": "SUPPORTED",
+      "support": [
+        "E0006",
+        "E0007"
+      ],
+      "contradict": []
+    },
+    {
+      "id": "A0018",
+      "time": "2026-12-28T07:00:57.699506+00:00",
+      "event": "hypothesis_evaluated",
+      "name": "application_failure",
+      "status": "INCONCLUSIVE",
+      "support": [],
+      "contradict": []
+    },
+    {
+      "id": "A0019",
+      "time": "2026-12-28T07:00:57.699564+00:00",
+      "event": "hypothesis_evaluated",
+      "name": "network_failure",
+      "status": "INCONCLUSIVE",
+      "support": [],
+      "contradict": []
+    },
+    {
+      "id": "A0020",
+      "time": "2026-12-28T07:00:57.699709+00:00",
+      "event": "hypothesis_evaluated",
+      "name": "dependency_failure",
+      "status": "SUPPORTED",
+      "support": [
+        "E0005",
+        "E0006"
+      ],
+      "contradict": []
+    },
+    {
+      "id": "A0021",
+      "time": "2026-12-28T07:00:57.706204+00:00",
+      "event": "loop_stopped",
+      "reason": "sufficient_evidence",
+      "iterations": 1
+    },
+    {
+      "id": "A0022",
+      "time": "2026-12-28T07:00:57.708266+00:00",
+      "event": "investigation_finished",
+      "review_required": false
+    }
+  ],
+  "collection_attempts": 3,
+  "backend_mode": "fictional_demo",
+  "reasoner_mode": "fictional_rules"
+}

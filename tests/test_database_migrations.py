@@ -11,8 +11,10 @@ from unittest.mock import patch
 from alembic import command
 from alembic.config import Config
 from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import CheckConstraint, create_engine, inspect
+from sqlalchemy.exc import IntegrityError
 
 from loghawk.database import database_layer
 from loghawk.database.database_state import classify_database
@@ -289,12 +291,84 @@ class DatabaseMigrations(unittest.TestCase):
                 engine.dispose()
 
     def test_schema_parity_detects_missing_index(self):
-        self.upgrade("0032_evidence_types")
+        self.upgrade()
+        self.sql("DROP INDEX rca_incident_sources_created_at")
         with self.assertRaises(AssertionError) as failure:
             self.check_current("server")
         self.assertIn("rca_incident_sources.get_indexes", str(failure.exception))
+        self.sql("CREATE INDEX rca_incident_sources_created_at ON rca_incident_sources (created_at)")
+        self.check_current("server")
+
+    def _seed_check_constraint_rows(self, role="server"):
+        self.sql("INSERT INTO tasks (id,name,userid,category,artifact_type,created_at,updated_at) "
+                 "VALUES ('task','task','alice','example','python','t','t')")
+        self.sql("INSERT INTO task_messages (id,task_id,userid,role,content,created_at) "
+                 "VALUES ('message','task','alice','user','keep','t')")
+        if role == "server":
+            self.sql("INSERT INTO config_sets (id,name,external_data_use,train_sources_json,"
+                     "detect_sources_json,output_bucket,output_batch,created_at,updated_at) "
+                     "VALUES ('config','config',0,'[]','[]','bucket','batch','t','t')")
+            self.sql("INSERT INTO pipelines (id,name,config_set_id,run_mode,created_at,updated_at) "
+                     "VALUES ('pipeline','pipeline','config','train-detect','t','t')")
+            self.sql("INSERT INTO pipeline_runs (id,pipeline_id,workflow_id,status,started_at) "
+                     "VALUES ('run','pipeline','workflow','COMPLETED','t')")
+        self.conn.commit()
+
+    def test_restore_check_constraints_preserves_server_rows(self):
+        self.upgrade("0033_schema_indexes")
+        self._seed_check_constraint_rows()
         self.upgrade()
         self.check_current("server")
+        self.assertEqual(self.sql("SELECT role,content FROM task_messages").all(), [("user", "keep")])
+        self.assertEqual(self.sql("SELECT run_mode FROM pipelines").scalar_one(), "train-detect")
+        self.assertEqual(self.sql("SELECT pipeline_id FROM pipeline_runs").scalar_one(), "pipeline")
+        with self.assertRaises(IntegrityError):
+            self.sql("UPDATE task_messages SET role='invalid'")
+        with self.assertRaises(IntegrityError):
+            self.sql("UPDATE pipelines SET run_mode='invalid'")
+
+    def test_restore_check_constraints_preserves_console_rows(self):
+        self.upgrade("0033_schema_indexes", role="console")
+        self._seed_check_constraint_rows("console")
+        self.upgrade(role="console")
+        self.check_current("console")
+        self.assertEqual(self.sql("SELECT role,content FROM task_messages").all(), [("user", "keep")])
+        with self.assertRaises(IntegrityError):
+            self.sql("UPDATE task_messages SET role='invalid'")
+
+    def test_restore_check_constraints_preserves_legacy_rules(self):
+        self.upgrade("0033_schema_indexes")
+        operations = Operations(MigrationContext.configure(self.conn))
+        for table, condition in (
+                ("task_messages", "role IN ('user', 'assistant')"),
+                ("pipelines", "run_mode IN ('train', 'detect', 'train-detect')")):
+            with operations.batch_alter_table(
+                    table, recreate="always", table_args=(CheckConstraint(condition),)):
+                pass
+        self.conn.commit()
+        self._seed_check_constraint_rows()
+        before = {table: inspect(self.conn).get_check_constraints(table)
+                  for table in ("task_messages", "pipelines")}
+        self.assertTrue(all(len(checks) == 1 and checks[0]["name"] is None for checks in before.values()))
+        self.upgrade()
+        for table, checks in before.items():
+            self.assertEqual(inspect(self.conn).get_check_constraints(table), checks)
+        self.assertEqual(self.sql("SELECT content FROM task_messages").scalar_one(), "keep")
+        self.assertEqual(self.sql("SELECT pipeline_id FROM pipeline_runs").scalar_one(), "pipeline")
+
+    def test_restore_check_constraints_rejects_invalid_data_before_changes(self):
+        self.upgrade("0033_schema_indexes")
+        self._seed_check_constraint_rows()
+        self.sql("UPDATE pipelines SET run_mode='invalid'")
+        self.conn.commit()
+        with self.assertRaisesRegex(RuntimeError, "invalid run_mode values"):
+            self.upgrade()
+        self.conn.rollback()
+        for table in ("task_messages", "pipelines"):
+            self.assertEqual(inspect(self.conn).get_check_constraints(table), [])
+        self.assertEqual(self.sql("SELECT version_num FROM alembic_version").scalar_one(),
+                         "0033_schema_indexes")
+        self.assertEqual(self.sql("SELECT run_mode FROM pipelines").scalar_one(), "invalid")
 
     def test_fresh_server(self):
         self.upgrade()
@@ -337,6 +411,23 @@ class DatabaseMigrations(unittest.TestCase):
         self.assertEqual(self.sql("SELECT name FROM rca_evidence_sources").scalar_one(), "demo.log")
         self.check_current("server")
 
+    def test_evidence_import_metadata_upgrade(self):
+        self.upgrade("0034_restore_check_constraints")
+        self.sql("INSERT INTO rca_evidence_sources (id,userid,name,evidence_type,format,status,"
+                 "mapping_json,record_count,created_at,updated_at) VALUES "
+                 "('s','alice','demo.log','raw-logs','log','READY','{}',1,'t','t')")
+        self.sql("INSERT INTO rca_evidence_records (id,source_id,record_number,source_line_number,"
+                 "original_record_json,created_at) VALUES ('r','s',1,7,'{}','t')")
+        self.upgrade()
+        self.check_current("server")
+        self.assertEqual(tuple(self.sql("SELECT id,evidence_type,evidence_type_revision_id,"
+                                        "evidence_type_name FROM rca_evidence_sources").one()),
+                         ("s", "raw-logs", None, None))
+        self.assertEqual(tuple(self.sql("SELECT id,source_id,record_number,source_line_number,"
+                                        "original_record_json,record_kind,location_json "
+                                        "FROM rca_evidence_records").one()),
+                         ("r", "s", 1, 7, "{}", None, "{}"))
+
     def test_upgrade_from_0031(self):
         self.upgrade("0031_remediation_executions")
         self.sql("INSERT INTO rca_investigations (id,userid,problem,reported_context_json,"
@@ -377,5 +468,17 @@ class DatabaseMigrations(unittest.TestCase):
             if len(revisions) > 1:
                 self.assertEqual(sql("SELECT content,approved,enabled FROM task_artifacts "
                                      "WHERE id='artifact'").all(), [("sample code", 0, 0)])
-            return sql("SELECT type,name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' "
-                       "ORDER BY type,name").all()
+            # SQLite batch rebuilding can emit equivalent constraints in a
+            # different order. Compare reflected definitions on rebuilt tables
+            # while retaining the existing exact comparison for other objects.
+            inspector = inspect(connection)
+            methods = ("get_columns", "get_pk_constraint", "get_foreign_keys",
+                       "get_unique_constraints", "get_check_constraints", "get_indexes")
+            objects = sql("SELECT type,name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' "
+                          "ORDER BY type,name").all()
+            return [
+                (kind, name, {method: reflection_signature(getattr(inspector, method)(name))
+                              for method in methods}
+                 if kind == "table" and name in {"pipelines", "task_messages"} else ddl)
+                for kind, name, ddl in objects
+            ]

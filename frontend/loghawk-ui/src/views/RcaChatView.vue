@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter, onBeforeRouteUpdate } from "vue-router";
 import { ApiError, sendRcaMessage, stopRcaRequest, confirmRcaCollector, retryRcaExplanation, regenerateRcaExplanation, reviewRcaExplanation, getRcaProfiles, getRcaProgress, getCurrentUser, listInvestigations, listPromptSets, getPromptSet } from "../services/api";
+import { evidenceReadSummary, evidenceToolLabel } from "../utils/rcaTimeline";
 import RcaLiveProgress from "../components/RcaLiveProgress.vue";
 import SkillPicker from "../components/SkillPicker.vue";
 import { restoreSkillSelection, savedSkillNames, selectionPairs } from "../services/skillWorkspace";
@@ -840,6 +841,7 @@ async function decide(approved: boolean) {
               · Discovery requests: {{ message.execution.loop_progress.discovery_calls }} / {{ message.execution.loop_progress.limits.MAX_DISCOVERY_CALLS }}
               · Execution requests: {{ message.execution.loop_progress.execution_requests }} / {{ message.execution.loop_progress.limits.MAX_EXECUTION_REQUESTS }}
               · RAG searches: {{ message.execution.loop_progress.knowledge_searches }}<template v-if="message.execution.loop_progress.limits.MAX_RAG_SEARCHES != null"> / {{ message.execution.loop_progress.limits.MAX_RAG_SEARCHES }}</template>
+              <template v-if="message.execution.loop_progress.evidence_reads != null"> · Evidence reads: {{ message.execution.loop_progress.evidence_reads }} / {{ message.execution.loop_progress.limits.MAX_EVIDENCE_READS }}</template>
               <template v-if="message.execution.loop_progress.raw_correlation_calls != null && (currentInvestigationId || message.execution.loop_progress.raw_correlation_calls > 0)"> · Raw-log correlations: {{ message.execution.loop_progress.raw_correlation_calls }}<template v-if="message.execution.loop_progress.limits.MAX_RAW_CORRELATION_CALLS != null"> / {{ message.execution.loop_progress.limits.MAX_RAW_CORRELATION_CALLS }}</template></template></p>
             <p v-if="currentInvestigationId && message.execution.loop_progress.raw_correlation_remaining_seconds != null">Raw-log correlation budget at last update: {{ Math.max(0, Math.floor(message.execution.loop_progress.raw_correlation_remaining_seconds)) }} seconds</p>
             <p v-if="message.execution.loop_progress.stop_reason">{{ message.execution.loop_progress.stop_reason }}</p>
@@ -856,12 +858,13 @@ async function decide(approved: boolean) {
           </details>
           <ul v-if="message.execution.events.length">
             <li v-for="(event, eventIndex) in message.execution.events" :key="eventIndex">
-              {{ event.tool_type === 'raw_correlation' || event.collector === 'analyze_raw_logs' ? 'Raw-log correlation'
-                : event.tool_type === 'skill_activation' ? 'Investigation skill activated' : event.tool_type === 'knowledge_search' ? 'RAG search' : event.collector === 'unknown' ? 'Tool request' : event.collector }}
+              {{ evidenceToolLabel(event.tool_type, event.collector) ?? (event.tool_type === 'raw_correlation' || event.collector === 'analyze_raw_logs' ? 'Raw-log correlation'
+                : event.tool_type === 'skill_activation' ? 'Investigation skill activated' : event.tool_type === 'knowledge_search' ? 'RAG search' : event.collector === 'unknown' ? 'Tool request' : event.collector) }}
               <span v-if="event.version"> · Version {{ event.version }}</span> — {{ event.status }}
               <span v-if="event.run_id"> · Run {{ event.run_id }}</span>
               <p v-if="event.status === 'FAILED' && (event.tool_type === 'collector' || !event.tool_type) && firstSavedErrorLine(event.evidence)">Failure: {{ firstSavedErrorLine(event.evidence) }}</p>
               <div v-if="event.reason">{{ event.reason }}</div>
+              <p v-else-if="evidenceToolLabel(event.tool_type, event.collector)">{{ evidenceReadSummary(event.evidence) }}</p>
               <details v-if="event.arguments">
                 <summary>Input arguments</summary>
                 <pre>{{ JSON.stringify(event.arguments, null, 2) }}</pre>
@@ -890,8 +893,9 @@ async function decide(approved: boolean) {
                 <details v-if="event.raw_correlation.coverage"><summary>Coverage details</summary><pre>{{ JSON.stringify(event.raw_correlation.coverage, null, 2) }}</pre></details>
               </details>
               <details v-if="event.evidence">
-                <summary>{{ event.tool_type === "skill_activation" ? "Skill activation · instructions and contracts" : event.tool_type === "knowledge_search" ? "RAG excerpts · background knowledge" : event.tool_type === "assessment" ? "Assessment" : event.tool_type === "raw_correlation" ? "Saved correlation data" : "Collector evidence" }}</summary>
-                <p v-if="event.tool_type !== 'raw_correlation' && event.tool_type !== 'skill_activation'">
+                <summary>{{ evidenceToolLabel(event.tool_type, event.collector) ? "Saved evidence read" : event.tool_type === "skill_activation" ? "Skill activation · instructions and contracts" : event.tool_type === "knowledge_search" ? "RAG excerpts · background knowledge" : event.tool_type === "assessment" ? "Assessment" : event.tool_type === "raw_correlation" ? "Saved correlation data" : "Collector evidence" }}</summary>
+                <p v-if="evidenceToolLabel(event.tool_type, event.collector)">Only selected records from the saved request are accessible. No collector ran.</p>
+                <p v-else-if="event.tool_type !== 'raw_correlation' && event.tool_type !== 'skill_activation'">
                   {{ event.tool_type === "knowledge_search" || message.execution.evidence_redaction_enabled
                     ? "Sensitive-value redaction was enabled for this request; output may also be truncated."
                     : "Sensitive-value redaction was disabled for this request; output may also be truncated." }}

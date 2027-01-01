@@ -268,20 +268,11 @@ def link_incident(key,user,incident_id):
             db.execute("INSERT INTO rca_investigation_incidents (id,investigation_id,incident_id,created_at) VALUES (?,?,?,?)",(uuid4().hex,key,incident_id,utc_now()))
     return detail(key,user)
 
-def set_source_type(key, user, source_id, evidence_type):
-    if evidence_type not in {"stage-a", "stage-b", "stage-c", "raw-logs", "other"}:
-        raise ValueError("Invalid evidence type.")
+def set_source_type(key, user, source_id, evidence_type, revision_id=None):
+    from loghawk.api.services.evidence_type_selection import reclassify
     with connect("server") as db:
-        require(db, key, user, write=True)
         source = source_access(db, key, source_id, user, write=True)
-        if source["status"] not in {"READY", "FAILED"}:
-            raise ValueError("Only ready or failed sources can be reclassified.")
-        previous = source["evidence_type"]
-        db.execute(
-            "UPDATE rca_evidence_sources SET evidence_type=?,updated_at=? WHERE id=?",
-            (evidence_type, utc_now(), source_id),
-        )
-    return {"source_id": source_id, "previous_type": previous, "evidence_type": evidence_type}
+        return reclassify(db, source, user, evidence_type, revision_id)
 
 
 def _attachment_target(db, key, user, source_id, incident_id):

@@ -1,0 +1,45 @@
+investigation KubernetesFailure {
+    objective "Identify the root cause of service failure"
+    evidence {
+        incidents
+        stage_a
+        stage_b
+        stage_c
+        raw_logs
+    }
+    prompt_set evidence_first
+    skill kubernetes_troubleshooting
+    skill prometheus_analysis
+    discover affected_services
+    discover incident_time_range
+    hypothesis {
+        resource_exhaustion
+        application_failure
+        network_failure
+        dependency_failure
+    }
+    investigate until sufficient_evidence {
+        collect relevant_evidence
+        correlate evidence by {
+            timestamp
+            service
+            trace_id
+            request_id
+        }
+        evaluate hypotheses
+        if evidence_missing {
+            discover eligible_collectors
+            collect additional_evidence
+        }
+        if evidence_conflicting {
+            investigate contradiction
+        }
+    }
+    conclude {
+        root_cause
+        supporting_evidence
+        confidence
+        alternative_explanations
+        recommended_actions
+    }
+}

@@ -15,6 +15,7 @@ from loghawk import config
 from loghawk.api.services import collector_tool_store as store, task_runner, task_store2, investigation_context
 from loghawk.api.services import investigation_assessment as assessment, rag_service, rca_profiles
 from loghawk.api.services import investigation_raw_correlation as raw_correlation
+from loghawk.api.services import investigation_evidence_tools as evidence_tools
 from loghawk.api.services import investigation_conclusion_review as conclusion_review
 from loghawk.api.services import investigation_current_status as current_status
 from loghawk.api.services.collector_evidence import bounded_json, compact_evidence, decision_evidence_view, evidence_metadata, prepare_model_evidence
@@ -233,6 +234,14 @@ def _finalization_reserve(state):
         config.LH_LLM_TOOL_TIMEOUT_SECONDS * 0.25)))
 
 
+class _ModelTurnTimeout(TimeoutError):
+    """Timeout raised by the model call itself, after dispatch."""
+
+
+class _ModelToolParseError(RuntimeError):
+    """Ollama failed to parse the model's tool call after dispatch."""
+
+
 def _begin_structured_finish(request_id, state, userid, deadline, kind, reason):
     """Schedule one JSON assessment using focused saved evidence."""
     store.raise_if_stopped(request_id)
@@ -276,6 +285,7 @@ def _progress(state, *, reason=None):
         "discovery_replays": state.get("discovery_replays", 0),
         "execution_requests": state["execution_requests"],
         "knowledge_searches": state.get("knowledge_searches", 0),
+        **({"evidence_reads": state["evidence_reads"]} if "evidence_reads" in state else {}),
         "raw_correlation_calls": state.get("raw_correlation_calls", 0),
         "raw_correlation_remaining_seconds": round(max(0, state.get(
             "raw_correlation_remaining_seconds", 0)), 2),
@@ -339,6 +349,35 @@ def _execute_tracked(request_id, state, target, arguments, userid, deadline, *, 
         text = prepare_model_evidence(original, config.LH_LLM_TOOL_MAX_RESULT_CHARS,
                                       state.get("evidence_aliases"))
     return text
+
+
+def _read_investigation_evidence(request_id, state, name, payload, deadline):
+    """Read from this request only. Replays reuse the audited result and its labels."""
+    snapshot = state["investigation_context"]
+    args = evidence_tools.arguments(name, payload)
+    key = evidence_tools.fingerprint(name, args)
+    cache = state.setdefault("evidence_read_cache", {})
+    target = {"name": name, "version": "1"}
+    if key in cache:
+        event_id = cache[key]
+        text = store.saved_execution_evidence(request_id, event_id)
+        if not text:
+            raise ValueError("The previous evidence read is unavailable.")
+        store.record(request_id, target, redact(args), "COMPLETED",
+                     _json({"original_event_id": event_id, "reused": True}), tool_type="evidence_replay")
+        return event_id, text
+
+    if not evidence_tools.available(state):
+        raise ValueError("No evidence reads remain. Use previously returned records.")
+    if _remaining(deadline) <= _finalization_reserve(state):
+        raise ValueError("The remaining time is reserved for the final assessment.")
+    text = evidence_tools.result(name, snapshot, args, state["evidence_aliases"],
+                                 state.get("citable_evidence_labels", []))
+    store.raise_if_stopped(request_id)
+    event_id = store.record(request_id, target, redact(args), "COMPLETED", text, tool_type="evidence_read")
+    cache[key] = event_id
+    state["evidence_reads"] = state.get("evidence_reads", 0) + 1
+    return event_id, text
 
 
 def _search_knowledge(request_id, state, arguments, deadline):
@@ -563,6 +602,25 @@ def _finish_requested_runbook_search(request_id, state, decision, *, forced=Fals
     return decision
 
 
+def _assessment_array_feedback(payload):
+    """Identify both string-array errors together without echoing model content."""
+    if not isinstance(payload, dict):
+        return ""
+    invalid = []
+    for field in ("missing_evidence", "next_steps"):
+        items = payload.get(field)
+        if not isinstance(items, list) or any(not isinstance(item, str) for item in items):
+            invalid.append(field)
+    if not invalid:
+        return ""
+    return "\nAssessment format correction:\n" + _json({
+        "invalid_fields": invalid,
+        "expected": "Arrays of plain strings. Use [] when empty.",
+        "format_example": {"missing_evidence": ["Evidence gap"], "next_steps": ["Follow-up action"]},
+        "retry": "Resubmit the complete finish_investigation arguments with these fields corrected.",
+    })
+
+
 def _finish_current_check(request_id, state, decision, *, forced=False):
     """Preserve the assessment and reconcile collection before reporting a gap."""
     _reconcile_current_check(request_id, state)
@@ -599,6 +657,7 @@ def _discovery_progress(state):
 def _investigation_progress_marker(state):
     """Track accepted work and newly supplied contracts, not tool-call syntax."""
     return _discovery_progress(state) + [
+        *([state["evidence_reads"]] if "evidence_reads" in state else []),
         [[key, str(target.get("version", ""))]
          for key, target in sorted(state.get("catalog", {}).items())]]
 
@@ -668,6 +727,8 @@ def _available_tools(state):
         tools = [tool for tool in tools if tool["function"]["name"] == "list_collectors"]
     if state.get("investigation_context"):
         extra = investigation_tools
+        if evidence_tools.available(state) and not _current_outcome_phase(state):
+            extra.extend(evidence_tools.tools())
         if state.get("knowledge_searches", 0) >= _limit(state, "MAX_RAG_SEARCHES"):
             extra = [tool for tool in extra if tool["function"]["name"] != "search_knowledge"]
         raw_sources = any(source.get("evidence_type") == "raw-logs"
@@ -1789,6 +1850,12 @@ def _visible_labels(prepared_context, views):
         payload = json.loads(view["text"])
         if not isinstance(payload, dict):
             continue
+        if view.get("event", {}).get("tool_type") == "evidence_read":
+            # Only the outer record envelopes are server-authored. File fields
+            # may themselves contain arbitrary IDs or citation-shaped strings.
+            for record in payload.get("records", []):
+                add(record)
+            continue
         add(payload)
         for chunk in payload.get("chunks", []):
             add(chunk)
@@ -1845,6 +1912,42 @@ def _decision_minimums(snapshot, events, aliases, reports, ceiling, correlation_
     return views, core if keys else None, audit
 
 
+def _fit_evidence_type_guidance(snapshot, context, views, make_messages, messages,
+                                estimated, tools, budget, model):
+    """Use only spare input tokens. Never shrink evidence to fit authored advice."""
+    visible = {item["evidence_id"] for item in context.get("evidence", []) if item.get("evidence_id")}
+    for view in views:
+        if view["event"].get("tool_type") == "evidence_read":
+            # Only server-authored envelopes can scope guidance, never nested file fields.
+            page = json.loads(view["text"])
+            for key in ("sources", "records"):
+                visible.update(row["evidence_id"] for row in page.get(key, []) if row.get("evidence_id"))
+
+    entries = investigation_context.evidence_type_guidance(snapshot, visible)
+    # Try the full set first. If necessary, fit a prefix of the shortest complete
+    # entries so one long definition cannot prevent smaller revisions from fitting.
+    entries.sort(key=lambda entry: len(_json(entry)))
+    low, high = 0, len(entries)
+    count = high
+    while low < high and estimated < budget:
+        candidate = make_messages(context, views, guidance=entries[:count])
+        cost = _input_tokens(candidate, tools, model)
+        if cost <= budget:
+            messages, estimated, low = candidate, cost, count
+        else:
+            high = count - 1
+        count = (low + high + 1) // 2
+
+    included = [item["applies_to"] for item in entries[:low]]
+    omitted = [item["applies_to"] for item in entries[low:]]
+    metadata = {
+        "included_revisions": len(included), "included_source_groups": included,
+        "omitted_revisions": len(omitted), "omitted_for_budget": omitted,
+        "unavailable_sources": sorted(visible.difference(*included, *omitted)),
+    }
+    return messages, estimated, entries[:low], metadata
+
+
 def _prepare_model_inputs(snapshot, events, aliases, make_messages, tools, budget, drop_history=None,
                           model=None, context_length=None, max_tokens=None, correlation_reports=None,
                           shrink_ledger=None, shrink_discovery=None, shrink_rejections=None,
@@ -1860,6 +1963,14 @@ def _prepare_model_inputs(snapshot, events, aliases, make_messages, tools, budge
     weights = {event["call_id"]: (1.5 if event.get("tool_type") == "knowledge_search" else 2)
                for event in events}
     floors = {key: min(ceiling, 768) for key in limits}
+    for event in events:
+        if event.get("tool_type") == "evidence_read":
+            key = event["call_id"]
+            limits[key] = min(ceiling, (snapshot or {}).get("evidence_tools", {}).get("max_result_chars", ceiling))
+            # A saved read can collapse to an explicit omission before losing
+            # required application measurements or validated correlation chains.
+            floors[key] = min(limits[key], 64)
+            weights[key] = 1
     if snapshot:
         limits["context"] = ceiling
         weights["context"] = 4
@@ -1888,10 +1999,16 @@ def _prepare_model_inputs(snapshot, events, aliases, make_messages, tools, budge
             if (correlation_core and not _correlation_keys(correlation_core).issubset(
                     _correlation_keys(prepared_context["raw_log_correlation"]))):
                 prepared_context["raw_log_correlation"] = deepcopy(correlation_core)
-        views = [{"event": event, "limit": limits[event["call_id"]],
-                  "text": (protected_views[event["call_id"]] if event["call_id"] in protected_views else
-                           prepare_model_evidence(event["evidence"], limits[event["call_id"]], aliases))}
-                 for event in events]
+        views = []
+        for event in events:
+            key = event["call_id"]
+            if key in protected_views:
+                text = protected_views[key]
+            elif event.get("tool_type") == "evidence_read":
+                text = evidence_tools.model_view(event["evidence"], limits[key])
+            else:
+                text = prepare_model_evidence(event["evidence"], limits[key], aliases)
+            views.append({"event": event, "limit": limits[key], "text": text})
         duplicates = _deduplicate_prepared_knowledge(views)
         messages = make_messages(prepared_context, views)
         estimated = _input_tokens(messages, tools, model)
@@ -1908,6 +2025,13 @@ def _prepare_model_inputs(snapshot, events, aliases, make_messages, tools, budge
         if retention is not None:
             reduction_audit["decision_evidence_retention"] = retention
         if estimated <= budget:
+            guidance = []
+            if (snapshot or {}).get("evidence_type_guidance_version") == 1:
+                messages, estimated, guidance, coverage = _fit_evidence_type_guidance(
+                    snapshot, prepared_context, views, make_messages, messages,
+                    estimated, tools, budget, model)
+                reduction_audit["evidence_type_guidance"] = coverage
+                reduction_audit["estimated_input_tokens"] = estimated
             info = {
                 "policy_version": PREPARATION_VERSION,
                 "estimated_input_tokens": estimated,
@@ -1923,7 +2047,10 @@ def _prepare_model_inputs(snapshot, events, aliases, make_messages, tools, budge
                     [m for m in messages if m["role"] == "system"]).encode("utf-8")).hexdigest(),
             }
             info.update(reduction_audit)
-            return messages, {"context": prepared_context, "views": views, "info": info}
+            preparation = {"context": prepared_context, "views": views, "info": info}
+            if guidance:
+                preparation["guidance_input"] = _json({"evidence_type_guidance": guidance})
+            return messages, preparation
         # Drop complete old conversation turns before reducing evidence detail.
         if drop_history and drop_history():
             reductions.append({"kind": "conversation_history", "estimated_input_tokens": estimated})
@@ -2188,8 +2315,8 @@ def _older_tool_reasoning(messages, call_ids, rejected, recorded):
             event_id = call_ids.get(key) or rejected.get(key, {}).get("event_id")
             event = recorded.get(event_id, {})
             function = call.get("function", {}).get("name")
-            expected_type = {"execute_collector": "collector",
-                             "search_knowledge": "knowledge_search"}.get(function)
+            expected_type = ("evidence_read" if function in evidence_tools.TOOL_NAMES else
+                             {"execute_collector": "collector", "search_knowledge": "knowledge_search"}.get(function))
             if (expected_type is None or event.get("tool_type") != expected_type
                     or event.get("status") not in {"COMPLETED", "FAILED", "REJECTED", "CANCELLED"}):
                 audited = False
@@ -2341,13 +2468,13 @@ def _prepare_loop_inputs(request_id, state, tools):
             workflow = _audit_copy(workflow, state.get("redact_evidence", True))
     available = {event["call_id"]: event for event in recorded_events
                  if event["call_id"] in present and event.get("evidence")
-                 and event.get("tool_type") in {"collector", "knowledge_search"}}
+                 and event.get("tool_type") in {"collector", "knowledge_search", "evidence_read"}}
     ordered_ids = list(dict.fromkeys(call_ids[m["tool_call_id"]] for m in base
                        if m.get("role") == "tool" and m.get("tool_call_id") in call_ids))
     events = [available[key] for key in ordered_ids if key in available]
     if focused_recovery is not None:
         events = [event for event in recorded_events if event.get("evidence")
-                  and event.get("tool_type") in {"collector", "knowledge_search"}]
+                  and event.get("tool_type") in {"collector", "knowledge_search", "evidence_read"}]
     ledger_rows = _collector_outcome_ledger(recorded_events,
                                             redact_evidence=state.get("redact_evidence", True))
     ledger_source_count = len(ledger_rows)
@@ -2413,7 +2540,12 @@ def _prepare_loop_inputs(request_id, state, tools):
             and isinstance(recovery_prompt.get("text"), str)):
         recovery = None
 
-    def build(prepared_context, views):
+    def build(prepared_context, views, guidance=None):
+        # Rebuild before counting tokens, including after evidence reduction.
+        for tool in tools:
+            if snapshot and tool["function"]["name"] == "finish_investigation":
+                tool["function"]["parameters"] = assessment.citation_schema(
+                    assessment.FINISH_SCHEMA, _visible_labels(prepared_context, views))
         messages = deepcopy(base)
         if skill_data is not None:
             messages[0]["content"] += "\n" + skill_instructions
@@ -2462,19 +2594,30 @@ def _prepare_loop_inputs(request_id, state, tools):
                 "discovery_requests": max(0, _limit(state, "MAX_DISCOVERY_CALLS") - state["discovery_calls"]),
                 "execution_requests": max(0, _limit(state, "MAX_EXECUTION_REQUESTS") - state["execution_requests"]),
                 "rag_searches": max(0, _limit(state, "MAX_RAG_SEARCHES") - state.get("knowledge_searches", 0)),
+                **({"evidence_reads": snapshot["evidence_tools"]["max_reads"] - state["evidence_reads"]}
+                   if "evidence_reads" in state else {}),
                 "raw_correlation_calls": max(0, _limit(state, "MAX_RAW_CORRELATION_CALLS") - state.get("raw_correlation_calls", 0)),
                 "raw_correlation_seconds": round(state.get("raw_correlation_remaining_seconds", 0), 2),
                 "finalization_reserve_seconds": _finalization_reserve(state),
             })
         by_id = {view["event"]["call_id"]: view["text"] for view in views}
-        for message in messages:
-            if message.get("role") == "tool" and call_ids.get(message.get("tool_call_id")) in by_id:
-                message["content"] = by_id[call_ids[message["tool_call_id"]]]
+        delivered = set()
+        for message in reversed(messages):
+            if message.get("role") != "tool":
+                continue
+            event_id = call_ids.get(message.get("tool_call_id"))
+            if event_id in by_id:
+                message["content"] = (by_id[event_id] if event_id not in delivered else
+                                      '{"reused_in_later_response":true}')
+                if recorded_by_id[event_id].get("tool_type") == "evidence_read":
+                    delivered.add(event_id)
         if prepared_context is not None:
             latest = next(m for m in reversed(messages) if m["role"] == "user")
             # Old pending requests may already have an appended context preview.
             question = state.get("original_question", latest["content"].split(CONTEXT_MARKER)[0])
             latest["content"] = question + CONTEXT_MARKER + _json(prepared_context)
+            if guidance:
+                latest["content"] += "\n" + _json({"evidence_type_guidance": guidance})
         if focused_recovery is not None:
             latest = next(m for m in reversed(messages) if m["role"] == "user")
             latest["content"] += ("\nFocused recovery context (recorded data):\n" + _json(focused_recovery)
@@ -2502,13 +2645,23 @@ def _prepare_loop_inputs(request_id, state, tools):
             latest["content"] += summary_text
         return messages
     budget = min(state["budget"], config.LH_LLM_TOOL_CONTEXT_LENGTH - config.LH_LLM_TOOL_MAX_TOKENS)
-    messages, preparation = _prepare_model_inputs(
-        snapshot, events, aliases, build, tools, budget,
-        drop_history=lambda: _drop_oldest_turn(base),
-        model=state.get("model"),
-        correlation_reports=state.get("raw_correlation_reports"),
-        shrink_ledger=shrink_ledger, shrink_discovery=shrink_discovery,
-        shrink_rejections=shrink_rejections, shrink_reasoning=shrink_reasoning)
+    try:
+        messages, preparation = _prepare_model_inputs(
+            snapshot, events, aliases, build, tools, budget,
+            drop_history=lambda: _drop_oldest_turn(base),
+            model=state.get("model"),
+            correlation_reports=state.get("raw_correlation_reports"),
+            shrink_ledger=shrink_ledger, shrink_discovery=shrink_discovery,
+            shrink_rejections=shrink_rejections, shrink_reasoning=shrink_reasoning)
+    except ContextBudgetError:
+        # Optional schemas must not prevent an otherwise viable investigation turn.
+        reduced = [t for t in tools if t["function"]["name"] not in evidence_tools.TOOL_NAMES]
+        if not reduced or len(reduced) == len(tools):
+            raise
+        tools[:] = reduced
+        messages, preparation = _prepare_loop_inputs(request_id, state, tools)
+        preparation["info"]["evidence_tools_omitted"] = "input_budget"
+        return messages, preparation
     preparation["info"]["skill_context"] = skill_runtime.input_metadata(
         state.get("skill_activation"), skill_instructions, skill_data)
     if skill_data is not None:
@@ -2558,6 +2711,13 @@ def _record_prepared_inputs(request_id, invocation_id, preparation, snapshot, *,
     """Store the same serialized evidence supplied to the model, not a second preparation."""
     info = preparation["info"]
     context = preparation["context"]
+    if preparation.get("guidance_input"):
+        text = preparation["guidance_input"]
+        store.record_evidence_view(
+            request_id, None, invocation_id, stage + "_evidence_type_guidance_input",
+            None, text, len(text),
+            {"source": "Saved type guidance", "citable": False,
+             **info["evidence_type_guidance"]})
     if preparation.get("finalization_input"):
         text = _audit_copy(preparation["finalization_input"], redact_evidence)
         store.record_evidence_view(
@@ -2612,7 +2772,7 @@ def _record_prepared_inputs(request_id, invocation_id, preparation, snapshot, *,
     for view in preparation["views"]:
         event = view["event"]
         meta = evidence_metadata(event["evidence"], view["text"])
-        protected = event.get("tool_type") == "knowledge_search" or redact_evidence
+        protected = event.get("tool_type") in {"knowledge_search", "evidence_read"} or redact_evidence
         meta.update(policy_version=PREPARATION_VERSION, sensitive_value_redaction_enabled=protected,
                     redacted=protected, context_reduction=view["limit"] < config.LH_LLM_TOOL_MAX_RESULT_CHARS,
                     character_counts={"saved_evidence": len(event["evidence"]), "sent_to_model": len(view["text"])})
@@ -2853,6 +3013,13 @@ def start(messages: list[dict], userid: str, *, origin_software: str = "console"
                 prompt_set_snapshot=selected_prompt_set,
             )
             state["investigation_context"] = snapshot
+            if "evidence_tools" in snapshot:
+                max_reads = snapshot["evidence_tools"]["max_reads"]
+                state["limits"] = {**state["limits"], "MAX_EVIDENCE_READS": max_reads}
+                state["evidence_reads"] = 0
+                store.initialize_history(request_id, str(redact(messages[-1].get("content", ""))),
+                                         {"effective_limits": state["limits"],
+                                          "LH_LLM_TOOL_MAX_EVIDENCE_READS": max_reads})
             state["original_question"] = messages[-1].get("content", "")
             state["messages"][0]["content"] = snapshot["prompts"][2]["text"].partition("\n[explanation]\n")[0].removeprefix("[loop]\n")
             state["evidence_references"] = assessment.context_references(snapshot)
@@ -3028,6 +3195,8 @@ def _loop(request_id, state, userid):
                 elif function.get("name") == "execute_collector":
                     if state["execution_requests"] >= _limit(state, "MAX_EXECUTION_REQUESTS"):
                         raise ValueError("Maximum collector execution requests reached.")
+                elif state.get("investigation_context") and function.get("name") in evidence_tools.TOOL_NAMES:
+                    target = {"name": function["name"], "version": "1"}
                 elif state.get("investigation_context") and function.get("name") in {"search_knowledge", "finish_investigation", "analyze_raw_logs", "record_current_check"}:
                     if function["name"] == "search_knowledge":
                         state["knowledge_searches"] += 1
@@ -3089,6 +3258,12 @@ def _loop(request_id, state, userid):
                         store.record(request_id, {"name": "list_collectors"}, redact(arguments), "COMPLETED", text,
                                      tool_type="discovery_replay" if replayed else "discovery")
                         state.setdefault("discovery_ids", []).append(call["id"])
+                        state["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": text})
+                        continue
+                    if state.get("investigation_context") and function.get("name") in evidence_tools.TOOL_NAMES:
+                        event_id, text = _read_investigation_evidence(
+                            request_id, state, function["name"], payload, deadline)
+                        state.setdefault("evidence_call_ids", {})[call["id"]] = event_id
                         state["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": text})
                         continue
                     if state.get("investigation_context") and function.get("name") == "search_knowledge":
@@ -3187,6 +3362,8 @@ def _loop(request_id, state, userid):
                 except (ValueError, TypeError) as exc:
                     text = str(redact(str(exc)))
                     name = function.get("name", "unknown")
+                    if name == "finish_investigation":
+                        text += _assessment_array_feedback(payload)
                     if name == "record_current_check" and reference_audit:
                         text += ("\nReference resolution (recorded data):\n" + _json(
                             _audit_copy(reference_audit, state.get("redact_evidence", True))))
@@ -3248,9 +3425,11 @@ def _loop(request_id, state, userid):
                     else:
                         audit_arguments = payload
                     rejected_event_id = store.record(request_id, rejected_target,
-                                 _audit_copy(audit_arguments, state.get("redact_evidence", True)),
+                                 _audit_copy(audit_arguments, name in evidence_tools.TOOL_NAMES
+                                             or state.get("redact_evidence", True)),
                                  "REJECTED", text,
-                                 tool_type="current_check" if name == "record_current_check" else None)
+                                 tool_type=("evidence_read" if name in evidence_tools.TOOL_NAMES else
+                                            "current_check" if name == "record_current_check" else None))
                     if name == "execute_collector":
                         state.setdefault("rejected_execution_calls", {})[call["id"]] = {
                             "event_id": rejected_event_id,
@@ -3447,6 +3626,19 @@ def _loop(request_id, state, userid):
                                                    + state["assistant_error"]).strip()
                     return _begin_time_budget_finish(request_id, state, userid, deadline,
                         "The investigation model call failed after reaching the finalization reserve; finalizing from saved evidence.")
+                if (isinstance(exc, (_ModelTurnTimeout, _ModelToolParseError)) and not finish_only
+                        and (snapshot or {}).get("structured_finalization_version") == 1
+                        and remaining > _finalization_reserve(state)
+                        and state["model_turns"] < _limit(state, "MAX_MODEL_TURNS")):
+                    if isinstance(exc, _ModelToolParseError):
+                        return _begin_structured_finish(
+                            request_id, state, userid, deadline, "tool_call_parse_error",
+                            "Ollama could not parse the model's tool call. Assess the saved "
+                            "evidence and identify any remaining gaps.")
+                    return _begin_structured_finish(
+                        request_id, state, userid, deadline, "model_call_timeout",
+                        "The investigation model call timed out. Assess the saved evidence "
+                        "and identify any remaining gaps.")
                 if _no_progress_recovery_active(state):
                     state["no_progress_recovery"]["response_issue"] = state["assistant_error"][:1000]
                     continue
@@ -3635,7 +3827,7 @@ def _structured_final_assessment(request_id, state, userid, deadline):
     snapshot = state["investigation_context"]
     execution = store.execution_summary(request_id)
     events = [event for event in execution["events"] if event.get("evidence")
-              and event.get("tool_type") in {"collector", "knowledge_search"}]
+              and event.get("tool_type") in {"collector", "knowledge_search", "evidence_read"}]
     unexecuted = [{"collector": str(event.get("collector") or "unknown")[:80],
                    "status": event["status"],
                    "reason": str(event.get("reason") or "")[:300],
@@ -3657,7 +3849,6 @@ def _structured_final_assessment(request_id, state, userid, deadline):
         snapshot["prompts"][2]["text"].partition("\n[explanation]\n")[2],
         saved_guardrails,
         _request_prompt(state, "collector_tools/time_budget_finish.txt"),
-        "Output JSON schema:\n" + _json(assessment.ASSESSMENT_SCHEMA),
     ))
 
     skill_instructions, skill_data = skill_runtime.model_context(
@@ -3665,7 +3856,7 @@ def _structured_final_assessment(request_id, state, userid, deadline):
     if skill_data is not None:
         system += "\n" + skill_instructions
 
-    def build(prepared_context, views):
+    def build(prepared_context, views, guidance=None):
         payload = {
             "question": state["original_question"],
             "stop_reason": summary,
@@ -3681,7 +3872,11 @@ def _structured_final_assessment(request_id, state, userid, deadline):
             payload["activated_skills"] = skill_data
         if prepared_context is not None:
             payload["incident_context"] = prepared_context
-        return [{"role": "system", "content": system},
+        if guidance:
+            payload["evidence_type_guidance"] = guidance
+        schema = assessment.citation_schema(assessment.ASSESSMENT_SCHEMA,
+                                            _visible_labels(prepared_context, views))
+        return [{"role": "system", "content": system + "\nOutput JSON schema:\n" + _json(schema)},
                 {"role": "user", "content": _json(payload)}]
 
     _publish_progress(request_id, state, "preparing_model_input", deadline=deadline,
@@ -3715,7 +3910,8 @@ def _structured_final_assessment(request_id, state, userid, deadline):
             request_settings={"mode": state.get("mode", "configured"), "model": state.get("model"),
                               "effective_limits": state["limits"],
                               "finalization_reserve_seconds": _finalization_reserve(state)},
-            model=state.get("model"), response_schema=assessment.ASSESSMENT_SCHEMA,
+            model=state.get("model"),
+            response_schema=assessment.citation_schema(assessment.ASSESSMENT_SCHEMA, visible),
         )
     except EmptyToolResponseError as exc:
         raise ValueError("Structured finalization returned no assessment; saved evidence remains available.") from exc
@@ -3749,20 +3945,21 @@ def _structured_final_assessment(request_id, state, userid, deadline):
     return _start_explanation(request_id, state, userid, deadline=deadline)
 
 
-def _explanation_schema(context):
+def _explanation_schema(context, visible, observations):
     snapshot = context.get("investigation_context") or {}
-    if snapshot.get("explanation_format_version", 1) < 2:
-        return assessment.ASSESSMENT_SCHEMA
-    return {"type": "object", "properties": {
-        "assessment": assessment.ASSESSMENT_SCHEMA,
-        "current_status": current_status.status_schema(
-            snapshot.get("current_status_policy", {}).get("format_version", 1))},
-        "required": ["assessment", "current_status"], "additionalProperties": False}
+    schema = assessment.ASSESSMENT_SCHEMA
+    if snapshot.get("explanation_format_version", 1) >= 2:
+        schema = {"type": "object", "properties": {
+            "assessment": assessment.ASSESSMENT_SCHEMA,
+            "current_status": current_status.status_schema(
+                snapshot.get("current_status_policy", {}).get("format_version", 1))},
+            "required": ["assessment", "current_status"], "additionalProperties": False}
+    return assessment.citation_schema(schema, visible, observations)
 
 
 def _explanation_messages(context, execution, invocation_id=None):
     events = [event for event in execution["events"] if event.get("evidence")
-              and event.get("tool_type", "collector") in {"collector", "knowledge_search"}]
+              and event.get("tool_type", "collector") in {"collector", "knowledge_search", "evidence_read"}]
     snapshot = context.get("investigation_context")
     if not events and not snapshot:
         raise ValueError("No saved collector evidence is available for explanation.")
@@ -3783,7 +3980,6 @@ def _explanation_messages(context, execution, invocation_id=None):
         system += "\n" + saved_prompt
         if context.get("assessment") is not None:
             system += "\n" + snapshot["prompts"][2]["text"].partition("\n[explanation]\n")[2]
-            system += "\nOutput JSON schema:\n" + _json(_explanation_schema(context))
         saved_guardrails = (snapshot["prompts"][3]["text"] if len(snapshot["prompts"]) > 3
                             else _request_prompt(context, "investigation/explanation_guardrails.txt"))
         system += "\n" + saved_guardrails
@@ -3817,7 +4013,7 @@ def _explanation_messages(context, execution, invocation_id=None):
                 return True
         return False
 
-    def build(prepared_context, views):
+    def build(prepared_context, views, guidance=None):
         question_context = {"question": context.get("question", "Explain the saved evidence."),
                             "server_time_utc": store.now()}
         workflow_metadata = {
@@ -3860,7 +4056,13 @@ def _explanation_messages(context, execution, invocation_id=None):
             payload["current_status_observations"] = current_status.observation_context(
                 snapshot, execution, aliases, [{"role": "user", "content": _json(payload)}],
                 question_context["server_time_utc"])
-        return [{"role": "system", "content": system},
+        if guidance:
+            payload["evidence_type_guidance"] = guidance
+        instructions = system
+        if retained_prior is not None:
+            schema = _explanation_schema(context, visible, payload.get("current_status_observations"))
+            instructions += "\nOutput JSON schema:\n" + _json(schema)
+        return [{"role": "system", "content": instructions},
                 {"role": "user", "content": _json(payload)}]
     messages, preparation = _prepare_model_inputs(
         snapshot, events, aliases, build, [],
@@ -3911,7 +4113,8 @@ def _explanation_messages(context, execution, invocation_id=None):
 def _validated_assessment_or_draft(request_id, state, value, references, visible):
     try:
         decision = assessment.validate_model_assessment(
-            value, state.get("evidence_aliases", {}), visible, saved_references=references)
+            value, state.get("evidence_aliases", {}), visible, saved_references=references,
+            sources=state["investigation_context"].get("evidence", []))
     except assessment.CitationReviewRequired as exc:
         review = _audit_copy(exc.review, state.get("redact_evidence", True))
         state["citation_draft"] = review
@@ -4077,10 +4280,11 @@ def _review_conclusion(request_id, attempt, draft, evidence_messages, deadline, 
             "detail": "Reviewing the draft against saved evidence; no collectors will run."})
         observations = current_status.observation_context(
             snapshot, store.execution_summary(request_id), aliases, evidence_messages, store.now()) if status_version else None
-        schema = conclusion_review.response_schema(status_version)
+        schema = assessment.citation_schema(
+            conclusion_review.response_schema(status_version), visible, observations)
         messages = conclusion_review.prepare_messages(
             snapshot.get("conclusion_review_prompt"), draft, aliases, evidence_messages,
-            status_version=status_version, observations=observations)
+            status_version=status_version, observations=observations, schema=schema)
         estimated = _input_tokens(messages, [], model)
         info = {"policy_version": "rca-conclusion-review-v1", "estimated_input_tokens": estimated,
                 "reserved_output_tokens": max_tokens, "input_budget_tokens": context_length - max_tokens,
@@ -4220,7 +4424,10 @@ def _perform_explanation(request_id, attempt, origin):
         store.invocation_dispatch(invocation_id, timeout)
         store.update_progress(request_id, {"phase": "waiting_for_explanation", "phase_started_at": store.now(),
             "explanation_deadline_at": explanation_deadline})
-        schema = _explanation_schema(context) if context.get("assessment") is not None else None
+        schema = None
+        if context.get("assessment") is not None:
+            observations = json.loads(messages[-1]["content"]).get("current_status_observations", {})
+            schema = _explanation_schema(context, context["model_evidence_labels"], observations)
         response = str(redact(get_llm_client().explain_collector_evidence(
             messages, timeout=timeout, audit_callback=metadata.update, response_schema=schema,
             model=context.get("reasoning_model", config.LH_LLM_REASONING_MODEL),
@@ -4240,6 +4447,7 @@ def _perform_explanation(request_id, attempt, origin):
                  if attempt["context"].get("evidence_aliases", {}).get(ref)
                  in attempt["context"].get("model_evidence_labels", [])},
                 saved_references=references,
+                sources=context["investigation_context"].get("evidence", []),
             )
             status_version = (context.get("investigation_context") or {}).get(
                 "current_status_policy", {}).get("format_version", 1)
@@ -4253,7 +4461,7 @@ def _perform_explanation(request_id, attempt, origin):
                     decision, context["evidence_aliases"],
                     {ref: kind for ref, kind in references.items()
                      if context["evidence_aliases"].get(ref) in context.get("model_evidence_labels", [])},
-                    status_version=status_version, observations=json.loads(messages[-1]["content"]).get("current_status_observations", {}))
+                    status_version=status_version, observations=observations)
                 status = checked["current_status"]
                 _record_status_validation(
                     request_id, attempt, checked.get("current_status_validation"), invocation_id,
@@ -4337,6 +4545,7 @@ def _audited_tool_turn(request_id, messages, tools, timeout, require_tool,
                                             **({"LH_LLM_TOOL_MODEL": model} if model else {}),
                                             **(request_settings or {})},
                                            config.LH_LLM_PROVIDER)
+    dispatched = False
     metadata, error = {}, None
     try:
         if preparation:
@@ -4373,12 +4582,21 @@ def _audited_tool_turn(request_id, messages, tools, timeout, require_tool,
         if remaining <= 0:
             raise TimeoutError("Processing budget exhausted before model invocation.")
         store.invocation_dispatch(invocation_id, remaining)
+        dispatched = True
         return get_llm_client().complete_tool_turn(messages, tools, timeout=remaining,
                                                    require_tool=require_tool, audit_callback=metadata.update,
                                                    model=model, response_schema=response_schema,
                                                    cancel_check=lambda: store.raise_if_stopped(request_id))
     except Exception as exc:
         error = str(redact(str(exc)))
+        if dispatched and investigation and response_schema is None:
+            from litellm.exceptions import InternalServerError, Timeout as LiteLLMTimeout
+            if isinstance(exc, (LiteLLMTimeout, TimeoutError)):
+                raise _ModelTurnTimeout(error) from exc
+            if (tools and isinstance(exc, InternalServerError)
+                    and exc.llm_provider in {"ollama", "ollama_chat"}
+                    and re.search(r'"error"\s*:\s*"XML syntax error on line \d+: unexpected EOF"', str(exc))):
+                raise _ModelToolParseError(error) from exc
         raise
     finally:
         store.finish_invocation(invocation_id, (time.monotonic() - started) * 1000, error, redact_audit_metadata(metadata))

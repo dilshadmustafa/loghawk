@@ -242,10 +242,9 @@ def unlink(incident_id,user,source_id):
   if not row:raise ValueError("This evidence is not attached to the incident.")
   db.execute("DELETE FROM rca_incident_evidence WHERE id=?",(row["id"],));selection=json.loads(row["selection_json"])
  return {"incident_id":incident_id,"source_id":source_id,"records":selection}
-def set_source_type(incident_id, user, source_id, evidence_type):
+def set_source_type(incident_id, user, source_id, evidence_type, revision_id=None):
     """Reclassify linked evidence; managers may do so across incident owners."""
-    if evidence_type not in {"stage-a", "stage-b", "stage-c", "raw-logs", "other"}:
-        raise ValueError("Invalid evidence type.")
+    from loghawk.api.services.evidence_type_selection import reclassify
     with connect("server") as db:
         incident = _incident(db, incident_id, user)
         if not membership.exists(db, "incident", incident_id, source_id):
@@ -257,14 +256,7 @@ def set_source_type(incident_id, user, source_id, evidence_type):
             incident["userid"] != user["userid"] or source["userid"] != user["userid"]
         ):
             raise PermissionError("Only the incident and source owner, an Administrator or a Power User can change the evidence type.")
-        if source["status"] not in {"READY", "FAILED"}:
-            raise ValueError("Only ready or failed sources can be reclassified.")
-        previous = source["evidence_type"]
-        db.execute(
-            "UPDATE rca_evidence_sources SET evidence_type=?,updated_at=? WHERE id=?",
-            (evidence_type, utc_now(), source_id),
-        )
-    return {"source_id": source_id, "previous_type": previous, "evidence_type": evidence_type}
+        return reclassify(db, source, user, evidence_type, revision_id)
 
 
 def remove_source(incident_id,user,source_id):

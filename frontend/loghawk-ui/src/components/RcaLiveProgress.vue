@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from "vue";
-import { groupRawCorrelationInvocations, isRawCorrelationEvent, currentCheckPresentation } from "../utils/rcaTimeline";
+import { evidenceToolLabel, groupRawCorrelationInvocations, isRawCorrelationEvent, currentCheckPresentation } from "../utils/rcaTimeline";
 import type { RcaProgressInvocation, RcaLiveProgress, RcaLimits } from "../types/api";
 const props = defineProps<{
   requestId: string;
@@ -72,6 +72,8 @@ const counters = computed(() => [
   { label: "Discovery", used: live.value.discovery_calls, max: limits.value.MAX_DISCOVERY_CALLS },
   { label: "Executions", used: live.value.execution_requests, max: limits.value.MAX_EXECUTION_REQUESTS },
   { label: "RAG searches", used: live.value.knowledge_searches, max: limits.value.MAX_RAG_SEARCHES },
+  ...(limits.value.MAX_EVIDENCE_READS != null
+    ? [{ label: "Evidence reads", used: live.value.evidence_reads ?? 0, max: limits.value.MAX_EVIDENCE_READS }] : []),
   ...(hasRawCorrelation.value && (live.value.raw_correlation_calls != null || limits.value.MAX_RAW_CORRELATION_CALLS != null)
     ? [{ label: "Raw-log correlations", used: live.value.raw_correlation_calls, max: limits.value.MAX_RAW_CORRELATION_CALLS }] : []),
 ]);
@@ -107,7 +109,7 @@ const timeline = computed(() => {
     ...p.events.filter(e => e.collector_name !== "request_settings").map(e => ({
       id: e.id, at: e.started_at, status: currentCheckPresentation(e, p.events)?.status ?? e.status,
       auditNote: currentCheckPresentation(e, p.events)?.auditNote ?? null,
-      label: e.tool_type === "tool_batch" ? "Model tool-call batch" : e.tool_type === "discovery_replay" ? "Saved collector contracts reused" : e.tool_type === "skill_activation" ? "Investigation skill activated" : isRawCorrelationEvent(e) ? "Raw-log correlation" : e.tool_type === "knowledge_search" ? "Runbook search" : e.collector_name === "list_collectors" ? "Collector discovery" : e.collector_name === "record_current_check" ? "Current application check" : e.collector_name,
+      label: evidenceToolLabel(e.tool_type, e.collector_name) ?? (e.tool_type === "tool_batch" ? "Model tool-call batch" : e.tool_type === "discovery_replay" ? "Saved collector contracts reused" : e.tool_type === "skill_activation" ? "Investigation skill activated" : isRawCorrelationEvent(e) ? "Raw-log correlation" : e.tool_type === "knowledge_search" ? "Runbook search" : e.collector_name === "list_collectors" ? "Collector discovery" : e.collector_name === "record_current_check" ? "Current application check" : e.collector_name),
       summary: currentCheckPresentation(e, p.events)?.summary ?? e.summary,
       arguments: e.arguments, runId: e.run_id,
       context: null as Record<string, unknown> | null, timeout: undefined as number | undefined,

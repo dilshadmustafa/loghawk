@@ -47,6 +47,38 @@ FINISH_SCHEMA = {
 }
 
 
+def citation_schema(schema, visible, observations=None):
+    """Limit the model's choices without changing shared schemas or server validation."""
+    result = json.loads(json.dumps(schema))
+    labels = sorted({v for v in visible if re.fullmatch(r"E[1-9][0-9]*", v)},
+                    key=lambda v: (len(v), v))
+    candidates = {item["reference"] for item in (observations or {}).get("candidate_observations", [])}
+    recent = [v for v in labels if v in candidates]
+
+    def restrict(node, allowed):
+        refs = node["properties"]["references"]
+        if allowed:
+            refs["items"]["enum"] = allowed
+        else:
+            refs["maxItems"] = 0  # An empty enum is invalid JSON Schema.
+
+    fields = result["properties"]
+    claims = fields.get("assessment", result)["properties"]
+    for section in ("observations", "hypotheses", "contradictions"):
+        restrict(claims[section]["items"], labels)
+    restrict(claims["conclusion"], labels)
+    if "issues" in fields:
+        restrict(fields["issues"]["items"], labels)
+    if "current_status" in fields:
+        status = fields["current_status"]
+        outcomes = status["properties"].get("application_outcomes")
+        # Format 2 also allows evidence tying the observation to the incident.
+        restrict(status, labels if outcomes else recent)
+        if outcomes:
+            restrict(outcomes, recent)
+    return result
+
+
 def tools(*, include_current_check=False):
     from loghawk.api.services.investigation_raw_correlation import ANALYZE_RAW_LOGS_SCHEMA
     from loghawk.api.services.investigation_current_status import CHECK_TOOL_SCHEMA
@@ -159,7 +191,24 @@ class CitationReviewRequired(ValueError):
         self.review = review
 
 
-def validate_model_assessment(value, aliases, references, *, saved_references=None):
+def _citation_problem(label, sources, supplied):
+    if label in {"incident_context", "collection_notice", "workflow_metadata", "evidence_type_guidance"}:
+        return "metadata_label", "This field groups data or instructions. Cite the supporting E-labels instead."
+    if re.fullmatch(r"S[1-9][0-9]*", label):
+        source = next((s for s in sources if s.get("evidence_id") == label), None)
+        if source and source.get("source_id"):
+            name = str(source.get("name") or label).replace("\\", "/").rsplit("/", 1)[-1]
+            name = " ".join(name.split())[:120]
+            prefix = f"source:{source['source_id']}:record:"
+            records = [key for key, ref in supplied.items() if ref.startswith(prefix)]
+            hint = ("Available record labels include " + ", ".join(records[:4]) + "."
+                    if records else "No record from this file was supplied for citation.")
+            return "source_label", f"In the evidence list, {label} identifies the file {name}. {hint}"
+        return "source_label", "A source ID cannot support a claim. Cite the relevant record's E-label."
+    return "unknown_label", "Unresolved evidence label"
+
+
+def validate_model_assessment(value, aliases, references, *, saved_references=None, sources=()):
     """Normalize supplied inline citations; retain citation problems as a separate draft."""
     shape_schema = json.loads(json.dumps(ASSESSMENT_SCHEMA))
     for key in ("observations", "hypotheses", "contradictions", "conclusion"):
@@ -184,7 +233,7 @@ def validate_model_assessment(value, aliases, references, *, saved_references=No
                 if label in supplied:
                     continue
                 if label not in known:
-                    reason, message = "unknown_label", "Unresolved evidence label"
+                    reason, message = _citation_problem(label, sources, supplied)
                 elif known[label] in saved:
                     reason, message = "omitted_from_input", "Saved evidence exists; not supplied for this assessment"
                 else:

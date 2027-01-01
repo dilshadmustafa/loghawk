@@ -1,0 +1,19 @@
+investigation LogCorrelation {
+    evidence inventory_logs
+    logs = collect application_logs(
+        service = "payment-service"
+    )
+    related_logs = correlate logs
+        with inventory_logs
+        by trace_id
+    finding = reason {
+        evidence: related_logs
+        question: "Why did the payment request fail?"
+    }
+    verify finding.evidence_references
+    conclude {
+        observations
+        supporting_evidence
+        uncertainties
+    }
+}

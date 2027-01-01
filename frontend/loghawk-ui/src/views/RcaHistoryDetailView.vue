@@ -3,7 +3,7 @@ import { computed, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import RcaRawCorrelationValidation from "../components/RcaRawCorrelationValidation.vue";
 import { getRcaHistoryDetail, getRcaProfiles, retryRcaExplanation, regenerateRcaExplanation, reviewRcaExplanation } from "../services/api";
-import { groupRawCorrelationInvocations, isRawCorrelationEvent, currentCheckPresentation } from "../utils/rcaTimeline";
+import { evidenceReadSummary, evidenceToolLabel, groupRawCorrelationInvocations, isRawCorrelationEvent, currentCheckPresentation } from "../utils/rcaTimeline";
 import type { RcaInvocation, RcaHistoryEvent, RcaHistoryDetail, RcaLimits, RcaRawCorrelationReport } from "../types/api";
 const route = useRoute();
 const record = ref<RcaHistoryDetail | null>(null);
@@ -44,8 +44,9 @@ const selectedEvidenceContent = computed(() => {
   if (imported) {
     const source = objectRows(snapshot.evidence).find(item => item.source_id === imported[1]);
     const row = objectRows(source?.records).find(item => Number(item.record_number) === Number(imported[2]));
-    return row ? { source: source?.name, evidence_type: source?.evidence_type,
+    return row ? { source: source?.name, evidence_type: source?.evidence_type_name || source?.evidence_type,
       original_uri: source?.original_uri, record_number: row.record_number,
+      record_kind: row.record_kind, location: row.location,
       original_record: row.original_record ?? row } : null;
   }
   const incident = entry.reference.match(/^incident:(.+)$/);
@@ -121,7 +122,7 @@ const hasRawCorrelation = computed(() => !!(record.value?.investigation ||
   (record.value?.execution.loop_progress?.raw_correlation_calls ?? 0) > 0));
 const explanations = computed(() => record.value?.events.filter(e => e.status.startsWith("EXPLANATION_")) ?? []);
 const collectors = computed(() => record.value?.events.filter(e =>
-  !e.status.startsWith("EXPLANATION_") && (e.tool_type ? ["collector", "knowledge_search", "raw_correlation", "current_check", "skill_activation", "tool_batch"].includes(e.tool_type) : !["list_collectors", "request_settings", "stop_without_execution"].includes(e.collector_name))) ?? []);
+  !e.status.startsWith("EXPLANATION_") && (e.tool_type ? ["collector", "knowledge_search", "evidence_read", "evidence_replay", "raw_correlation", "current_check", "skill_activation", "tool_batch"].includes(e.tool_type) : !["list_collectors", "request_settings", "stop_without_execution"].includes(e.collector_name))) ?? []);
 const timeline = computed(() => {
   const r = record.value;
   if (!r) return [];
@@ -130,11 +131,13 @@ const timeline = computed(() => {
     { id: r.id, at: r.created_at, label: "Request created", detail: `${r.userid} · ${r.origin_software}`, models: [] as RcaInvocation[] },
     ...r.events.map(e => ({
       id: e.id, at: e.started_at,
-      label: `${e.tool_type === "tool_batch" ? "Model tool-call batch" : e.tool_type === "discovery_replay" ? "Saved collector contracts reused" : e.tool_type === "skill_activation" ? "Investigation skill activated" : isRawCorrelationEvent(e) ? "Raw-log correlation" : e.tool_type === "knowledge_search" ? "RAG search" : e.collector_name === "record_current_check" ? "Current application check" : e.collector_name} · ${currentCheckPresentation(e, r.events)?.status ?? e.status}`,
+      label: `${evidenceToolLabel(e.tool_type, e.collector_name) ?? (e.tool_type === "tool_batch" ? "Model tool-call batch" : e.tool_type === "discovery_replay" ? "Saved collector contracts reused" : e.tool_type === "skill_activation" ? "Investigation skill activated" : isRawCorrelationEvent(e) ? "Raw-log correlation" : e.tool_type === "knowledge_search" ? "RAG search" : e.collector_name === "record_current_check" ? "Current application check" : e.collector_name)} · ${currentCheckPresentation(e, r.events)?.status ?? e.status}`,
       detail: e.tool_type === "tool_batch"
         ? "Batch validation audit. Inspect Evidence & Inputs for requested tools, offered tools and the validation result; this is not execution confirmation."
         : e.tool_type === "discovery_replay"
         ? "Saved collector contracts reused. No catalogue lookup or collector execution occurred."
+        : evidenceToolLabel(e.tool_type, e.collector_name)
+        ? (e.status === "REJECTED" ? e.result_text ?? "Evidence request rejected" : evidenceReadSummary(e.result_text))
         : currentCheckPresentation(e, r.events)
         ? `${currentCheckPresentation(e, r.events)!.summary} ${currentCheckPresentation(e, r.events)!.auditNote}`
         : e.status === "REJECTED" && e.tool_type === "collector" &&
@@ -239,9 +242,9 @@ function download() {
       </section>
       <details class="card evidence-finder">
         <summary>Find cited evidence</summary>
-        <p>Search an E-label, file, collector or incident. These are saved request records; availability here does not establish inclusion in a particular model call.</p>
+        <p>Search by E-label, filename, evidence type, page, table, paragraph, line, configuration path, collector or incident. A saved record may have been omitted from a particular model call.</p>
         <label for="history-evidence-search">Search saved evidence</label>
-        <input id="history-evidence-search" v-model="evidenceSearch" type="search" placeholder="E9, filename, collector or incident…" />
+        <input id="history-evidence-search" v-model="evidenceSearch" type="search" placeholder="E9, page 4, line 85, /database/timeout…" />
         <p>{{ matchingEvidence.length }} matching citations<span v-if="matchingEvidence.length > 40"> · showing the first 40; narrow your search</span>.</p>
         <div class="evidence-finder-results" aria-label="Matching evidence">
           <button v-for="item in matchingEvidence.slice(0, 40)" :key="item.reference" class="btn evidence-choice"
@@ -268,7 +271,7 @@ function download() {
           <p v-if="effectiveLimits">Saved effective maximums: {{ effectiveLimits.MAX_MODEL_TURNS ?? 'Not recorded' }} model turns ·
             {{ effectiveLimits.MAX_DISCOVERY_CALLS ?? 'Not recorded' }} discovery requests ·
             {{ effectiveLimits.MAX_EXECUTION_REQUESTS ?? 'Not recorded' }} execution requests ·
-            {{ effectiveLimits.MAX_RAG_SEARCHES ?? 'Not recorded' }} RAG searches<template v-if="hasRawCorrelation && effectiveLimits.MAX_RAW_CORRELATION_CALLS != null"> ·
+            {{ effectiveLimits.MAX_RAG_SEARCHES ?? 'Not recorded' }} RAG searches<template v-if="effectiveLimits.MAX_EVIDENCE_READS != null"> · {{ effectiveLimits.MAX_EVIDENCE_READS }} evidence reads</template><template v-if="hasRawCorrelation && effectiveLimits.MAX_RAW_CORRELATION_CALLS != null"> ·
             {{ effectiveLimits.MAX_RAW_CORRELATION_CALLS }} raw-log correlations</template></p>
         </section>
         <h2>Execution status reported by server</h2><p>{{ record.execution.summary }}</p>
@@ -278,6 +281,7 @@ function download() {
             · Discovery requests: {{ record.execution.loop_progress.discovery_calls }} / {{ record.execution.loop_progress.limits.MAX_DISCOVERY_CALLS }}
             · Execution requests: {{ record.execution.loop_progress.execution_requests }} / {{ record.execution.loop_progress.limits.MAX_EXECUTION_REQUESTS }}
             · RAG searches: {{ record.execution.loop_progress.knowledge_searches }}<template v-if="record.execution.loop_progress.limits.MAX_RAG_SEARCHES != null"> / {{ record.execution.loop_progress.limits.MAX_RAG_SEARCHES }}</template>
+            <template v-if="record.execution.loop_progress.evidence_reads != null"> · Evidence reads: {{ record.execution.loop_progress.evidence_reads }} / {{ record.execution.loop_progress.limits.MAX_EVIDENCE_READS }}</template>
             <template v-if="hasRawCorrelation && record.execution.loop_progress.raw_correlation_calls != null"> · Raw-log correlations: {{ record.execution.loop_progress.raw_correlation_calls }}<template v-if="record.execution.loop_progress.limits.MAX_RAW_CORRELATION_CALLS != null"> / {{ record.execution.loop_progress.limits.MAX_RAW_CORRELATION_CALLS }}</template></template></p>
           <p v-if="hasRawCorrelation && record.execution.loop_progress.raw_correlation_remaining_seconds != null">Raw-log correlation budget at last update: {{ Math.max(0, Math.floor(record.execution.loop_progress.raw_correlation_remaining_seconds)) }} seconds</p>
           <p>{{ record.execution.loop_progress.stop_reason }}</p>
@@ -305,7 +309,7 @@ function download() {
         <p v-if="record.settings?.redact_evidence !== false">Sensitive-value redaction was enabled. Saved collector results, arguments, failure diagnostics, and rejected tool arguments are redacted; redacted collector evidence is sent to the model. Evidence may also be compacted for model input or limited by its source/runner. While awaiting confirmation, the API temporarily retains exact arguments for up to 10 minutes so execution can resume; that pending state is not controlled by this setting. Character counts are not token counts.</p>
         <p v-else>Sensitive-value redaction was disabled. Collector results, arguments, failure diagnostics, and rejected tool arguments may contain sensitive values in RCA History; collector evidence is also sent to the configured model unredacted. Evidence may still be compacted for model input or limited by its source/runner. While awaiting confirmation, the API temporarily retains exact arguments for up to 10 minutes so execution can resume. Character counts are not token counts.</p>
         <article v-for="event in collectors" :key="event.id">
-          <h2>{{ event.tool_type === "tool_batch" ? "Model tool-call batch" : event.tool_type === "skill_activation" ? "Investigation skill activated" : event.tool_type === "raw_correlation" || event.collector_name === "analyze_raw_logs" ? "Raw-log correlation" : event.tool_type === "knowledge_search" ? "RAG search" : event.collector_name === "record_current_check" ? "Current application check" : event.collector_name }}<template v-if="event.tool_type !== 'tool_batch' && !currentCheckPresentation(event, record?.events ?? [])"> · Version {{ event.collector_version }}</template> · {{ currentCheckPresentation(event, record?.events ?? [])?.status ?? event.status }}</h2>
+          <h2>{{ evidenceToolLabel(event.tool_type, event.collector_name) ?? (event.tool_type === "tool_batch" ? "Model tool-call batch" : event.tool_type === "skill_activation" ? "Investigation skill activated" : event.tool_type === "raw_correlation" || event.collector_name === "analyze_raw_logs" ? "Raw-log correlation" : event.tool_type === "knowledge_search" ? "RAG search" : event.collector_name === "record_current_check" ? "Current application check" : event.collector_name) }}<template v-if="event.tool_type !== 'tool_batch' && !currentCheckPresentation(event, record?.events ?? [])"> · Version {{ event.collector_version }}</template> · {{ currentCheckPresentation(event, record?.events ?? [])?.status ?? event.status }}</h2>
           <p v-if="event.status === 'FAILED' && (event.tool_type === 'collector' || !event.tool_type) && firstSavedErrorLine(event.result_text)" class="alert failure">Failure: {{ firstSavedErrorLine(event.result_text) }}</p>
           <p v-if="event.tool_type === 'tool_batch'">Batch validation audit only. COMPLETED means accepted for processing; individual tool events establish execution outcomes. REJECTED means none of the batch executed. Requested arguments follow the request's redaction setting; capture limits and omissions are recorded.</p>
           <p v-if="event.tool_type === 'skill_activation'">Instructions and eligible contracts were captured for this request. This is not incident evidence; no collector executed during activation. Skill versions, package hashes and missing capabilities are recorded below.</p>
@@ -314,7 +318,13 @@ function download() {
             <p>{{ currentCheckPresentation(event, record?.events ?? [])!.summary }}</p>
             <p>{{ currentCheckPresentation(event, record?.events ?? [])!.auditNote }}</p>
           </template>
-          <p v-if="event.tool_type !== 'raw_correlation'">Event: {{ event.id }} · Run: {{ event.run_id ?? 'No run recorded' }}</p>
+          <template v-if="evidenceToolLabel(event.tool_type, event.collector_name)">
+            <p>Read from the selected records in this request. No collector ran.</p>
+            <p v-if="event.status === 'COMPLETED'">{{ evidenceReadSummary(event.result_text) }}</p>
+            <p v-if="event.status === 'REJECTED'" class="alert failure">{{ event.result_text }}</p>
+            <p>Event: {{ event.id }}</p>
+          </template>
+          <p v-else-if="event.tool_type !== 'raw_correlation'">Event: {{ event.id }} · Run: {{ event.run_id ?? 'No run recorded' }}</p>
           <p>{{ time(event.started_at) }} — {{ time(event.completed_at) }}</p>
           <h3>{{ event.status === 'AWAITING_CONFIRMATION' ? 'Proposed arguments' : event.status === 'CONFIRMED' ? 'Confirmed arguments' : 'Recorded arguments' }}</h3>
           <pre>{{ pretty(event.arguments) }}</pre><button @click="copy(pretty(event.arguments))">Copy arguments</button>

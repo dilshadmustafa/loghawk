@@ -1,3 +1,33 @@
+const evidenceToolLabels: Record<string, string> = {
+  list_evidence: "List evidence",
+  search_evidence: "Search evidence",
+  read_evidence: "Read evidence",
+  compare_evidence: "Compare evidence",
+};
+
+export function evidenceToolLabel(kind: string | undefined, name: string) {
+  if (kind !== "evidence_read" && kind !== "evidence_replay") return null;
+  const label = evidenceToolLabels[name] ?? "Read evidence";
+  return kind === "evidence_replay" ? label + " · Saved result reused" : label;
+}
+
+export function evidenceReadSummary(text?: string | null) {
+  if (!text) return "Saved request evidence";
+  try {
+    const result = JSON.parse(text);
+    if (result.reused) return "Reused a saved result. No additional read was charged.";
+    if (typeof result.equal === "boolean") {
+      return `Compared field ${result.field} · Values ${result.equal ? "match" : "differ"}`;
+    }
+    const unit = result.sources ? "sources" : "matches";
+    const partial = result.records?.some((row: { truncated?: boolean }) => row.truncated);
+    return `${result.total_items} ${unit} · ${result.included_items} returned · ${result.omitted_items} omitted`
+      + (partial ? " · Partial record" : "");
+  } catch {
+    return "See the saved evidence details.";
+  }
+}
+
 interface CorrelationEvent {
   id: string;
   collector_name: string;

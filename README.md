@@ -1882,6 +1882,8 @@ AWS
 
 # Documentation
 
+[LogHawk RCA Technical Reference](docs/LogHawk_RCA_Technical_Reference.md) - Investigation runtime, audits, AI explanations, validation, Prompt Sets and Skills.
+
 ### Quickstart LogHawk AIOps and Web UI
 
 Configure the repository-root `.env` first. Set the S3 endpoint, bucket, batch folder, and phase flags as described in [S3 Select and environment configuration](#s3-select-and-environment-configuration). Keep Ollama available with the configured model for Identity Mapping.
@@ -2272,6 +2274,78 @@ LogHawk uses these settings to connect to the n8n instance when importing a save
 | `LH_N8N_API_KEY` | n8n API key, created in n8n under **Settings > n8n API**; required to import workflows. |
 
 `N8N_HOST`, `N8N_PORT`, `N8N_PROTOCOL`, `N8N_SECURE_COOKIE`, `N8N_WEBHOOK_URL`, and `GENERIC_TIMEZONE` configure the n8n runtime. They are not substitutes for the LogHawk connection URL and API key.
+
+### Evidence types and custom evidence authoring
+
+An **evidence type** tells LogHawk how to read a file and what its records mean. The **file format** describes how the data is stored. For example, a JSON file may hold application events, a configuration tree or supporting records. Choose **Raw logs** for events you want to correlate, **Configuration · JSON** for settings you want to trace by path, or **Other** for general JSON records.
+
+#### Supported evidence types and file formats
+
+| Choose this type | Accepted files | What to check |
+| --- | --- | --- |
+| Stage A · Features, Stage B · Anomalies, Stage C · Incidents | CSV, Parquet, JSON, JSONL, LOG, TXT | Choose the stage that produced the measurements, anomaly results or correlated incidents. |
+| Raw logs | CSV, Parquet, JSON, JSONL, LOG, TXT | Include timestamps and request, trace or span IDs where available. Only the built-in **Raw logs** type enables the dedicated raw-log correlation step. |
+| Other | CSV, Parquet, JSON, JSONL, LOG, TXT | Use for supporting records, including JSON. For a nested record collection, set its JSON Pointer, such as `/incidents`. |
+| Document · PDF | PDF | Check extracted text, tables, page locations and warnings. `pdfplumber` does not perform OCR. For image-only pages, supply a searchable copy. |
+| Document · DOCX | DOCX | Check sections, paragraphs and table rows. Printed page numbers can change with layout. |
+| Configuration · JSON, YAML, XML or INI | `.json`, `.yaml` or `.yml`, `.xml`, `.ini` | Choose the matching configuration type to retain setting paths. |
+| Source Code | Terraform (`.tf`), C, C++, headers, Java, Python, Go, SQL, JavaScript, TypeScript, HTML, CSS, Vue and other listed extensions | LogHawk reads source text with line numbers. It does not execute the file. |
+| Plain Text Document | TXT | Use original line numbers to locate a passage. |
+| Custom type | One of CSV, Parquet, JSON, JSONL, LOG, TXT, POS, YAML, XML, INI, PDF or DOCX | Define reusable instructions for one format. POS reads fixed-width fields from `.pos`, `.dat` or `.txt`. |
+
+**INI example.** Choose **Configuration · INI** for `application.ini`. You can also choose **INI** when creating a custom evidence type.
+
+```ini
+[database]
+host=localhost
+port=5432
+connection_timeout=30
+```
+
+The last setting is saved as `/database/connection_timeout` with the string value `"30"` and the source location `application.ini · line 4`. Use one setting per line with `=` or `:`. Keys before the first section have paths such as `/port`. Names are case-sensitive. Empty values, leading zeros and literal placeholders are preserved. Put comments on their own lines starting with `#` or `;`. Duplicate keys in the same section and malformed entries report the line number.
+
+**Terraform example.** Choose **Source Code** for `main.tf` or `variables.tf`. Citations refer to the original filename and line, such as `main.tf · line 47`. LogHawk preserves indentation and reads the file as text without evaluating expressions or running Terraform.
+
+Attach a document as evidence when you need to cite specific records in a case. Index a runbook in RAG when you want it available for knowledge searches across cases. These are separate workflows.
+
+#### Creating and testing an evidence type
+
+1. Open **AI Investigation → Create Evidence Type** or choose **+ Create New Evidence Type** in the evidence type picker. To adapt an existing definition, open **List Evidence Types** and choose **Clone**.
+2. Enter a name, description and file format. Use **Interpretation instructions** to explain fields, units and codes. Use **RCA investigation instructions** to tell the model which comparisons to make.
+3. Choose **Test Parsing → Run Preview** with a sample. For example, to read `ORD0004291` as POS, define `order_id` at positions 1–8 and `status_code` at 9–10. Expect `ORD00042` and `91`. The server checks the sample without saving it as evidence or sending it to AI.
+4. **Validate** and **Save**. Return to **Add Evidence**, select the type and import from your computer or Internal S3. For a **READY** source, use **Preview / Select** and **Save Evidence Selection** to attach the relevant records to the investigation or incident.
+
+#### Evidence ownership and revision history
+
+Administrators, Power Users and Users can create, view, use and clone active definitions. Owners and Administrators can revise or delete custom definitions. Built-ins are read-only. Sharing a definition gives other people a way to interpret their own files. Access to the files themselves depends on the investigation and incident permissions.
+
+Use **Compare changes** before **Save revision**. Each imported source keeps the revision used for that import. To apply a layout change, import the original file again and select the new records. Deleting a definition removes it from new selections and preserves saved revisions. Earlier RCA requests retain their saved evidence and instructions.
+
+#### How AI investigates evidence
+
+The Investigation model can use four read-only tools on the selected records saved with the request. `list_evidence` identifies sources such as `S1`, `read_evidence` retrieves records by location, `search_evidence` finds literal text and `compare_evidence` compares a field on two previously shown records. These tools use saved data and cannot establish current application health by themselves.
+
+In **RCA History → Find cited evidence**, search for a label such as `E12`, a filename, a page or a configuration path. **S** identifies a source within a request. **E** identifies evidence the model can cite. Type instructions guide interpretation when they fit the model input. Claims still need supporting records.
+
+#### Evidence configuration and limits
+
+These are the default settings. Restart the API server after changing `.env`.
+
+| Setting | Default | What it limits or selects |
+| --- | ---: | --- |
+| `LH_INVESTIGATION_MAX_IMPORT_MB` | 100 | Import size in MiB. The parser also checks the size of decoded records per file. |
+| `LH_INVESTIGATION_MAX_IMPORT_FILES` | 20 | Files per import, including files found inside selected folders. |
+| `LH_INVESTIGATION_MAX_RECORDS_PER_FILE` | 10000 | Parsed records per file. |
+| `LH_EVIDENCE_PREVIEW_MAX_RECORDS` | 20 | Records shown by Test Parsing. |
+| `LH_EVIDENCE_PREVIEW_MAX_RESPONSE_KB` | 128 | Maximum preview response in KiB. |
+| `LH_EVIDENCE_PDF_ENGINE` | `pdfplumber` | PDF extraction engine. Currently only `pdfplumber` is supported. |
+| `LH_RCA_MAX_SNAPSHOT_MIB` | 8 | Size of the saved investigation context for one RCA request, including selected records and instructions. |
+| `LH_LLM_TOOL_MAX_EVIDENCE_READS` | 6 | New evidence reads shared across the four tools per request. Replaying a saved result does not use another read. |
+| `LH_LLM_TOOL_MAX_RESULT_CHARS` | 6000 | Starting character limit for a tool result sent to the model. The available input budget can reduce it. |
+
+If a file imports successfully but the request exceeds the snapshot limit, select fewer relevant records. If a saved record is missing from a model call, check the call’s input coverage in **LLM Usage**. The model context is measured in tokens and shared between input and output.
+
+See sections 2, 5–6 and 8–12 of the [How to RCA guide](Howto_Guides/How_to_Do_RCA_and_Investigation_With_LogHawk.docx) for permissions, a fixed-width example and help tracing citations.
 
 ### Evidence-driven investigation with RAG
 
@@ -3821,115 +3895,3 @@ Dilshad Mustafa is the creator and programmer of LogHawk AIOps suite of tools an
 
 He completed his B.E. in Computer Science & Engineering from Annamalai University, India and completed his M.Sc. in Communication & Network Systems from Nanyang Technological University, Singapore and PG Program in Cybersecurity from Indian Institute of Technology, IIT Kanpur.
 
-### Model tool-call batch auditing and correction
-
-Every nonempty tool-call batch returned to the RCA loop is audited before batch validation. RCA Chat's live timeline and RCA History show **Model tool-call batch**. History's **Evidence & Inputs** records requested names, provider tool-call IDs and arguments, the offered tool names and validation acceptance/rejection details. Arguments obey **Redact sensitive values in collector evidence**. Audit capture is limited to 100 calls, 32,000 characters per call and 128,000 captured call characters per batch; truncation and omitted-call counts are explicit. These diagnostic limits do not authorize oversized tool arguments. `COMPLETED` means accepted for processing, not execution success; individual tool events establish outcomes. `REJECTED` means no tool in that batch executed. Batch audits do not count as collector executions or evidence citations. Earlier runs cannot recover details that were not saved.
-
-An unavailable tool rejects the entire batch. When valid provider tool-call IDs and existing working-time/model-turn budgets permit, LogHawk supplies structured feedback with unavailable and offered names and allows **one correction per RCA request**. The correction consumes an ordinary model turn, does not reset no-progress tracking and does not bypass schemas, permissions or execution approvals. If correction is unavailable or the corrected batch still fails, saved evidence is retained and investigation finalization reports the blocker. This recovery does not add a model call outside the existing budgets.
-
-### Current-check reconciliation at finalization
-
-When a required current application checkpoint remains `pending`, LogHawk inspects saved collector executions before finalization. It applies the same deterministic application-outcome eligibility, collection-time and query-scope validation as a model-submitted checkpoint. If qualifying runs already exist, it records `attempted` with canonical Call IDs and an audit result attributed to `server_reconciliation`, including its UTC time. Completed and failed qualifying runs are distinguished by the existing collection-status display. Up to 20 qualifying Call IDs are retained in the checkpoint, with any additional qualifying-call count recorded in the reconciliation metadata. No model or collector call is added.
-
-Reconciliation does not classify an unclassified request, override a skipped check, interpret numerical measurements, establish application recovery or remove a timeout/other investigation stop reason. It prevents missing model bookkeeping from describing existing collection as unperformed. The audit details explicitly state that application status was not interpreted. Existing saved assessments are not rewritten by this finalization change.
-
-### Workflow notices are not evidence citations
-
-Explanation input separates the user question and incident/collector evidence from `workflow_metadata`, marked `citable_as_incident_evidence=false`. Stop reasons, checkpoint states and internal field names such as `collection_notice` are process metadata, not evidence references. Explanations should describe relevant workflow limitations without invented citations and cite only supplied E-labels for evidence-backed claims. Pending bookkeeping does not prove that measurements are absent. The workflow guardrail also applies to explanation retry/regeneration without modifying saved evidence snapshots. Citation validation and retention of drafts needing citation review remain in place; prompts guide the model but cannot guarantee correct output.
-
-### Preserving the investigation assessment in explanation input
-
-The reasoning/explanation stage starts with the complete saved investigation assessment, translated to the model-facing evidence labels. It no longer applies a separate 1,536-character cap. The complete prompt, including system instructions, skills, evidence and assessment, is measured against `LH_LLM_REASONING_CONTEXT_LENGTH - LH_LLM_REASONING_MAX_TOKENS` using the existing token estimator and its safety allowance.
-
-If the full prompt exceeds this input budget, LogHawk progressively removes whole next-step items, hypotheses, contradictions, additional observations and additional missing-evidence items, in that order. It preserves the complete conclusion and at least one observation and one missing-evidence item when present, including available citations. Claim text is not reduced to previews. Once that minimum is reached, existing evidence compaction and minimum-coverage checks apply; if the complete prompt still cannot fit, input preparation fails explicitly rather than silently dropping the conclusion. This prioritizes assessment findings but cannot guarantee that every supporting evidence record will fit.
-
-RCA History's **LLM Usage** context-preparation details record `assessment_retention`: original/transmitted characters, whether assessment items were compacted, original/included/omitted item counts by section and references unavailable in the final model evidence view. Compacted input also explicitly reports assessment omissions to the model. References whose evidence is unavailable are flagged rather than presented as visible support. The original saved assessment is unchanged. This policy applies to new explanations and retry/regeneration; it adds no model or collector calls and does not guarantee that the explanation model will interpret the evidence correctly.
-
-### Explanation findings consistency
-
-The reasoning stage receives explicit instructions to preserve supported investigation findings and use supplied evidence for corrections, rather than replace them with a vague conclusion. It distinguishes historical failure propagation, dated current impact and unverified underlying root cause; identifies requests/second versus error proportions; and does not equate pod readiness or cumulative restart counts with application recovery or recent instability. Current-status timestamps must copy the exact supplied observation, including fractional seconds and timezone. The consistency prompt applies to initial explanation, retry and regeneration without rewriting saved evidence snapshots. These instructions guide the model; they do not prove factual correctness or bypass validation.
-
-### Diagnosing current-status validation
-
-In **RCA Request History > AI Explanations**, expand **Current-status validation** beneath the relevant attempt. Diagnostics retain the model's submitted `current_status`, exact validation error, supplied evidence labels, eligible application-observation labels/timestamps, accepted status, normalization warnings and whether UNKNOWN was supplied by the model or applied by the server after validation failed. On-demand conclusion reviews record their diagnostics against the same explanation attempt, with their own invocation ID. Successful validation checks structure, eligible references and observation time; it does not establish that the model interpreted the values correctly.
-
-These are separate `current_status_validation` audit events, not collector executions or incident evidence. Diagnostics obey the request's sensitive-value redaction preference. Submitted status capture is bounded to 12,000 characters and validation errors to 4,000 characters; explicit capture/omission metadata records truncation. At most 100 eligible observations and 200 evidence labels are captured, with omitted counts. Existing unknown fallback and separately validated assessment retention remain intact. Prior attempts whose diagnostic output was discarded cannot recover those details retroactively. No additional model or collector calls are introduced.
-
-### Requested runbook-search completion
-
-When finishing, the Investigation model declares `runbook_search.requested` and a reason interpreting the user's question. This is audited workflow metadata, not incident evidence. It does not require RAG for every investigation, and intent interpretation remains model-dependent. For a declared requested search, LogHawk checks saved knowledge-search execution events rather than treating a counter, skill activation, collector discovery or model assertion as execution. A completed search with zero matches counts as an attempt; failed search executions retain an explicit guidance limitation. Argument rejections and duplicate-search rejections do not establish execution.
-
-If no search executed and useful budgets remain, normal finalization gives at most one focused correction to search and then finish. It requires room for a search turn and a subsequent finalization turn, an available search allowance and remaining working time beyond the existing finalization reserve. It does not add calls outside mode/global budgets, reset no-progress tracking, or interrupt finish-only recovery. Once declared requested, the requirement cannot be downgraded merely to bypass search. If the correction is ignored, capacity is exhausted or forced finalization is needed, the assessment is retained with an explicit unperformed-runbook-search limitation and a partial workflow audit event. No automatic query is generated by the server. Existing requests without a search-requirement declaration are not retroactively classified.
-
-### Prompt-set registry foundation
-
-`PromptSetBuiltin` remains the read-only, file-backed collection under `src/loghawk/prompts/promptsetbuiltin/`. Its content hash identifies the installed built-in revision. Custom prompt sets are stored in the server database with an owner, description, clone-source identity, immutable content revisions and authoring audit events. Migration `0028_prompt_sets` adds `prompt_sets`, `prompt_set_revisions` and `prompt_set_events` on the server role only. Normal API database initialization applies pending migrations; creating these code files does not itself migrate a running database.
-
-Administrator and Power User roles can create a complete copy of a built-in or custom revision. Administrators can manage any custom set; Power Users can manage only their own. All three authenticated roles can list and view sets. `PromptSetBuiltin` cannot be modified or deleted. Custom deletion is soft: it removes the set from future selection while keeping prior revisions and audit records; explicit historical revision reads remain available. Names are unique after Unicode normalization and case folding, and deleted names remain reserved to avoid confusing a new set with historical references.
-
-A saved revision is `READY` when all cataloged prompt slots are present, nonblank and satisfy required markers, including the ordered `[loop]` and `[explanation]` markers. Missing/blank prompts or invalid markers are retained as `DRAFT` revisions with per-file feedback. Unknown paths, non-text content, invalid UTF-8, NUL characters and configured size-limit violations are rejected. Saving creates a new immutable revision; an optimistic base-revision check prevents overwriting another author's save. A newer draft does not remove an earlier ready revision from future runtime eligibility. The authoring workspace exposes these revisions, and RCA Chat can select a Ready revision for a new chat.
-
-```env
-# Prompt text UTF-8 bytes; separate from LLM context/output tokens.
-LH_PROMPTSET_MAX_PROMPT_BYTES=65536
-LH_PROMPTSET_MAX_COLLECTION_BYTES=524288
-```
-
-The collection limit is the sum of prompt text sizes, excluding JSON metadata. Errors state the actual byte count and configured limit. Limit values are returned by the registry for later UI size indicators. Packaged built-in prompts remain readable when authoring limits are lowered; cloning or saving custom content enforces the current limits. Existing immutable revisions are not rewritten after configuration changes. Restart the API server after changing these environment values.
-
-### Prompt-set API and permissions
-
-The authenticated `/api/v1/prompt-sets` API provides the authoring backend. The Web UI uses these endpoints for authoring and for selecting Ready revisions in RCA Chat.
-
-| Endpoint | Purpose | Roles |
-| --- | --- | --- |
-| `GET /catalog` | Prompt catalog, required markers, current authoring byte limits and authoring permissions | Administrator, Power User, User |
-| `GET /` | Search/list sets with `q`, `offset`, `limit` | Administrator, Power User, User |
-| `GET /{id}` | View a set; optional `revision_id` selects an immutable revision | Administrator, Power User, User |
-| `POST /validate` | Validate a complete prompt-content object without saving | Administrator, Power User |
-| `POST /` | Create from PromptSetBuiltin or a specified source set/revision | Administrator, Power User |
-| `POST /{id}/clone` | Clone the specified set/revision under a new name | Administrator, Power User |
-| `POST /{id}/revisions` | Save a new immutable revision with `base_revision_id`, full `prompts` and optional `description` | Administrator: any custom set; Power User: own sets |
-| `DELETE /{id}` | Soft-delete a custom set, retaining history | Administrator: any custom set; Power User: own sets |
-
-PromptSetBuiltin uses the ID `promptsetbuiltin`; its content-based revision ID starts with `builtin-`. Custom IDs and revision IDs use the existing 32-character hexadecimal identifier format. Both API role checks and store ownership checks apply. No endpoint permits editing or deleting the built-in set. Revision content is a complete map of catalog paths to prompt text, not a partial patch; missing required slots produce DRAFT feedback. Unknown paths, wrong types and content-limit violations are rejected. Responses use 401 for missing/invalid authentication, 403 for disallowed authoring, 404 for unavailable sets/revisions, 409 for name or stale-revision conflicts, and 422 for input or content-limit errors. Prompt text is stored as authored content; these endpoints do not execute models, collectors or user-authored files.
-
-### Prompt-set authoring workspace
-
-Open **AI Skills & Prompt Sets > List Prompt Sets**. Search by name, description or owner. Cards show ownership, head revision and Ready/Draft status. **View / Edit**, **Clone** and **Delete** appear according to server-reported permissions. Users can view; Administrators can edit/delete any custom set; Power Users can edit/delete their own. PromptSetBuiltin is always read-only and cannot be deleted.
-
-**Create Prompt Set** starts with a complete copy of PromptSetBuiltin or a selected source revision. Choose a unique name and description, create the set, then edit its individual prompts. The **Prompt Workspace** groups catalog slots into Collector tools, Investigation and Remediation. Search by title, purpose or path; select a prompt to read its usage, required markers, text and UTF-8 byte count. Prompt names/paths identify fixed application slots; adding arbitrary filenames does not create new behavior. Missing slots can be filled through their editor.
-
-**Compare changes** shows saved and working text side by side. **Compare with latest** fetches the latest saved revision without replacing local edits. **Validate prompts** checks format and configured byte limits without saving. **Save revision** creates an immutable version: complete valid content becomes Ready; missing content or required markers becomes Draft. Oversized content cannot be saved. Validation establishes format, not the correctness of instructions. A conflict retains local edits and asks the author to compare with the latest saved revision. Unsaved changes prompt for confirmation before navigation.
-
-**Revision History** opens immutable revisions and compares their content with the currently loaded version. It also displays clone provenance, content fingerprints and retained authoring events (up to the latest 100 revisions/events). Historical revisions are read-only; return to the latest revision to edit. Delete soft-deletes a custom set while retaining its history. Authoring does not execute models or collectors. RCA Chat can select a Ready revision as described below.
-
-### Selecting a Prompt Set in RCA Chat
-
-In **AI Investigation > RCA Chat**, choose **Prompt Set**, below Investigation mode and above Model routing. The default is **PromptSetBuiltin**. All authenticated roles can select a Ready revision. Use **Find more Prompt Sets** to search by name, description or owner and browse results pages. Sets without a Ready revision are not selectable. If a set's head revision is Draft, its option identifies that an earlier Ready revision will be used; selecting it displays the exact Ready revision number. **View Prompt Set** opens that revision.
-
-The first message locks the set and revision for the chat. Follow-up messages create separate RCA request-history records but reuse the original saved prompt collection. **New Chat** resets the choice to PromptSetBuiltin and allows another selection. Returning to an active request in the same browser tab restores its set/revision alongside the existing request tracking. Follow-up reuse is checked against the authenticated request owner, originating client and investigation context.
-
-For each new tool-enabled RCA request, LogHawk saves the complete selected collection: prompt text, individual SHA-256 hashes, collection hash, set identity and revision. The immutable copy is recorded as the **prompt_set_snapshot** control event in RCA Request History; compact selection metadata is also recorded in request settings under **prompt_set**. The collection includes all catalog slots, including remediation prompts, although this RCA integration does not switch the separate remediation-planning workflow to the RCA-selected set. Prompt text is authored configuration and is retained exactly; evidence redaction continues to apply to incident/collector evidence. Only instructions needed by a stage enter that model input; the entire collection is not added to every prompt. Existing model context and output-token limits still apply.
-
-Investigation, collector recovery, raw-log correlation, explanation, retry/regeneration and optional conclusion review use the captured instructions relevant to their stage. Editing or soft-deleting a source set does not change an existing chat's saved prompts. New chats cannot select a deleted set. Retry/regeneration retains the saved prompt revision while continuing to use the existing selected-model and current reasoning-budget behavior. A missing or invalid prompt in a new snapshot produces an explicit error; no packaged prompt is silently substituted. Reusing a snapshot whose source request has been removed by retention fails explicitly and requires New Chat.
-
-**Older requests:** Initially, LogHawk did not consistently save every prompt with each RCA request. Investigation prompts were progressively added to request snapshots, while several collector-tool and recovery prompts continued to load from packaged files. These requests retain their saved instructions and their existing packaged-prompt behavior for instructions they never captured. Their complete historical prompt collection cannot be reconstructed. Regenerating an old request does not rewrite it into a new Prompt Set snapshot; sending a new message creates a new request with a complete captured collection. Tool-disabled ordinary chat keeps its previous behavior and rejects explicit Prompt Set selections rather than ignoring them.
-
-Restart the API server to load the Prompt Set runtime/API changes. The earlier prompt-set registry migration is applied by normal database initialization; this selection/snapshot integration adds no further schema migration.
-
-### Optional raw-log correlation skills
-
-In **AI Investigation > RCA Chat**, **Raw-log correlation skills** appears to the right of **Investigation skills**. The two cards stack on smaller screens. Both use searchable checklists and selected chips. Each category independently uses `LH_SKILLS_MAX_SELECTED` (default 3). Search by name, owner or instructions, filter All/My/Built-in, select checkboxes, remove chips with **×**, or choose **Clear — None**. No raw-log skill is selected by default. Empty selection leaves the existing Prompt Set correlation/correction instructions in use; it does not disable correlation.
-
-The built-in **Raw-log Correlation v1.0** skill belongs to **SkillsBuiltin-RawLogCorrelation**, stored under `src/loghawk/skills/skillsbuiltin/raw_log_correlation/`. Its catalog names `packages/raw-log-correlation/SKILL.md`. The shared loader accepts an explicit category, keeping `investigation` as the default for existing callers. The Web UI lists selectable revisions through `/api/v1/skills?category=raw_log_correlation&ready_only=true`. Chat sends `rawlog_correlation_skill_selections`, an array of `{skill_id, revision_id}` pairs bounded by `LH_SKILLS_MAX_SELECTED`; an empty array means none. The legacy built-in-only list and `rawlog_correlation_skill_names` field remain supported for older clients. Skill names from the wrong category are rejected. Skills are instruction-only and grant no execution capability.
-
-Choices lock after the first message. **New Chat** clears both skill selections. Active-request restoration in the same browser tab restores the saved raw-log selection, including names that no longer appear in the installed catalog. Each new request snapshots its explicitly selected skill instructions, versions and hashes. Follow-up requests retain the exact selected revision IDs, as investigation skills do; publishing a newer revision does not update those choices. New requests still reject deleted Skills. Older name-only requests retain their earlier behavior. Within a request, raw-log correlation and any bounded correction use its captured copies. Older requests without a raw-log skill snapshot retain their existing behavior. Selecting the skill does not create raw evidence or add model calls when eligible saved raw records are unavailable.
-
-The skill teaches exact identifier values/types, JSON Pointer paths, service/outcome attribution, timestamp order, valid two- or three-event chains, distinguishing trace/request/span relationships, excluding unrelated requests, coverage limits and concise schema-compliant output. It cannot guarantee model correctness or establish causation merely from an identifier match. Raw-stage instructions are not added to the investigation or explanation model's skill instructions. Their text is included in existing raw-model input-budget calculations for both initial and correction calls; output-token, timeout and mode limits are unchanged. More selected skills can leave less room for raw events.
-
-Request settings record `rawlog_correlation_skill_names` and `rawlog_correlation_skills` metadata. For nonempty selections, the `raw_log_skill_snapshot` control event retains the exact collection. Raw-model **LLM Usage > context_preparation > raw_log_skill_context** records the selected names, versions, package hashes and instruction character count. These control records are not incident evidence. Authored skill instructions are retained separately from evidence redaction. Explanation retry/regeneration does not rerun raw correlation.
-
-**Non-JSON logs:** JSON/JSONL, CSV and Parquet can all produce structured records suitable for raw correlation when their timestamps and identifier fields are usable. Current `.log`/`.txt` imports wrap each line as `{"text":"original line"}`. They do not extract embedded timestamps or IDs, even when a `.log` line resembles JSON. Timestamp selection can exclude those rows before AI sees them. A substring such as `req-A` inside `/text` is not an exact identifier field and cannot be cited as though `/request_id` existed. This skill does not implement plain-text normalization; it reports that limitation. Separate ingestion/extraction work is required to handle that case.
-
-Restart the API server to load the new skill category and request fields. No database migration or new environment setting is required for this integration.

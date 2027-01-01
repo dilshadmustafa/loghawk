@@ -1,16 +1,21 @@
 """Authenticated APIs for authoring RCA evidence types."""
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from loghawk.api.routers.auth import require_authenticated_user
-from loghawk.api.services import evidence_type_store as store
+from loghawk.api.services import evidence_preview, evidence_type_store as store
 from loghawk.api.services.evidence_type_definition import EvidenceTypeDefinition
 
 
 TypeId = Annotated[
-    str, StringConstraints(pattern=r"^(?:[0-9a-f]{32}|stage-a|stage-b|stage-c|raw-logs|other)$"),
+    str, StringConstraints(pattern=(
+        r"^(?:[0-9a-f]{32}|stage-a|stage-b|stage-c|raw-logs|other|"
+        r"source-code|config-json|config-yaml|config-xml|config-ini|plain-text|document-pdf|document-docx)$"
+    )),
 ]
 RevisionId = Annotated[
     str, StringConstraints(pattern=r"^(?:builtin-[0-9a-f]{64}|[0-9a-f]{32})$"),
@@ -66,6 +71,19 @@ def list_evidence_types(
 @router.post("/validate")
 def validate_evidence_type(definition: EvidenceTypeDefinition, user: Actor) -> dict:
     return {"valid": True, **_call(store.validate, definition)}
+
+
+@router.post("/preview")
+async def preview_evidence_type(request: Request, user: Actor) -> Response:
+    # Authenticate before reading the sample. Closing the form releases temporary uploads.
+    async with request.form(max_files=1, max_fields=1) as form:
+        sample, options = form.get("file"), form.get("options")
+        if not isinstance(sample, UploadFile) or not isinstance(options, str):
+            raise HTTPException(422, "Choose one sample file and supply its parsing settings.")
+        data = await run_in_threadpool(
+            _call, evidence_preview.preview, sample.file, sample.filename or "", options,
+        )
+    return Response(data, media_type="application/json", headers={"Cache-Control": "no-store"})
 
 
 @router.post("", status_code=201)

@@ -4,8 +4,10 @@ from copy import deepcopy
 import re
 from datetime import datetime
 from uuid import uuid4
+from loghawk import config
 from loghawk.api.services import investigation_store as store, investigation_assessment as assessment
 from loghawk.api.services import investigation_current_status as current_status
+from loghawk.api.services.evidence_type_store import snapshot_revision
 from loghawk.database.database_layer import connect
 from loghawk.database.timestamps import normalize_incident_evidence_window, normalize_utc_interval, utc_now
 from loghawk.prompts.resolver import prompt_snapshot
@@ -15,6 +17,7 @@ from loghawk.api.services.collector_evidence import bounded_json, prepare_model_
 def capture(key,userid,request_id,question,redact,conversation=None,skill_names=None,skill_snapshot=None,prompt_set_snapshot=None):
     if skill_names is not None and skill_snapshot is not None:
         raise ValueError("Supply selected skill names or a prepared snapshot, not both.")
+    max_snapshot_mib = config._tool_calling_positive_int("LH_RCA_MAX_SNAPSHOT_MIB", 8)
     capture_prompt = lambda name: prompt_snapshot(name, prompt_set_snapshot)
     with connect("server") as db:
         inv=store.require(db,key,{"userid":userid},write=True)
@@ -82,6 +85,7 @@ def capture(key,userid,request_id,question,redact,conversation=None,skill_names=
             if source not in selections:selections[source]=selection
             elif selection is None or selections[source] is None:selections[source]=None
             else:selections[source]=sorted(set(selection)|set(selections[source]))
+        revisions = {}
         for source_id,selection in sorted(selections.items()):
             source=db.execute("SELECT * FROM rca_evidence_sources WHERE id=?",(source_id,)).fetchone()
             if not source:
@@ -94,27 +98,97 @@ def capture(key,userid,request_id,question,redact,conversation=None,skill_names=
                   "original_uri":source["original_uri"],"evidence_type":source["evidence_type"],
                   "mapping":json.loads(source["mapping_json"]),"selected_record_numbers":selection,
                   "records":[],"collected_or_imported_at":source["created_at"]}
+            pair = (source["evidence_type"], source["evidence_type_revision_id"])
+            if pair not in revisions:
+                revisions[pair] = snapshot_revision(db, *pair)
+            item["provenance"] = {field: source[field] for field in (
+                "format", "size_bytes", "record_path", "record_count", "status",
+                "updated_at", "snapshot_uri", "tool_call_id",
+            ) if source[field] is not None}
+            if source["evidence_type_name"]:
+                item["evidence_type_name"] = source["evidence_type_name"]
+            if source["evidence_type_revision_id"]:
+                item["evidence_type_revision_id"] = source["evidence_type_revision_id"]
             if source["tool_call_id"]:
                 evidence=db.execute("SELECT result_text,run_id,collector_name,collector_version FROM llm_tool_calls WHERE id=?",(source["tool_call_id"],)).fetchone()
                 item["collector_evidence"]=dict(evidence) if evidence else {"unavailable":"Evidence removed by retention"}
             else:
                 for row in db.execute("SELECT * FROM rca_evidence_records WHERE source_id=? ORDER BY record_number",(source_id,)).fetchall():
-                    if selection is None or row["record_number"] in selection:item["records"].append(store.decoded(row))
+                    if selection is not None and row["record_number"] not in selection:
+                        continue
+                    record = store.decoded(row)
+                    if row["record_kind"] == "extraction_warning":
+                        item["provenance"].setdefault("extraction_warnings", []).append({
+                            "record_number": row["record_number"], "location": record["location"],
+                            "warning": record["original_record"].get("warning"),
+                        })
+                        continue
+                    if not record.get("location"):
+                        record.pop("location", None)
+                    if record.get("record_kind") is None:
+                        record.pop("record_kind", None)
+                    item["records"].append(record)
             context["evidence"].append(item)
         # Instructions are authored configuration, not incident evidence. Preserve
         # exact prompt text/hashes while redacting the incident evidence snapshot.
         saved_instructions = {name: deepcopy(value) for name, value in context.items()
                               if name == "prompts" or name.endswith("_prompt")}
+        # Keep full definitions in the redacted snapshot. Only the advisory fields
+        # can accompany a model input, separately from citable observations.
+        context["evidence_type_revisions"] = list(revisions.values())
         context=redact(context)
+        for saved, original in zip(context["evidence_type_revisions"], revisions.values(), strict=True):
+            if "definition" in saved:
+                saved["definition_redacted"] = saved["definition"] != original["definition"]
         context.update(saved_instructions)
+        readable = [source for source in context["evidence"] if source["records"]]
+        if readable:
+            context["evidence_type_guidance_version"] = 1
+            context["evidence_tools"] = {
+                "version": 1,
+                "max_reads": config._tool_calling_positive_int("LH_LLM_TOOL_MAX_EVIDENCE_READS", 6),
+                "max_result_chars": config.LH_LLM_TOOL_MAX_RESULT_CHARS,
+            }
+            for index, source in enumerate(readable, 1):
+                source["evidence_id"] = f"S{index}"
         # Bundled instructions are not incident evidence; retain exact content and hashes.
         context["skills"] = (deepcopy(skill_snapshot) if skill_snapshot is not None
                              else snapshot_skills([] if skill_names is None else skill_names))
         encoded=store.encode(context)
-        if len(encoded.encode("utf-8"))>8*1024*1024:
-            raise ValueError("Selected investigation context exceeds 8 MiB. Select fewer source records before asking a question.")
+        if len(encoded.encode("utf-8")) > max_snapshot_mib * 1024 * 1024:
+            raise ValueError(
+                f"Selected investigation context exceeds {max_snapshot_mib} MiB (LH_RCA_MAX_SNAPSHOT_MIB). "
+                "Select fewer source records before asking a question."
+            )
         db.execute("INSERT INTO rca_investigation_requests (id,investigation_id,request_id,snapshot_json,created_at) VALUES (?,?,?,?,?)",(uuid4().hex,key,request_id,encoded,utc_now()))
     return context
+
+
+def evidence_type_guidance(context, visible_sources):
+    """Group visible files by their exact, already redacted snapshot revision."""
+    definitions = {
+        (item["type_id"], item["revision_id"]): item["definition"]
+        for item in context.get("evidence_type_revisions", [])
+        if item.get("status") == "pinned" and item.get("revision_id") and item.get("definition")
+    }
+    groups = {}
+    for source in context.get("evidence", []):
+        source_id = source.get("evidence_id")
+        if not source_id or source_id not in visible_sources or not source.get("records"):
+            continue
+        key = (source["evidence_type"], source.get("evidence_type_revision_id"))
+        definition = definitions.get(key)
+        if definition is None:
+            continue
+        if key not in groups:
+            groups[key] = {
+                "name": definition["name"], "applies_to": [],
+                "interpretation": definition["interpretation"],
+                "rca_instructions": definition["rca_instructions"],
+            }
+        groups[key]["applies_to"].append(source_id)
+    return list(groups.values())
+
 
 def _timestamp(value):
     """Parse an observation timestamp without inventing a missing timezone."""
@@ -320,6 +394,10 @@ def prepared(context, limit, aliases=None):
                 "original_uri": source.get("original_uri", ""),
                 "selected_record_count": len(source.get("records", [])), "records": [],
                 "omitted_records": len(source.get("records", []))}
+        if source.get("evidence_id"):
+            item["evidence_id"] = source["evidence_id"]
+        if source.get("evidence_type_name") and len(item["evidence_type"]) == 32:
+            item["evidence_type"] = source["evidence_type_name"]
         if len(str(item["original_uri"])) > min(256, max(64, limit // (6 * max(1, len(sources))))):
             item.pop("original_uri", None)
             item["source_location_omitted"] = True

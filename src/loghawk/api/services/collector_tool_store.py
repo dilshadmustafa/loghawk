@@ -655,6 +655,22 @@ def _activity_summary(event: dict) -> str:
                 "COMPLETED": "Batch accepted for processing. Inspect individual tool outcomes; this is not execution confirmation.",
                 "REJECTED": "Batch rejected; none of its tools executed. Expand for requested names, offered names and validation details."}.get(
                     status, "Model tool-call batch audit; inspect its validation details.")
+    if kind == "evidence_replay":
+        return "Reused a saved evidence result. No additional read was charged."
+    if kind == "evidence_read":
+        if status == "REJECTED":
+            return (event.get("result_preview") or "Evidence request rejected.")[:300]
+        if status == "COMPLETED":
+            try:
+                data = json.loads(event.get("result_preview") or "{}")
+            except ValueError:
+                return "Saved evidence retrieved. See RCA History for coverage."
+            if "equal" in data:
+                return "Compared two saved records. Values " + ("match." if data["equal"] else "differ.")
+            unit = "sources" if "sources" in data else "matches"
+            return (f"{data.get('total_items', 0)} {unit} · {data.get('included_items', 0)} returned · "
+                    f"{data.get('omitted_items', 0)} omitted"
+                    + (" · Partial record" if any(row.get("truncated") for row in data.get("records", [])) else ""))
     if kind == "discovery_replay" and status == "COMPLETED":
         return "Saved collector contracts reused. No catalogue lookup or collector execution occurred."
     if kind == "skill_activation" and status == "COMPLETED":
@@ -955,6 +971,35 @@ def assessment_references(request_id, snapshot):
     return refs
 
 
+def imported_record_citation(source, row):
+    """Describe the saved position of a selected record, never fields inside its payload."""
+    name = source.get("name") or "Imported evidence"
+    kind = source.get("evidence_type_name") or source.get("evidence_type") or "Evidence"
+    location = row.get("location")
+    if not isinstance(location, dict):
+        location = {}
+    parts = [str(kind), str(name)]
+    for key, label in (
+        ("document_number", "document"),
+        ("page_number", "page"),
+        ("table_number", "table"),
+        ("row_number", "row"),
+        ("paragraph_number", "paragraph"),
+        ("line_number", "line"),
+    ):
+        value = location.get(key)
+        if type(value) is int and value > 0:
+            parts.append(f"{label} {value}")
+
+    path = location.get("path")
+    if isinstance(path, str) and path:
+        # Configuration keys can contain line breaks. Keep each citation on one line.
+        parts.append(path if path.isprintable() else json.dumps(path))
+    if len(parts) == 2 or row.get("record_kind") == "record":
+        parts.append(f"record {row['record_number']}")
+    return " · ".join(parts)
+
+
 def assessment_citation_labels(request_id, snapshot, aliases=None):
     # Map saved canonical references to request-scoped E labels and readable citations.
     if not isinstance(snapshot, dict):
@@ -979,12 +1024,9 @@ def assessment_citation_labels(request_id, snapshot, aliases=None):
         descriptions["finding:" + finding["id"]] = "User finding" + (f" · {content}" if content else "")
     for source in snapshot.get("evidence", []):
         name = str(source.get("name") or "Imported evidence")
-        evidence_type = str(source.get("evidence_type") or "Evidence")
         for row in source.get("records", []):
-            number = row.get("record_number")
-            descriptions[f"source:{source['source_id']}:record:{number}"] = (
-                f"{evidence_type} · {name} · record {number}"
-            )
+            reference = f"source:{source['source_id']}:record:{row['record_number']}"
+            descriptions[reference] = imported_record_citation(source, row)
         collector = source.get("collector_evidence")
         if collector:
             collector_name = collector.get("collector_name") if isinstance(collector, dict) else None

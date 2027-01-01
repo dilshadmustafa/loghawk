@@ -11,6 +11,7 @@ old*
 data/*
 .vscode
 loghawk.egg-info
+IRL/*.egg-info/
 node_modules
 
 

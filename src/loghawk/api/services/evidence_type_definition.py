@@ -17,23 +17,19 @@ class Position(BaseModel):
     end: int = Field(ge=1)
 
 
-class EvidenceTypeDefinition(BaseModel):
+class EvidenceParsingOptions(BaseModel):
+    """A draft can be tested before its descriptive fields are written."""
+
     model_config = ConfigDict(
         extra="forbid",
         strict=True,
         str_strip_whitespace=True,
     )
 
-    name: str = Field(min_length=1, max_length=120)
-
     file_format: Literal[
         "pdf", "json", "jsonl", "csv", "txt", "log",
-        "pos", "docx", "parquet", "yaml", "xml",
+        "pos", "docx", "parquet", "yaml", "xml", "ini",
     ]
-
-    description: str = Field(min_length=1, max_length=2000)
-    interpretation: str = Field(min_length=1, max_length=4000)
-    rca_instructions: str = Field(min_length=1, max_length=4000)
 
     positions: list[Position] = Field(
         default_factory=list,
@@ -70,3 +66,10 @@ class EvidenceTypeDefinition(BaseModel):
             previous_end = field.end
 
         return self
+
+
+class EvidenceTypeDefinition(EvidenceParsingOptions):
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(min_length=1, max_length=2000)
+    interpretation: str = Field(min_length=1, max_length=4000)
+    rca_instructions: str = Field(min_length=1, max_length=4000)

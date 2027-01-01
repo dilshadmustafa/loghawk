@@ -23,7 +23,8 @@ class UnlinkEvidence(BaseModel):
     source_id: str
     incident_id: str | None = None
 class SourceType(BaseModel):
-    evidence_type: Literal["stage-a", "stage-b", "stage-c", "raw-logs", "other"]
+    evidence_type: str = Field(min_length=1, max_length=64)
+    evidence_type_revision_id: str | None = Field(default=None, max_length=80)
 class Incident(BaseModel):
     source_id: str
     record_number: int=Field(ge=1)
@@ -36,7 +37,7 @@ class Mapping(BaseModel):
     mapping: dict[str,str]
 class Reparse(BaseModel):
     record_path: str | None=None
-    format: Literal["csv","parquet","json","jsonl","log","txt"] | None=None
+    format: str | None = Field(default=None, max_length=16)
 class FindingReference(BaseModel):
     source_id: str
     records: list[int] | None=None
@@ -51,9 +52,12 @@ class S3Object(BaseModel):
     etag: str | None=None
 class S3Import(BaseModel):
     objects: list[S3Object]
-    evidence_type: Literal["stage-a","stage-b","stage-c","raw-logs","other"]="other"
+    evidence_type: str = Field(default="other", min_length=1, max_length=64)
+    evidence_type_revision_id: str | None = Field(default=None, max_length=80)
     record_path: str | None=None
 class S3Selection(BaseModel):
+    evidence_type: str = Field(default="other", min_length=1, max_length=64)
+    evidence_type_revision_id: str | None = Field(default=None, max_length=80)
     uris: list[str]=Field(min_length=1,max_length=100)
 class ClearFailedSources(BaseModel):
     source_id: str | None = None
@@ -102,7 +106,7 @@ def restore_ready_source(key: str, source_id: str, user=Depends(require_authenti
 
 @router.put("/{key}/sources/{source_id}/type")
 def source_type(key: str, source_id: str, body: SourceType, user=Depends(require_authenticated_user)):
-    return call(store.set_source_type, key, user, source_id, body.evidence_type)
+    return call(store.set_source_type, key, user, source_id, body.evidence_type, body.evidence_type_revision_id)
 
 @router.post("/{key}/evidence/unlink")
 def unlink_evidence(key: str, body: UnlinkEvidence, user=Depends(require_authenticated_user)):
@@ -149,36 +153,42 @@ def clear_failed_sources(
 
 
 @router.post("/{key}/sources/upload")
-def upload(key:str,files:list[UploadFile]=File(...),evidence_type:str=Form("other"),record_path:str=Form(""),user=Depends(require_authenticated_user)):
+def upload(key:str,files:list[UploadFile]=File(...),evidence_type:str=Form("other"),record_path:str=Form(""),user=Depends(require_authenticated_user),
+           evidence_type_revision_id: str | None = Form(None)):
     call(allowed,key,user)
     if not 1<=len(files)<=config.LH_INVESTIGATION_MAX_IMPORT_FILES:raise HTTPException(422,"Too many files in this import.")
-    for file in files:call(imports.validate_source,file.filename or "unknown",evidence_type)
+    choice = call(imports.choose, user, evidence_type, evidence_type_revision_id)
+    for file in files:call(imports.validate_source,file.filename or "unknown",choice,record_path)
     staged=[];remaining=imports.max_bytes()
     try:
         for file in files:
             temp,size,digest=call(imports.stage,file.file,remaining)
             remaining-=size;staged.append((file.filename or "unknown",temp,size,digest))
-        return {"sources":[call(imports.import_staged,key,user,name,temp,size,digest,evidence_type,record_path or None) for name,temp,size,digest in staged]}
+        return {"sources":[call(imports.import_staged,key,user,name,temp,size,digest,choice,record_path or None) for name,temp,size,digest in staged]}
     finally:
         for _,temp,_,_ in staged:temp.close()
         for file in files:file.file.close()
 @router.get("/{key}/s3")
-def list_s3(key:str,uri:str,token:str|None=None,browse:bool=False,user=Depends(require_authenticated_user)):
+def list_s3(key:str,uri:str,token:str|None=None,browse:bool=False,user=Depends(require_authenticated_user),
+            evidence_type: str = "other", evidence_type_revision_id: str | None = None):
     call(allowed,key,user)
-    try:return call(imports.list_s3,uri,token,browse)
+    choice = call(imports.choose, user, evidence_type, evidence_type_revision_id)
+    try:return call(imports.list_s3,uri,token,browse,choice.extensions)
     except HTTPException:raise
     except Exception as exc:raise HTTPException(502,"Could not list internal S3 objects. Check the URI and server storage configuration.") from exc
 @router.post("/{key}/s3/resolve")
 def resolve_s3(key:str,body:S3Selection,user=Depends(require_authenticated_user)):
     call(allowed,key,user)
-    try:return call(imports.resolve_s3_selection,body.uris)
+    choice = call(imports.choose, user, body.evidence_type, body.evidence_type_revision_id)
+    try:return call(imports.resolve_s3_selection,body.uris,choice.extensions)
     except HTTPException:raise
     except Exception as exc:raise HTTPException(502,"Could not review selected S3 files. Refresh the browser and check storage connectivity.") from exc
 
 @router.post("/{key}/sources/s3")
 def import_s3(key:str,body:S3Import,user=Depends(require_authenticated_user)):
     call(allowed,key,user)
-    try:return {"sources":call(imports.import_s3,key,user,[o.model_dump() for o in body.objects],body.evidence_type,body.record_path)}
+    choice = call(imports.choose, user, body.evidence_type, body.evidence_type_revision_id)
+    try:return {"sources":call(imports.import_s3,key,user,[o.model_dump() for o in body.objects],choice,body.record_path)}
     except HTTPException:raise
     except Exception as exc:raise HTTPException(502,"Could not import selected S3 objects. Refresh the listing and check storage connectivity.") from exc
 @router.post("/{key}/sources/collector")

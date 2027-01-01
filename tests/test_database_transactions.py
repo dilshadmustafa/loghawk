@@ -3,7 +3,6 @@
 from datetime import UTC, datetime, timedelta
 import json
 import sqlite3
-import sys
 import tempfile
 from types import SimpleNamespace
 from pathlib import Path
@@ -13,6 +12,7 @@ from unittest.mock import patch
 from sqlalchemy import create_engine, event
 from sqlalchemy.exc import OperationalError
 
+import loghawk
 from loghawk.database import database_layer as db
 from loghawk.api.services import remediation_store
 
@@ -202,7 +202,7 @@ class RemediationLeaseSettings(unittest.TestCase):
         # storage directories in the isolated database CI job.
         config = SimpleNamespace(LH_REMEDIATION_PLANNING_HEARTBEAT_SECONDS=300,
                                  LH_REMEDIATION_PLANNING_LEASE_SECONDS=450)
-        with patch.dict(sys.modules, {"loghawk.config": config}):
+        with patch.object(loghawk, "config", config, create=True):
             self.assertEqual(remediation_store.planning_lease_settings(),
                              {"heartbeat_seconds": 300, "lease_seconds": 450})
             before = datetime.now(UTC)

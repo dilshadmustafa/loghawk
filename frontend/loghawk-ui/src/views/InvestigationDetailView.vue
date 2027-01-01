@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute } from "vue-router";
-import { getInvestigation, investigationAction, previewInvestigationSource, uploadInvestigationFiles, listInvestigationS3, getBuckets, resolveInvestigationS3, listIncidents } from "../services/api";
+import EvidenceTypePicker, { useEvidenceFiles } from "../components/EvidenceTypePicker.vue";
+import { evidenceLabels, evidenceSelection, recordLocation, defaultEvidenceExtensions, getInvestigation, investigationAction, previewInvestigationSource, uploadInvestigationFiles, listInvestigationS3, getBuckets, resolveInvestigationS3, listIncidents } from "../services/api";
 import type { InvestigationS3File } from "../services/api";
-import type { Incident, Investigation, InvestigationPreview } from "../types/api";
+import type { EvidenceTypeSummary, Incident, Investigation, InvestigationPreview } from "../types/api";
 const route=useRoute();
 const record=ref<Investigation|null>(null), preview=ref<InvestigationPreview|null>(null);
 const busy=ref(false), error=ref(""), notice=ref(""), sourceId=ref(""), sharedSource=ref("");
 const incidentSearch=ref(""), incidentResults=ref<Incident[]>([]), selectedIncidentId=ref(""), incidentSearchBusy=ref(false), incidentSearched=ref(false);
 let incidentSearchGeneration=0, incidentSearchTimer:number|undefined;
-const evidenceType=ref("other"), recordPath=ref(""), files=ref<File[]>([]), uri=ref(""), nextToken=ref<string|null>(null);
+const { evidenceType, candidates, files, ignoredFiles, chooseFiles, accept, acceptsPointer } = useEvidenceFiles();
+const recordPath=ref(""), retryPath=ref(""), uri=ref(""), nextToken=ref<string|null>(null);
 const s3files=ref<InvestigationS3File[]>([]), s3selected=ref<string[]>([]);
 const buckets=ref<string[]>([]), bucket=ref(""), s3folders=ref<{uri:string}[]>([]);
 const reviewedFiles=ref<InvestigationS3File[]>([]), reviewed=ref(false), s3Message=ref("");
@@ -32,16 +34,15 @@ type Tab = "overview" | "evidence" | "incidents" | "findings" | "history";
 type ImportResult = {id:string; name:string; status:string; error?:string};
 type RemovedEvidence = {source_id:string; incident_id:string|null; records:number[]|null};
 type UndoItem = {id:number; label:string; kind:"evidence"; evidence:RemovedEvidence} | {id:number; label:string; kind:"incident"; incident_id:string} | {id:number; label:string; kind:"source"; source_id:string};
-const undoItems=ref<UndoItem[]>([]), editTypeId=ref(""), editTypeValue=ref("other");
+const undoItems=ref<UndoItem[]>([]), editTypeId=ref(""), editTypeValue=ref<EvidenceTypeSummary>();
 let nextUndoId=0;
 type FindingReference = {source_id:string; relationship:"supports"|"contradicts"; rows:string};
 const tab=ref<Tab>("overview"), addOpen=ref(false), closeOpen=ref(false);
-const importMode=ref("s3"), importResults=ref<ImportResult[]>([]), ignoredFiles=ref(0);
+const importMode=ref("s3"), importResults=ref<ImportResult[]>([]);
 const loading=ref(false), working=ref(""), previewOffset=ref(0), pageStarts=ref<number[]>([]);
 const previewPanel=ref<HTMLElement|null>(null), findingReferences=ref<FindingReference[]>([]);
 const copyNotice=ref(""), selectionDirty=ref(false);
 let generation=0;
-const evidenceLabels:Record<string,string>={"stage-a":"Stage A · Features","stage-b":"Stage B · Anomalies","stage-c":"Stage C · Incidents","raw-logs":"Raw logs",other:"Other"};
 const tabs=computed(()=>[
   {id:"overview" as Tab,label:"Overview",count:null},
   {id:"evidence" as Tab,label:"Evidence",count:record.value?.sources.length||0},
@@ -77,7 +78,7 @@ function canRemoveDirectSource(id:string){
     && !record.value?.evidence_links.some(link=>String(link.source_id)===id)
     && !findingLinks.value.some(link=>String(link.source_id)===id);
 }
-function editType(id:string){const source=record.value?.sources.find(s=>s.id===id);if(source && source.userid===record.value?.userid){editTypeId.value=id;editTypeValue.value=source.evidence_type;}}
+function editType(id:string){const source=record.value?.sources.find(s=>s.id===id);if(source && source.userid===record.value?.userid){editTypeId.value=id;editTypeValue.value=undefined;}}
 async function searchIncidents(){
   if(!record.value?.can_modify || busy.value)return;
   const owner=record.value.id,g=++incidentSearchGeneration,params=new URLSearchParams({limit:"25",offset:"0"});
@@ -110,10 +111,15 @@ async function linkSelectedIncident(){
 }
 async function saveType(){
   const id=editTypeId.value,value=editTypeValue.value,owner=record.value?.id;
-  if(await action(key=>investigationAction(key,`sources/${id}/type`,{evidence_type:value},"PUT"),"Evidence type updated. Previous RCA snapshots are unchanged.")){
+  if(!value)return;
+  if(await action(key=>investigationAction(key,`sources/${id}/type`,evidenceSelection(value),"PUT"),"Evidence type updated. Previous RCA snapshots are unchanged.")){
     if(record.value?.id!==owner)return;
     editTypeId.value="";
-    if(preview.value?.id===id)preview.value.evidence_type=value;
+    const updated=record.value?.sources.find(source=>source.id===id);
+    if(preview.value?.id===id && updated){
+      Object.assign(preview.value, updated);
+      parseFormat.value=updated.format;
+    }
   }
 }
 function syncRemovedPreview(){
@@ -194,8 +200,8 @@ watch(()=>route.params.id,()=>{
   undoItems.value=[];editTypeId.value="";
   generation++;record.value=null;preview.value=null;sourceId.value="";selected.value=[];allRecords.value=false;
   error.value="";notice.value="";copyNotice.value="";tab.value="overview";addOpen.value=false;closeOpen.value=false;
-  files.value=[];ignoredFiles.value=0;importResults.value=[];finding.value="";findingReferences.value=[];supersedes.value="";aiRequest.value="";
-  sharedSource.value="";incidentSearch.value="";incidentResults.value=[];selectedIncidentId.value="";incidentSearched.value=false;incidentSearchGeneration++;callId.value="";recordPath.value="";evidenceType.value="other";
+  candidates.value=[];importResults.value=[];finding.value="";findingReferences.value=[];supersedes.value="";aiRequest.value="";
+  sharedSource.value="";incidentSearch.value="";incidentResults.value=[];selectedIncidentId.value="";incidentSearched.value=false;incidentSearchGeneration++;callId.value="";recordPath.value="";evidenceType.value=undefined;
   pageStarts.value=[];previewOffset.value=0;selectionDirty.value=false;resetS3();void load();
 },{immediate:true});
 async function action(fn:(id:string)=>Promise<unknown>, message="Saved."){
@@ -213,13 +219,16 @@ async function action(fn:(id:string)=>Promise<unknown>, message="Saved."){
   }catch(e){if(String(route.params.id)===id){error.value=String(e);await load();}return false;}
   finally{busy.value=false;working.value="";}
 }
-function chooseFiles(event:Event){
-  const candidates=Array.from((event.target as HTMLInputElement).files||[]);
-  files.value=candidates.filter(f=>/\.(csv|parquet|json|jsonl|log|txt)$/i.test(f.name));
-  ignoredFiles.value=candidates.length-files.value.length;
-}
+watch(evidenceType, (choice, previous) => {
+  if (choice?.revision.id === previous?.revision.id) return;
+  if (!acceptsPointer.value) recordPath.value = "";
+  s3selected.value = [];
+  reviewed.value = false;
+  reviewedFiles.value = [];
+  if (uri.value) void browseS3(uri.value);
+});
 async function uploadLocal(){
-  if(await action(id=>uploadInvestigationFiles(id,files.value,evidenceType.value,recordPath.value),"Files imported."))files.value=[];
+  if(await action(id=>uploadInvestigationFiles(id,files.value,evidenceType.value,recordPath.value),"Files imported."))candidates.value=[];
 }
 async function showSource(id:string,offset=0){
   if(!record.value||busy.value)return;
@@ -229,14 +238,14 @@ async function showSource(id:string,offset=0){
     const value=await previewInvestigationSource(owner,id,offset);
     if(String(route.params.id)!==owner)return;
     if(sourceId.value!==id){pageStarts.value=[];sourceId.value=id;restoreSelection();}
-    preview.value=value;previewOffset.value=offset;mapping.value=pretty(value.mapping);parseFormat.value=value.format;
+    preview.value=value;previewOffset.value=offset;mapping.value=pretty(value.mapping);parseFormat.value=value.format;retryPath.value=value.record_path||"";
     tab.value="evidence";await nextTick();previewPanel.value?.focus({preventScroll:true});previewPanel.value?.scrollIntoView({block:"nearest"});
   }catch(e){if(String(route.params.id)===owner)error.value=String(e);}
   finally{busy.value=false;working.value="";}
 }
 async function nextPreview(){if(preview.value?.next_offset!=null){const offset=previewOffset.value;await showSource(sourceId.value,preview.value.next_offset);if(previewOffset.value!==offset)pageStarts.value.push(offset);}}
 async function previousPreview(){const offset=pageStarts.value.at(-1);if(offset!=null){await showSource(sourceId.value,offset);if(previewOffset.value===offset)pageStarts.value.pop();}}
-function selectPage(){selected.value=[...new Set([...selected.value,...(preview.value?.records.map(r=>r.record_number)||[])])];selectionDirty.value=true;}
+function selectPage(){selected.value=[...new Set([...selected.value,...(preview.value?.records.filter(r=>r.record_kind!=="extraction_warning").map(r=>r.record_number)||[])])];selectionDirty.value=true;}
 function closePreview(){if(selectionDirty.value&&!window.confirm("Discard the unsaved record selection?"))return;preview.value=null;sourceId.value="";selectionDirty.value=false;}
 async function loadBuckets(){
   if(busy.value)return;busy.value=true;error.value="";
@@ -249,7 +258,7 @@ async function browseS3(location:string,more=false){
   const owner=record.value.id;busy.value=true;error.value="";s3Message.value="";
   if(!more){uri.value=location;s3files.value=[];s3folders.value=[];nextToken.value=null;}
   try{
-    const result=await listInvestigationS3(owner,location,more?nextToken.value||"":"",true);
+    const result=await listInvestigationS3(owner,location,more?nextToken.value||"":"",true,evidenceType.value);
     if(String(route.params.id)!==owner)return;
     s3files.value=more?[...s3files.value,...result.files]:result.files;
     s3folders.value=more?[...s3folders.value,...(result.folders||[])]:result.folders||[];
@@ -266,7 +275,7 @@ async function reviewS3(){
   if(!record.value||busy.value||!s3selected.value.length)return;
   const owner=record.value.id;busy.value=true;error.value="";reviewed.value=false;reviewedFiles.value=[];
   try{
-    const result=await resolveInvestigationS3(owner,[...s3selected.value]);
+    const result=await resolveInvestigationS3(owner,[...s3selected.value],evidenceType.value);
     if(String(route.params.id)!==owner)return;
     reviewedFiles.value=result.files;reviewed.value=true;
     s3Message.value=result.files.length?"Review the files below before importing.":"The selection contains no supported files.";
@@ -276,7 +285,7 @@ function importReviewed(){
   if(!reviewed.value||!reviewedFiles.value.length)return;
   const objects=reviewedFiles.value.map(({uri,etag})=>({uri,etag}));
   return action(async id=>{
-    const result=await investigationAction(id,"sources/s3",{objects,evidence_type:evidenceType.value,record_path:recordPath.value||null});
+    const result=await investigationAction(id,"sources/s3",{objects,...evidenceSelection(evidenceType.value),record_path:recordPath.value||null});
     if(String(route.params.id)===id){s3selected.value=[];reviewedFiles.value=[];reviewed.value=false;}
     return result;
   },"Import results — preview sources below and attach relevant records:");
@@ -287,7 +296,7 @@ async function attach(){
   if(await action(id=>investigationAction(id,"evidence",{source_id:sourceId.value,records:allRecords.value?null:selected.value}),"Evidence selection saved for future RCA requests."))selectionDirty.value=false;
 }
 async function reparse(){
-  if(await action(id=>investigationAction(id,`sources/${sourceId.value}/reparse`,{format:parseFormat.value,record_path:recordPath.value||null}),"Parsing finished. Review the source status."))await showSource(sourceId.value,0);
+  if(await action(id=>investigationAction(id,`sources/${sourceId.value}/reparse`,{format:parseFormat.value,record_path:parseFormat.value==='json'?retryPath.value||null:null}),"Parsing finished. Review the source status."))await showSource(sourceId.value,0);
 }
 async function saveMapping(){
   if(await action(id=>investigationAction(id,`sources/${sourceId.value}/mapping`,{mapping:JSON.parse(mapping.value)},"PUT"),"Column mapping saved."))await showSource(sourceId.value,previewOffset.value);
@@ -389,11 +398,11 @@ function findingEvidence(value:unknown){const ref=asObject(value);return `${sour
         <fieldset :disabled="busy">
           <label>Source<select v-model="importMode"><option value="s3">Internal S3</option><option value="local">Local files / Folder</option><option value="collector">Saved collector evidence</option><option value="existing">Existing source</option></select></label>
           <template v-if="importMode==='local'||importMode==='s3'">
-            <label>Evidence type<select v-model="evidenceType"><option v-for="(label,key) in evidenceLabels" :key="key" :value="key">{{label}}</option></select></label>
-            <details><summary>Advanced import options</summary><label>Nested JSON record path (JSON Pointer)<input v-model="recordPath" placeholder="/incidents" /></label><p class="muted">Leave blank for flat files. Use this only when records are inside a nested JSON object.</p></details>
+            <EvidenceTypePicker v-model="evidenceType" :disabled="busy" />
+            <details v-if="acceptsPointer"><summary>Advanced import options</summary><label>Nested JSON record path (JSON Pointer)<input v-model="recordPath" placeholder="/incidents" /></label><p class="muted">Leave blank for flat files. Use this only when records are inside a nested JSON object.</p></details>
           </template>
           <section v-if="importMode==='local'">
-            <div class="form-grid"><label>Choose files<input type="file" multiple accept=".csv,.parquet,.json,.jsonl,.log,.txt" @change="chooseFiles" /></label><label>Choose a folder<input type="file" multiple webkitdirectory @change="chooseFiles" /></label></div>
+            <div class="form-grid"><label>Choose files<input type="file" multiple :accept="accept" @change="chooseFiles" /></label><label>Choose a folder<input type="file" multiple webkitdirectory @change="chooseFiles" /></label></div>
             <p>{{files.length}} supported file(s) selected. <span v-if="ignoredFiles">{{ignoredFiles}} unsupported file(s) excluded.</span></p>
             <ul class="file-list"><li v-for="(file,index) in files" :key="index">{{file.webkitRelativePath||file.name}} · {{formatSize(file.size)}}</li></ul>
             <button class="primary" :disabled="!files.length" @click="uploadLocal">Upload Selected Files</button>
@@ -423,7 +432,7 @@ function findingEvidence(value:unknown){const ref=asObject(value);return `${sour
 <tr v-for="file in s3files" :key="file.uri"><td><input v-model="s3selected" type="checkbox" :value="file.uri" :aria-label="'Select file '+entryName(file.uri)" /></td><td>{{entryName(file.uri)}}</td><td>{{file.uri.split(".").pop()?.toUpperCase()}}</td><td>{{formatSize(file.size)}}</td></tr>
 </tbody></table></div>
 <button v-if="nextToken" type="button" @click="browseS3(uri,true)">Load More Entries</button>
-<p>Supported files: CSV, Parquet, JSON, JSONL, LOG and TXT. Selecting a folder includes supported files in all subfolders.</p>
+                <p>Selecting a folder includes files of the chosen type in all subfolders.</p>
 <details v-if="s3selected.length"><summary>{{s3selected.length}} file/folder selection(s)</summary><ul><li v-for="value in s3selected" :key="value">{{value}} <button type="button" @click="s3selected=s3selected.filter(item=>item!==value)">Remove</button></li></ul></details>
 <div class="s3-toolbar"><button type="button" :disabled="!s3selected.length" @click="reviewS3">Review Selected Files</button><button type="button" :disabled="!s3selected.length" @click="s3selected=[]">Clear Selection</button></div>
 </template>
@@ -445,15 +454,15 @@ function findingEvidence(value:unknown){const ref=asObject(value);return `${sour
       <div v-if="!record.sources.length" class="card empty"><h3>No evidence imported yet</h3><p>Add files or saved collector evidence to start building context.</p></div>
       <div v-else class="card table-wrap"><table><caption class="sr-only">Evidence sources and their attachments</caption><thead><tr><th>File / source</th><th>Type</th><th>Import status</th><th>Records</th><th>Attached to</th><th>Action</th></tr></thead><tbody>
         <tr v-for="source in record.sources" :key="source.id"><td>{{source.name}}<p v-if="source.error" class="error">{{source.error}}</p></td><td>
-          <template v-if="editTypeId===source.id && record.can_modify && source.userid===record.userid"><label>Evidence type<select v-model="editTypeValue" :disabled="busy"><option v-for="(label,key) in evidenceLabels" :key="key" :value="key">{{label}}</option></select></label><div class="actions"><button :disabled="busy" @click="saveType">Save</button><button :disabled="busy" @click="editTypeId=''">Cancel</button></div><p class="muted">Updates this source wherever it is referenced. Saved RCA snapshots stay unchanged.</p></template>
-          <template v-else>{{evidenceLabels[source.evidence_type]||source.evidence_type}}<button v-if="record.can_modify && source.userid===record.userid && ['READY','FAILED'].includes(source.status)" :disabled="busy" @click="editType(source.id)">Change Type</button></template>
+          <template v-if="editTypeId===source.id && record.can_modify && source.userid===record.userid"><EvidenceTypePicker v-model="editTypeValue" :source="source" :disabled="busy" /><div class="actions"><button :disabled="busy || !editTypeValue || (editTypeValue.id===source.evidence_type && editTypeValue.revision.id===source.evidence_type_revision_id)" @click="saveType">Save</button><button :disabled="busy" @click="editTypeId=''">Cancel</button></div><p class="muted">Updates this source wherever it is referenced. Saved RCA snapshots stay unchanged.</p></template>
+          <template v-else>{{source.evidence_type_name||evidenceLabels[source.evidence_type]||source.evidence_type}}<button v-if="record.can_modify && source.userid===record.userid && ['READY','FAILED'].includes(source.status)" :disabled="busy" @click="editType(source.id)">Change Type</button></template>
         </td><td><span class="pill" :class="{failed:source.status==='FAILED'}">{{source.status}}</span></td><td>{{source.record_count}}</td><td><ul v-if="attachmentRows(source.id).length" class="compact-list"><li v-for="link in attachmentRows(source.id)" :key="link.id">{{link.label}}<button v-if="link.can_remove" :disabled="busy" @click="removeEvidence(source.id,link.incident_id)">Remove Attachment</button><button v-else-if="record.can_modify && link.finding" @click="tab='findings'">Revise Finding</button></li></ul><span v-else class="muted">Not attached</span></td><td><button :disabled="busy" @click="showSource(source.id)">{{source.status==='FAILED'?'Inspect error':'Preview / Select'}}</button><button v-if="record.can_modify && source.userid===record.userid && canRemoveDirectSource(source.id)" :disabled="busy" :aria-label="'Remove imported source '+source.name" @click="removeSource(source.id)">Remove</button><button v-if="record.can_modify && source.userid===record.userid && failedSources.some(item=>item.id===source.id)" :disabled="busy" :aria-label="'Remove failed import '+source.name" @click="clearFailedSources(source.id)">Remove</button></td></tr>
       </tbody></table></div>
 
       <section v-if="preview" ref="previewPanel" tabindex="-1" class="card preview">
         <div class="section-heading"><div><span class="eyebrow">Source preview</span><h3>{{preview.name}}</h3><span class="pill">{{preview.status}}</span> · {{preview.record_count}} records</div><button :disabled="busy" @click="closePreview">Close Preview</button></div>
         <details><summary>Technical details and source location</summary><p>{{preview.original_uri || (preview.tool_call_id?'Saved collector evidence':'Local upload')}}</p><p>Source ID: <code>{{preview.id}}</code> <button @click="copy(preview.id)">Copy ID</button></p><p>SHA-256: <code>{{preview.sha256||'Not applicable'}}</code></p><p v-if="preview.tool_call_id">Tool call: <code>{{preview.tool_call_id}}</code></p></details>
-        <div v-if="preview.status==='FAILED'" class="alert failure"><h4>Import failed</h4><p>{{preview.error||'The source could not be parsed.'}}</p><fieldset v-if="canEditPreview" :disabled="busy"><label>Parse format<select v-model="parseFormat"><option v-for="format in ['csv','parquet','json','jsonl','log','txt']" :key="format">{{format}}</option></select></label><label>Nested JSON path (optional)<input v-model="recordPath" placeholder="/incidents" /></label><button @click="reparse">Retry Parsing Preserved Source</button></fieldset></div>
+        <div v-if="preview.status==='FAILED'" class="alert failure"><h4>Import failed</h4><p>{{preview.error||'The source could not be parsed.'}}</p><fieldset v-if="canEditPreview" :disabled="busy"><label v-if="Object.hasOwn(evidenceLabels,preview.evidence_type)">Parse format<select v-model="parseFormat"><option v-for="format in defaultEvidenceExtensions" :key="format">{{format}}</option></select></label><p v-else>Saved format · {{preview.format}}</p><label v-if="parseFormat==='json' && preview.evidence_type!=='config-json'">Nested JSON path (optional)<input v-model="retryPath" placeholder="/incidents" /></label><button @click="reparse">Retry Parsing Preserved Source</button></fieldset></div>
         <details v-if="preview.status==='READY' && canEditPreview"><summary>Advanced: column mapping</summary><fieldset :disabled="busy"><p>Map standard incident fields to source columns, for example {"incident_id":"case_id"}. Mapping becomes fixed after incident evidence is linked.</p><label>Mapping JSON<textarea v-model="mapping" rows="4" /></label><button @click="saveMapping">Save Column Mapping</button></fieldset></details>
         <fieldset v-if="canEditPreview && preview.status==='READY'" :disabled="busy" class="selection-controls">
           <label class="check"><input v-model="allRecords" type="checkbox" @change="selectionDirty=true" />All records in this source</label>
@@ -461,7 +470,7 @@ function findingEvidence(value:unknown){const ref=asObject(value);return `${sour
         </fieldset>
         <p v-if="!preview.records.length" class="muted">No parsed records to display.</p>
         <div v-else class="table-wrap record-table"><table><caption class="sr-only">Source records, showing up to six columns; expand JSON for all fields</caption><thead><tr><th v-if="canEditPreview">Select</th><th>Record</th><th v-for="column in previewColumns" :key="column">{{column}}</th><th>All fields</th></tr></thead><tbody>
-          <tr v-for="row in preview.records" :key="row.id"><td v-if="canEditPreview"><input v-model="selected" type="checkbox" :value="row.record_number" :disabled="busy||allRecords||preview.status!=='READY'" :aria-label="'Select record '+row.record_number" @change="selectionDirty=true" /></td><td>{{row.record_number}}<small v-if="row.source_line_number">Line {{row.source_line_number}}</small></td><td v-for="column in previewColumns" :key="column"><span class="cell-value" :title="display(row.original_record[column])">{{display(row.original_record[column])}}</span></td><td><details><summary>JSON</summary><pre>{{pretty(row.original_record)}}</pre></details></td></tr>
+          <tr v-for="row in preview.records" :key="row.id"><td v-if="canEditPreview"><input v-model="selected" type="checkbox" :value="row.record_number" :disabled="busy||allRecords||row.record_kind==='extraction_warning'||preview.status!=='READY'" :aria-label="'Select record '+row.record_number" @change="selectionDirty=true" /></td><td>{{row.record_number}}<small>{{recordLocation(row)}}</small></td><td v-for="column in previewColumns" :key="column"><span class="cell-value" :title="display(row.original_record[column])">{{display(row.original_record[column])}}</span></td><td><details><summary>JSON</summary><pre>{{pretty(row.original_record)}}</pre></details></td></tr>
         </tbody></table></div>
         <div class="actions pagination"><button :disabled="busy||!pageStarts.length" @click="previousPreview">Previous</button><span>{{preview.records.length?previewOffset+1:0}}–{{previewOffset+preview.records.length}} of {{preview.record_count}} records</span><button :disabled="busy||preview.next_offset===null" @click="nextPreview">Next</button></div>
         <div v-if="canEditPreview && preview.status==='READY'" class="attach-bar"><p>{{allRecords?'All '+preview.record_count+' records':selected.length+' record(s) selected across pages'}} <strong v-if="selectionDirty">· Unsaved selection</strong></p><button class="primary" :disabled="busy||(!allRecords&&!selected.length)" @click="attach">Save Evidence Selection</button><p class="muted">Save the selected records for the target chosen above. The investigation and each linked incident keep separate selections for this file. Changes apply to future RCA chats; earlier requests keep the evidence they already used.</p></div>

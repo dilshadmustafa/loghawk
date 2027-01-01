@@ -44,6 +44,7 @@ def _task_tables(metadata: MetaData) -> dict[str, Table]:
         Column("role", String, nullable=False),
         Column("content", Text, nullable=False),
         Column("created_at", String, nullable=False),
+        CheckConstraint("role IN ('user', 'assistant')", name="ck_task_messages_role"),
     )
     Index("task_messages_task_created", messages.c.task_id, messages.c.created_at, messages.c.id)
     artifacts = Table(
@@ -335,6 +336,7 @@ pipelines = Table(
     Column("run_mode", String, nullable=False),
     Column("created_at", String, nullable=False),
     Column("updated_at", String, nullable=False),
+    CheckConstraint("run_mode IN ('train', 'detect', 'train-detect')", name="ck_pipelines_run_mode"),
 )
 runs = Table(
     "pipeline_runs", SERVER_METADATA,
@@ -552,6 +554,7 @@ rca_evidence_sources = Table(
     Column("mapping_json", Text, nullable=False), Column("record_path", String),
     Column("record_count", Integer, nullable=False), Column("tool_call_id", String),
     Column("created_at", String, nullable=False), Column("updated_at", String, nullable=False),
+    Column("evidence_type_revision_id", String), Column("evidence_type_name", String),
 )
 rca_evidence_records = Table(
     "rca_evidence_records", SERVER_METADATA,
@@ -560,6 +563,8 @@ rca_evidence_records = Table(
     Column("record_number", Integer, nullable=False), Column("source_line_number", Integer),
     Column("original_record_json", Text, nullable=False),
     Column("created_at", String, nullable=False),
+    Column("record_kind", String),
+    Column("location_json", Text, nullable=False, server_default="{}"),
     UniqueConstraint("source_id", "record_number", name="uq_rca_source_record"),
 )
 rca_investigation_incidents = Table(

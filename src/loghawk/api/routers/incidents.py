@@ -31,7 +31,8 @@ class EvidenceSelection(BaseModel):
 
 
 class SourceType(BaseModel):
-    evidence_type: Literal["stage-a", "stage-b", "stage-c", "raw-logs", "other"]
+    evidence_type: str = Field(min_length=1, max_length=64)
+    evidence_type_revision_id: str | None = Field(default=None, max_length=80)
 
 
 class S3Object(BaseModel):
@@ -40,12 +41,15 @@ class S3Object(BaseModel):
 
 
 class S3Selection(BaseModel):
+    evidence_type: str = Field(default="other", min_length=1, max_length=64)
+    evidence_type_revision_id: str | None = Field(default=None, max_length=80)
     uris: list[str] = Field(min_length=1, max_length=100)
 
 
 class S3Import(BaseModel):
     objects: list[S3Object] = Field(min_length=1, max_length=100)
-    evidence_type: Literal["stage-a", "stage-b", "stage-c", "raw-logs", "other"] = "other"
+    evidence_type: str = Field(default="other", min_length=1, max_length=64)
+    evidence_type_revision_id: str | None = Field(default=None, max_length=80)
     record_path: str | None = None
 
 
@@ -181,7 +185,7 @@ def restore_source(incident_id: str, source_id: str, user=Depends(require_authen
 @router.put("/{incident_id}/sources/{source_id}/type")
 def source_type(incident_id: str, source_id: str, body: SourceType,
                 user=Depends(require_authenticated_user)):
-    return call(store.set_source_type, incident_id, user, source_id, body.evidence_type)
+    return call(store.set_source_type, incident_id, user, source_id, body.evidence_type, body.evidence_type_revision_id)
 
 
 @router.get("/{incident_id}/sources/{source_id}")
@@ -193,12 +197,14 @@ def preview(incident_id: str, source_id: str, offset: int = Query(0, ge=0),
 @router.post("/{incident_id}/sources/upload")
 def upload(incident_id: str, files: list[UploadFile] = File(...),
            evidence_type: str = Form("other"), record_path: str = Form(""),
+           evidence_type_revision_id: str | None = Form(None),
            user=Depends(require_authenticated_user)):
     call(store.authorize, incident_id, user, write=True)
     if not 1 <= len(files) <= config.LH_INVESTIGATION_MAX_IMPORT_FILES:
         raise HTTPException(422, "Too many files in this import.")
+    choice = call(imports.choose, user, evidence_type, evidence_type_revision_id)
     for file in files:
-        call(imports.validate_source, file.filename or "unknown", evidence_type)
+        call(imports.validate_source, file.filename or "unknown", choice, record_path)
     staged, remaining = [], imports.max_bytes()
     try:
         for file in files:
@@ -206,7 +212,7 @@ def upload(incident_id: str, files: list[UploadFile] = File(...),
             remaining -= size
             staged.append((file.filename or "unknown", temp, size, digest))
         return {"sources": [call(imports.import_staged, None, user, name, temp, size, digest,
-                                  evidence_type, record_path or None, None, incident_id)
+                                  choice, record_path or None, None, incident_id)
                            for name, temp, size, digest in staged]}
     finally:
         for _, temp, _, _ in staged:
@@ -214,22 +220,26 @@ def upload(incident_id: str, files: list[UploadFile] = File(...),
 
 
 @router.get("/{incident_id}/s3")
-def list_s3(incident_id: str, uri: str = Query(...), user=Depends(require_authenticated_user)):
+def list_s3(incident_id: str, uri: str = Query(...), user=Depends(require_authenticated_user),
+            token: str | None = None, evidence_type: str = "other", evidence_type_revision_id: str | None = None):
     call(store.authorize, incident_id, user)
-    return call(imports.list_s3, uri, browse=True)
+    choice = call(imports.choose, user, evidence_type, evidence_type_revision_id)
+    return call(imports.list_s3, uri, token, True, choice.extensions)
 
 
 @router.post("/{incident_id}/s3/resolve")
 def resolve_s3(incident_id: str, body: S3Selection, user=Depends(require_authenticated_user)):
     call(store.authorize, incident_id, user)
-    return call(imports.resolve_s3_selection, body.uris)
+    choice = call(imports.choose, user, body.evidence_type, body.evidence_type_revision_id)
+    return call(imports.resolve_s3_selection, body.uris, choice.extensions)
 
 
 @router.post("/{incident_id}/sources/s3")
 def import_s3(incident_id: str, body: S3Import, user=Depends(require_authenticated_user)):
     call(store.authorize, incident_id, user, write=True)
+    choice = call(imports.choose, user, body.evidence_type, body.evidence_type_revision_id)
     return {"sources": call(imports.import_s3, None, user, [item.model_dump() for item in body.objects],
-                              body.evidence_type, body.record_path, incident_id)}
+                              choice, body.record_path, incident_id)}
 
 
 @router.post("/{incident_id}/sources/collector")

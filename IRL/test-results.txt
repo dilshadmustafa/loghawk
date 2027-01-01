@@ -1,0 +1,25 @@
+test_ai_assisted_host_approval (test_irl.Tests.test_ai_assisted_host_approval) ... ok
+test_all_examples (test_irl.Tests.test_all_examples) ... ok
+test_collection_budget (test_irl.Tests.test_collection_budget) ... ok
+test_collector_dedup (test_irl.Tests.test_collector_dedup) ... ok
+test_composite_correlation_no_false_join (test_irl.Tests.test_composite_correlation_no_false_join) ... ok
+test_correlation_and_provenance (test_irl.Tests.test_correlation_and_provenance) ... ok
+test_declared_contradiction (test_irl.Tests.test_declared_contradiction) ... ok
+test_denied_by_default (test_irl.Tests.test_denied_by_default) ... ok
+test_filter (test_irl.Tests.test_filter) ... ok
+test_forged_citation_rejected (test_irl.Tests.test_forged_citation_rejected) ... ok
+test_hash (test_irl.Tests.test_hash) ... ok
+test_invalid_loop_limit (test_irl.Tests.test_invalid_loop_limit) ... ok
+test_k8s_conclusion (test_irl.Tests.test_k8s_conclusion) ... ok
+test_loop_limit (test_irl.Tests.test_loop_limit) ... ok
+test_no_progress (test_irl.Tests.test_no_progress) ... ok
+test_ollama_mock (test_irl.Tests.test_ollama_mock) ... ok
+test_ollama_prohibits_tool_calls (test_irl.Tests.test_ollama_prohibits_tool_calls) ... ok
+test_out_of_scope_citation_rejected (test_irl.Tests.test_out_of_scope_citation_rejected) ... ok
+test_source_validation_before_execution (test_irl.Tests.test_source_validation_before_execution) ... ok
+test_supported_without_evidence_downgraded (test_irl.Tests.test_supported_without_evidence_downgraded) ... ok
+
+----------------------------------------------------------------------
+Ran 20 tests in 0.203s
+
+OK

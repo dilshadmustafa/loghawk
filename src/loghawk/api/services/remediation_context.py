@@ -166,7 +166,7 @@ def capture(investigation_id, request_id, attempt_id, user, redact_evidence=True
         for record in source.get("records", []):
             number = record["record_number"]
             add(f"source:{source['source_id']}:record:{number}",
-                f"{source.get('evidence_type', 'Evidence')} · {source.get('name', 'Imported evidence')} · record {number}",
+                collector_tool_store.imported_record_citation(source, record),
                 source.get("evidence_type") or "imported_record", record,
                 {"source_id": source["source_id"], "name": source.get("name"),
                  "record_number": number, "request_id": request_id})

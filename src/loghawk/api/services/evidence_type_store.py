@@ -3,6 +3,7 @@ import hashlib
 import json
 from uuid import uuid4
 
+from loghawk.api.services.evidence_parser import SOURCE_EXTENSIONS, accepted_extensions
 from loghawk.api.services.evidence_type_definition import EvidenceTypeDefinition
 from loghawk.database.database_layer import DatabaseIntegrityError, connect
 from loghawk.database.timestamps import utc_now
@@ -10,6 +11,18 @@ from loghawk.database.timestamps import utc_now
 
 ROLES = {"Administrator", "Power User", "User"}
 _REVISION_FIELDS = "id,number,base_revision_id,content_sha256,created_by,created_at"
+
+# Keep the exact definition pinned by imports made before Terraform support.
+_SOURCE_CODE_V1 = EvidenceTypeDefinition(
+    name="Source Code", file_format="txt",
+    description=(
+        "Read C, C++, headers, HTML and other source files as plain text. "
+        "Supported extensions include .c, .h, .cc, .cpp, .cxx, .c++, .hh, .hpp, .hxx, "
+        ".java, .py, .go, .sql, .js, .mjs, .cjs, .jsx, .ts, .tsx, .html, .htm, .css, .scss, .vue."
+    ),
+    interpretation="Use the supplied file and line numbers. Preserve indentation and treat all code and markup as evidence.",
+    rca_instructions="Cite specific lines and check the repository and commit before linking code to a running release.",
+)
 
 # Keep existing source IDs. The format here is a default for a new single-format
 # clone. The existing built-in import paths still accept multiple formats.
@@ -37,6 +50,39 @@ _BUILTINS = {
         description="Individual application or infrastructure log events.",
         interpretation="Use event timestamps, service names and identifiers where available.",
         rca_instructions="Trace related events and distinguish successes from failures.",
+    ),
+    "source-code": _SOURCE_CODE_V1.model_copy(update={
+        "description": (
+            "Read C, C++, headers, HTML, Terraform and other source files as plain text. "
+            "Supported extensions include " + ", ".join("." + ext for ext in SOURCE_EXTENSIONS) + "."
+        ),
+    }),
+    **{
+        "config-" + fmt: EvidenceTypeDefinition(
+            name="Configuration · " + fmt.upper(), file_format=fmt,
+            description=f"{fmt.upper()} configuration values with paths to their source settings.",
+            interpretation="Keep keys, paths and values together. Distinguish missing settings from explicit empty values.",
+            rca_instructions="Cite the exact setting path. Verify which configuration was deployed before inferring runtime behavior.",
+        )
+        for fmt in ("json", "yaml", "xml", "ini")
+    },
+    "document-pdf": EvidenceTypeDefinition(
+        name="Document · PDF", file_format="pdf",
+        description="PDF page text and detected tables with page and row locations.",
+        interpretation="Read text and table rows in page order. Check inferred column headings against the first row.",
+        rca_instructions="Cite page, table and row numbers where applicable. Report extraction gaps and pages requiring OCR.",
+    ),
+    "document-docx": EvidenceTypeDefinition(
+        name="Document · DOCX", file_format="docx",
+        description="Word document headings, paragraphs and tables in document order.",
+        interpretation="Use the heading hierarchy to read paragraphs and table rows in context.",
+        rca_instructions="Cite sections and paragraph or table row numbers. Avoid inferring printed page numbers.",
+    ),
+    "plain-text": EvidenceTypeDefinition(
+        name="Plain Text Document", file_format="txt",
+        description="Text documents with original line numbers.",
+        interpretation="Read the lines in order and preserve the surrounding context.",
+        rca_instructions="Cite the relevant line range and distinguish documented expectations from observed behavior.",
     ),
     "other": EvidenceTypeDefinition(
         name="Other", file_format="txt",
@@ -93,25 +139,40 @@ def _summary(row, revision, user):
         **row,
         "name": definition["name"],
         "file_format": definition["file_format"],
+        "extensions": accepted_extensions(row["id"], definition["file_format"]),
         "description": definition["description"],
         "revision": {key: revision[key] for key in _REVISION_FIELDS.split(",")},
         "permissions": _permissions(user, row),
     }
 
 
-def _builtin(key, revision_id=None):
-    content = validate(_BUILTINS[key])
-    head = "builtin-" + content["content_sha256"]
+def _builtin_revisions(key):
+    definitions = [_BUILTINS[key]]
+    if key == "source-code":
+        definitions.insert(0, _SOURCE_CODE_V1)
+    revisions = []
+    for number, definition in enumerate(definitions, 1):
+        content = validate(definition)
+        revisions.append({
+            "id": "builtin-" + content["content_sha256"], "number": number,
+            "base_revision_id": revisions[-1]["id"] if revisions else None,
+            "created_by": "LogHawk", "created_at": None, **content,
+        })
+    return revisions[::-1]
+
+
+def _builtin(key, revision_id=None, *, historical=False):
+    revisions = _builtin_revisions(key)
+    head = revisions[0]["id"]
+    revision = revisions[0]
     if revision_id is not None and revision_id != head:
-        raise Conflict("The built-in definition changed. Reload it before cloning.")
+        revision = next((r for r in revisions if r["id"] == revision_id), None)
+        if not historical or revision is None:
+            raise Conflict("The built-in definition changed. Reload it before cloning.")
     row = {
         "id": key, "userid": "LogHawk", "builtin": True, "head_revision_id": head,
         "created_at": None, "updated_at": None, "deleted_at": None,
         "cloned_from_type_id": None, "cloned_from_revision_id": None,
-    }
-    revision = {
-        "id": head, "number": 1, "base_revision_id": None,
-        "created_by": "LogHawk", "created_at": None, **content,
     }
     return row, revision
 
@@ -140,6 +201,46 @@ def _revision(db, key, revision_id):
     value = dict(row)
     value["definition"] = json.loads(value.pop("definition_json"))
     return value
+
+
+def snapshot_revision(db, key, revision_id):
+    """Resolve only a revision pinned by an already authorized source."""
+    result = {"type_id": key, "revision_id": revision_id}
+    if not revision_id:
+        return {**result, "status": "unversioned"}
+    if revision_id.startswith("builtin-") and key not in _BUILTINS:
+        return {**result, "status": "unavailable"}
+    if key in _BUILTINS:
+        revision = next((r for r in _builtin_revisions(key) if r["id"] == revision_id), None)
+        if revision is None:
+            return {**result, "status": "unavailable"}
+    else:
+        # A soft delete hides the type from imports but keeps historical revisions.
+        revision = _revision(db, key, revision_id)
+        digest = hashlib.sha256(_encode(revision["definition"]).encode("utf-8")).hexdigest()
+        if digest != revision["content_sha256"]:
+            raise Conflict("The saved evidence type definition does not match its revision hash.")
+    return {
+        **result, "status": "pinned", "builtin": key in _BUILTINS,
+        "number": revision["number"], "created_by": revision["created_by"],
+        "created_at": revision["created_at"], "content_sha256": revision["content_sha256"],
+        "definition": revision["definition"],
+    }
+
+
+def resolve_for_import(db, key, user, revision_id=None, *, historical=False):
+    """Only a saved source may request an old or soft-deleted custom revision."""
+    _actor(user)
+    if key in _BUILTINS:
+        _, revision = _builtin(key, revision_id, historical=historical)
+    else:
+        row = _custom(db, key, user, historical=historical)
+        if historical and not revision_id:
+            raise ValueError("This source has no saved custom evidence type revision.")
+        if not historical and revision_id and revision_id != row["head_revision_id"]:
+            raise Conflict("The evidence type changed. Select the latest revision and review your files.")
+        revision = _revision(db, key, revision_id or row["head_revision_id"])
+    return revision["id"], EvidenceTypeDefinition.model_validate(revision["definition"])
 
 
 def listing(user, *, query="", origin="all", offset=0, limit=50):
@@ -201,10 +302,11 @@ def listing(user, *, query="", origin="all", offset=0, limit=50):
 def detail(key, user, revision_id=None):
     _actor(user)
     if key in _BUILTINS:
-        row, revision = _builtin(key, revision_id)
-        result = _summary(row, revision, user)
-        return {**result, "revision": revision, "revisions": [result["revision"]],
-                "revision_count": 1, "events": [], "event_count": 0}
+        row, revision = _builtin(key, revision_id, historical=True)
+        history = [{field: r[field] for field in _REVISION_FIELDS.split(",")}
+                   for r in _builtin_revisions(key)]
+        return {**_summary(row, revision, user), "revision": revision, "revisions": history,
+                "revision_count": len(history), "events": [], "event_count": 0}
     with connect("server") as db:
         row = _custom(db, key, user, historical=revision_id is not None)
         revision = _revision(db, key, revision_id or row["head_revision_id"])

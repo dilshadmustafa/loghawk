@@ -1,6 +1,8 @@
 import { createRouter, createWebHistory } from "vue-router";
 import BuiltinTasksView from "../views/BuiltinTasksView.vue";
 import RcaChatView from "../views/RcaChatView.vue";
+import EvidenceTypesView from "../views/EvidenceTypesView.vue";
+import EvidenceTypeWorkspaceView from "../views/EvidenceTypeWorkspaceView.vue";
 import InvestigationsView from "../views/InvestigationsView.vue";
 import InvestigationCreateView from "../views/InvestigationCreateView.vue";
 import InvestigationDetailView from "../views/InvestigationDetailView.vue";
@@ -63,6 +65,9 @@ const router = createRouter({
     { path: "/rca/incidents/new", name: "incident-create", component: IncidentCreateView, meta: { requiresAuth: true } },
     { path: "/rca/incidents", name: "incidents", component: IncidentsView, meta: { requiresAuth: true } },
     { path: "/rca/incidents/:id", name: "incident-detail", component: IncidentDetailView, meta: { requiresAuth: true } },
+    { path: "/rca/evidence-types", name: "evidence-types", component: EvidenceTypesView, meta: { requiresAuth: true } },
+    { path: "/rca/evidence-types/new", name: "evidence-type-create", component: EvidenceTypeWorkspaceView, meta: { requiresAuth: true } },
+    { path: "/rca/evidence-types/:id", name: "evidence-type-detail", component: EvidenceTypeWorkspaceView, meta: { requiresAuth: true } },
     { path: "/rca/chat", name: "rca-chat", component: RcaChatView, meta: { requiresAuth: true } },
     { path: "/remediations/new", name: "remediation-create", component: RemediationWorkspaceView, meta: { requiresAuth: true } },
     { path: "/remediations", name: "remediations", component: RemediationsView, meta: { requiresAuth: true } },

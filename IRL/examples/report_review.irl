@@ -1,0 +1,17 @@
+# Fictional structured fixture only. No clinical diagnosis or actual PDF extraction.
+investigation MedicalReportReview {
+    evidence documents type PDF
+    evidence patient_metadata type JSON
+    extract laboratory_results
+    compare results with reference_ranges
+    correlate historical_reports
+    identify abnormalities
+    identify missing_information
+    conclude {
+        observations
+        supporting_evidence
+        uncertainties
+        questions_for_physician
+    }
+    require human_review
+}

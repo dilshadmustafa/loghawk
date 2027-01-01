@@ -3,6 +3,14 @@ import type {
   ConfigSet,
   ConfigSetDefaults,
   ConfigSetInput,
+  EvidenceParsingResult,
+  EvidencePreviewOptions,
+  EvidenceTypeDefinition,
+  EvidenceTypeDetail,
+  EvidenceTypeListing,
+  EvidenceTypeOrigin,
+  EvidenceTypeSummary,
+  InvestigationRecord,
   ExternalS3Source,
   Pipeline,
   PipelineInput,
@@ -44,8 +52,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
+    let detail = body.detail;
+    if (response.status === 422 && path.startsWith(evidenceTypesPath) && Array.isArray(detail)) {
+      // FastAPI includes the submitted input in each error. Show only field paths and messages.
+      detail = detail.map(issue => {
+        const field = issue.loc?.slice(1).join(".");
+        return [field, issue.msg].filter(Boolean).join(" — ");
+      }).join("\n");
+    }
     throw new ApiError(
-      typeof body.detail === "string" ? body.detail : `Request failed (${response.status})`,
+      typeof detail === "string" ? detail : `Request failed (${response.status})`,
       response.status, response.headers.get("X-LogHawk-Execution") === "not-started",
     );
   }
@@ -53,11 +69,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-async function requestMultipart<T>(path: string, body: FormData): Promise<T> {
+async function requestMultipart<T>(path: string, body: FormData, signal?: AbortSignal): Promise<T> {
   const headers = new Headers();
   const token = getAuthToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  const response = await fetch(`${API_ROOT}${path}`, { method: "POST", body, headers });
+  const response = await fetch(`${API_ROOT}${path}`, { method: "POST", body, headers, signal });
   if (!response.ok) {
     const result = await response.json().catch(() => ({}));
     throw new Error(result.detail ?? `Request failed (${response.status})`);
@@ -367,19 +383,53 @@ export const investigationAction = <T = import("../types/api").Investigation>(id
   request<T>(`/investigations/${encodeURIComponent(id)}/${action}`, {method, body: JSON.stringify(body)});
 export const previewInvestigationSource = (id: string, source: string, offset = 0) =>
   request<import("../types/api").InvestigationPreview>(`/investigations/${encodeURIComponent(id)}/sources/${encodeURIComponent(source)}?offset=${offset}`);
-export const uploadInvestigationFiles = (id: string, files: File[], evidenceType: string, recordPath: string) => {
+export const defaultEvidenceExtensions = ["csv", "parquet", "json", "jsonl", "log", "txt"];
+export const evidenceLabels: Record<string, string> = {
+  "stage-a": "Stage A · Features", "stage-b": "Stage B · Anomalies",
+  "stage-c": "Stage C · Incidents", "raw-logs": "Raw logs", other: "Other",
+};
+export function evidenceSelection(choice?: EvidenceTypeSummary) {
+  return { evidence_type: choice?.id ?? "other", evidence_type_revision_id: choice?.revision.id };
+}
+function selectionQuery(choice?: EvidenceTypeSummary) {
+  if (!choice) return "";
+  return "&" + new URLSearchParams({ evidence_type: choice.id, evidence_type_revision_id: choice.revision.id });
+}
+function evidenceFiles(files: File[], choice: EvidenceTypeSummary | undefined, recordPath: string) {
   const body = new FormData();
   files.forEach(file => body.append("files", file, file.name));
-  body.append("evidence_type", evidenceType); body.append("record_path", recordPath);
+  body.append("evidence_type", choice?.id ?? "other");
+  if (choice) body.append("evidence_type_revision_id", choice.revision.id);
+  body.append("record_path", recordPath);
+  return body;
+}
+
+export function recordLocation(row: InvestigationRecord) {
+  const loc = row.location ?? {};
+  const line = loc.line_number ?? row.source_line_number;
+  return [
+    row.record_kind === "extraction_warning" && "Extraction warning",
+    Array.isArray(loc.section) && loc.section.join(" / "),
+    loc.page_number && "Page " + loc.page_number,
+    loc.table_number && "Table " + loc.table_number,
+    loc.row_number && "Row " + loc.row_number,
+    loc.paragraph_number && "Paragraph " + loc.paragraph_number,
+    loc.document_number && "Document " + loc.document_number,
+    line && "Line " + line, loc.path,
+  ].filter(Boolean).join(" · ");
+}
+
+export const uploadInvestigationFiles = (id: string, files: File[], choice: EvidenceTypeSummary | undefined, recordPath: string) => {
+  const body = evidenceFiles(files, choice, recordPath);
   return requestMultipart<{sources: {id: string; status: string; name: string; error?: string}[]}>(`/investigations/${encodeURIComponent(id)}/sources/upload`, body);
 };
 export type InvestigationS3File = {uri: string; size: number; etag?: string};
-export const resolveInvestigationS3 = (id: string, uris: string[]) =>
+export const resolveInvestigationS3 = (id: string, uris: string[], choice?: EvidenceTypeSummary) =>
   request<{files: InvestigationS3File[]; total_bytes: number}>(
-    `/investigations/${encodeURIComponent(id)}/s3/resolve`, {method: "POST", body: JSON.stringify({uris})});
-export const listInvestigationS3 = (id: string, uri: string, token = "", browse = false) =>
+    `/investigations/${encodeURIComponent(id)}/s3/resolve`, {method: "POST", body: JSON.stringify({uris, ...evidenceSelection(choice)})});
+export const listInvestigationS3 = (id: string, uri: string, token = "", browse = false, choice?: EvidenceTypeSummary) =>
   request<{files: InvestigationS3File[]; folders?: {uri: string}[]; next_token: string | null}>(
-    `/investigations/${encodeURIComponent(id)}/s3?uri=${encodeURIComponent(uri)}&browse=${browse}${token ? `&token=${encodeURIComponent(token)}` : ""}`);
+    `/investigations/${encodeURIComponent(id)}/s3?uri=${encodeURIComponent(uri)}&browse=${browse}${selectionQuery(choice)}${token ? `&token=${encodeURIComponent(token)}` : ""}`);
 
 
 export type IncidentS3File = {uri: string; size: number; etag?: string};
@@ -436,21 +486,20 @@ export const addIncidentCollectorEvidence = (id: string, tool_call_id: string) =
   });
 export const previewIncidentSource = (id: string, source: string, offset = 0) =>
   request<import("../types/api").InvestigationPreview>("/incidents/" + encodeURIComponent(id) + "/sources/" + encodeURIComponent(source) + "?offset=" + offset);
-export const uploadIncidentFiles = (id: string, files: File[], evidenceType: string, recordPath = "") => {
-  const body = new FormData();
-  files.forEach(file => body.append("files", file, file.name));
-  body.append("evidence_type", evidenceType); body.append("record_path", recordPath);
+export const uploadIncidentFiles = (id: string, files: File[], choice: EvidenceTypeSummary | undefined, recordPath = "") => {
+  const body = evidenceFiles(files, choice, recordPath);
   return requestMultipart<{sources: {id: string; status: string; name: string; error?: string}[]}>( "/incidents/" + encodeURIComponent(id) + "/sources/upload", body);
 };
-export const listIncidentS3 = (id: string, uri: string) =>
-  request<IncidentS3Listing>("/incidents/" + encodeURIComponent(id) + "/s3?uri=" + encodeURIComponent(uri));
-export const resolveIncidentS3 = (id: string, uris: string[]) =>
+export const listIncidentS3 = (id: string, uri: string, choice?: EvidenceTypeSummary, token = "") =>
+  request<IncidentS3Listing>("/incidents/" + encodeURIComponent(id) + "/s3?uri=" + encodeURIComponent(uri)
+    + selectionQuery(choice) + (token ? "&token=" + encodeURIComponent(token) : ""));
+export const resolveIncidentS3 = (id: string, uris: string[], choice?: EvidenceTypeSummary) =>
   request<{files: IncidentS3File[]; total_bytes: number}>("/incidents/" + encodeURIComponent(id) + "/s3/resolve", {
-    method: "POST", body: JSON.stringify({uris}),
+    method: "POST", body: JSON.stringify({uris, ...evidenceSelection(choice)}),
   });
-export const importIncidentS3 = (id: string, objects: IncidentS3File[], evidenceType: string, recordPath = "") =>
+export const importIncidentS3 = (id: string, objects: IncidentS3File[], choice: EvidenceTypeSummary | undefined, recordPath = "") =>
   request<{sources: {id: string; status: string; name: string; error?: string}[]}>( "/incidents/" + encodeURIComponent(id) + "/sources/s3", {
-    method: "POST", body: JSON.stringify({objects, evidence_type: evidenceType, record_path: recordPath || null}),
+    method: "POST", body: JSON.stringify({objects, ...evidenceSelection(choice), record_path: recordPath || null}),
   });
 
 export const getPromptSetCatalog = (signal?: AbortSignal) =>
@@ -501,3 +550,44 @@ export const getRemediationInputCollection = (id: string, revision: string, coll
   request<import("../types/api").RemediationInputCollection>(
     "/remediations/" + encodeURIComponent(id) + "/revisions/" + encodeURIComponent(revision) +
     "/preparation/collections/" + encodeURIComponent(collection), { signal });
+
+const evidenceTypesPath = "/evidence-types";
+const evidenceTypePath = (id: string) => evidenceTypesPath + "/" + encodeURIComponent(id);
+
+export function listEvidenceTypes(query: string, origin: EvidenceTypeOrigin, offset: number, signal?: AbortSignal) {
+  const filters = new URLSearchParams({ query, origin, offset: String(offset), limit: "24" });
+  return request<EvidenceTypeListing>(evidenceTypesPath + "?" + filters, { signal });
+}
+
+export function getEvidenceType(id: string, revisionId?: string, signal?: AbortSignal) {
+  const revision = revisionId ? "?revision_id=" + encodeURIComponent(revisionId) : "";
+  return request<EvidenceTypeDetail>(evidenceTypePath(id) + revision, { signal });
+}
+
+export function previewEvidenceType(file: File, options: EvidencePreviewOptions, signal: AbortSignal) {
+  const body = new FormData();
+  body.append("file", file);
+  body.append("options", JSON.stringify(options));
+  return requestMultipart<EvidenceParsingResult>(evidenceTypesPath + "/preview", body, signal);
+}
+
+export const validateEvidenceType = (definition: EvidenceTypeDefinition) =>
+  request<{ valid: true; definition: EvidenceTypeDefinition; content_sha256: string }>(
+    evidenceTypesPath + "/validate", { method: "POST", body: JSON.stringify(definition) });
+
+export const createEvidenceType = (definition: EvidenceTypeDefinition) =>
+  request<EvidenceTypeDetail>(evidenceTypesPath, { method: "POST", body: JSON.stringify(definition) });
+
+export const saveEvidenceTypeRevision = (id: string, baseRevisionId: string, definition: EvidenceTypeDefinition) =>
+  request<EvidenceTypeDetail>(evidenceTypePath(id) + "/revisions", {
+    method: "POST", body: JSON.stringify({ base_revision_id: baseRevisionId, definition }),
+  });
+
+export const cloneEvidenceType = (id: string, name: string, sourceRevisionId: string) =>
+  request<EvidenceTypeDetail>(evidenceTypePath(id) + "/clone", {
+    method: "POST", body: JSON.stringify({ name, source_revision_id: sourceRevisionId }),
+  });
+
+export const deleteEvidenceType = (id: string, baseRevisionId: string) =>
+  request<{ id: string; deleted_at: string; retained_revisions: boolean }>(
+    evidenceTypePath(id) + "?base_revision_id=" + encodeURIComponent(baseRevisionId), { method: "DELETE" });

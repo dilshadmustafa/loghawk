@@ -42,7 +42,8 @@ def response_schema(status_version=0):
     return schema
 
 
-def prepare_messages(prompt, draft, aliases, evidence_messages, *, status_version=0, observations=None):
+def prepare_messages(prompt, draft, aliases, evidence_messages, *, status_version=0, observations=None,
+                     schema=None):
     """Reuse the exact supplied evidence; never collect or silently drop records."""
     if not isinstance(prompt, dict) or not isinstance(prompt.get("text"), str) or not prompt["text"].strip():
         raise ValueError("This saved request has no conclusion-review prompt. Start a new RCA request to enable review.")
@@ -57,7 +58,7 @@ def prepare_messages(prompt, draft, aliases, evidence_messages, *, status_versio
     if status_version:
         data["current_status_observations"] = observations
     serialize = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    return [{"role": "system", "content": prompt["text"] + "\nOutput JSON schema:\n" + serialize(response_schema(status_version))},
+    return [{"role": "system", "content": prompt["text"] + "\nOutput JSON schema:\n" + serialize(schema or response_schema(status_version))},
             {"role": "user", "content": serialize(data)}]
 
 

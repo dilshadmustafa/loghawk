@@ -15,6 +15,7 @@ tqdm
 ollama
 litellm
 PyYAML>=6.0,<7
+defusedxml==0.7.1
 duckdb
 
 sqlite-vec
@@ -37,5 +38,5 @@ boto3
 scikit-learn
 pyod
 
-
-
+# Investigation and Reasoning Language (IRL)
+-e ./IRL

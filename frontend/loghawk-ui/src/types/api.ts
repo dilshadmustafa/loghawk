@@ -176,6 +176,7 @@ export interface RcaLimits {
   MAX_EXECUTION_REQUESTS: number;
   MAX_RAG_SEARCHES: number;
   MAX_RAW_CORRELATION_CALLS?: number;
+  MAX_EVIDENCE_READS?: number;
 }
 export interface RcaProfile {
   mode: RcaMode;
@@ -225,6 +226,7 @@ export interface RcaLoopProgress {
   discovery_calls: number;
   execution_requests: number;
   knowledge_searches: number;
+  evidence_reads?: number;
   raw_correlation_calls?: number;
   raw_correlation_remaining_seconds?: number;
   limits: Record<string, number>;
@@ -409,11 +411,13 @@ export interface RcaHistoryDetail {
 
 export interface InvestigationSource {
   id: string; userid?: string; name: string; status: string; evidence_type: string; format: string;
+  evidence_type_name?: string | null; evidence_type_revision_id?: string | null; record_path?: string | null;
   record_count: number; error?: string; sha256?: string; original_uri?: string;
   snapshot_uri?: string; mapping: Record<string, string>; tool_call_id?: string;
   is_directly_linked?: boolean | number;
 }
 export interface InvestigationRecord {
+  record_kind?: string | null; location?: Record<string, unknown>;
   id: string; record_number: number; source_line_number?: number | null; original_record: Record<string, unknown>;
 }
 export interface Investigation {
@@ -757,4 +761,79 @@ export interface RemediationVerificationGuide {
   step_id: string; collector_ref: string; check_index: number; title: string; notice: string;
   defaults: RemediationLabVerificationCriteria;
   predicate: { all: RemediationVerificationPredicate[] }; contract: Record<string, unknown>;
+}
+
+export type EvidenceTypeOrigin = "all" | "mine" | "builtin";
+export type EvidenceFormat = "pdf" | "json" | "jsonl" | "csv" | "txt" | "log" | "pos" | "docx" | "parquet" | "yaml" | "xml" | "ini";
+export interface EvidencePosition { name: string; start: number; end: number }
+export interface EvidenceTypeDefinition {
+  name: string;
+  file_format: EvidenceFormat;
+  description: string;
+  interpretation: string;
+  rca_instructions: string;
+  positions: EvidencePosition[];
+}
+export interface EvidencePreviewOptions {
+  file_format: EvidenceFormat;
+  positions: EvidencePosition[];
+  builtin_id?: string;
+  record_path?: string;
+}
+export interface EvidencePreviewRecord {
+  record_number: number;
+  record_kind: string;
+  location: Record<string, unknown>;
+  fields: Record<string, unknown>;
+  excerpt?: string;
+}
+export interface EvidenceParsingResult {
+  total_records: number;
+  page_count: number;
+  table_count: number;
+  warning_count: number;
+  records: EvidencePreviewRecord[];
+  warnings: EvidencePreviewRecord[];
+  response_limited: boolean;
+}
+export interface EvidenceTypeRevision {
+  id: string;
+  number: number;
+  base_revision_id: string | null;
+  content_sha256: string;
+  created_by: string;
+  created_at: string | null;
+}
+export interface EvidenceTypeSummary {
+  extensions: string[];
+  id: string;
+  name: string;
+  userid: string;
+  builtin: boolean;
+  head_revision_id: string;
+  file_format: EvidenceFormat;
+  description: string;
+  created_at: string | null;
+  updated_at: string | null;
+  deleted_at: string | null;
+  cloned_from_type_id: string | null;
+  cloned_from_revision_id: string | null;
+  permissions: { can_edit: boolean; can_clone: boolean; can_delete: boolean };
+  revision: EvidenceTypeRevision;
+}
+export interface EvidenceTypeDetail extends EvidenceTypeSummary {
+  revision: EvidenceTypeRevision & { definition: EvidenceTypeDefinition };
+  revisions: EvidenceTypeRevision[];
+  revision_count: number;
+  events: {
+    id: string; revision_id: string; action: string; actor_userid: string;
+    created_at: string; details: Record<string, unknown>;
+  }[];
+  event_count: number;
+}
+export interface EvidenceTypeListing {
+  items: EvidenceTypeSummary[];
+  total: number;
+  offset: number;
+  limit: number;
 }

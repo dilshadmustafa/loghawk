@@ -1,0 +1,13 @@
+investigation HypothesisDeclaration {
+    evidence E1 = collect prometheus_metrics
+    evidence E2 = collect kubernetes_events
+    evidence E3 = collect application_logs
+    hypothesis H1 {
+        claim "Payment failure caused by inventory timeout"
+        support E1, E3
+        contradict E2
+        status INCONCLUSIVE
+    }
+    evaluate hypotheses
+    conclude with citations
+}

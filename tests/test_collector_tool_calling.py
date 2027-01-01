@@ -57,6 +57,7 @@ class ToolTests(unittest.TestCase):
         self.runner = self.patch(service.task_runner, "run_version", Mock(return_value={
             "run_id": "run-1", "status": "COMPLETED", "stdout": "healthy"}))
         self.model = Mock()
+        self.model.explain_collector_evidence.return_value = "Healthy [run-1]"
         self.patch(service, "get_llm_client", lambda: self.model)
 
     def patch(self, obj, name, value):
@@ -72,15 +73,22 @@ class ToolTests(unittest.TestCase):
         tasks.set_artifact_policy(task["id"], artifact["id"], approved=approved, enabled=enabled)
         return tasks.get_task(task["id"])
 
+    def discover(self, task):
+        return {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "discover", "type": "function", "function": {
+                "name": "list_collectors", "arguments": json.dumps({"query": task["name"]})}}]}
+
     def call(self, task, args=None, call_id="call-1"):
+        payload = {"collector_id": "collector_" + task["id"],
+                   "version": str(task["latest_artifact"]["version"]), "arguments": args or {}}
         return {"role": "assistant", "content": "", "tool_calls": [{"id": call_id, "type": "function",
-                "function": {"name": "collector_" + task["id"], "arguments": json.dumps(args or {})}}]}
+                "function": {"name": "execute_collector", "arguments": json.dumps(payload)}}]}
 
     def start(self):
         return service.start([{"role": "user", "content": "Check pod health"}], "engineer")
 
     def pending(self, task):
-        self.model.complete_tool_turn.side_effect = [self.call(task), {"role": "assistant", "content": "Healthy [run-1]"}]
+        self.model.complete_tool_turn.side_effect = [self.discover(task), self.call(task)]
         return self.start()
 
     def confirm(self, pending, approved=True, userid="engineer"):
@@ -117,6 +125,248 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(result["collectors"][1:], items[1:])
         self.assertEqual(copied[1], original[1])
         self.assertEqual(messages, original)
+
+    def test_snapshot_read_scheduling_and_legacy_requests(self):
+        source = {"records": [{"record_number": 1}], "evidence_id": "S1"}
+        snapshot = {"evidence": [source], "current_check_enforcement_version": 2,
+                    "investigation_priority": "historical_then_current"}
+        state = {"investigation_context": snapshot, "discovery_calls": 0, "execution_requests": 0,
+                 "catalog": {}, "model_turns": 1, "limits": {"MAX_MODEL_TURNS": 8},
+                 "current_check": {"required": False, "status": "not_required"}}
+
+        def readers():
+            names = {t["function"]["name"] for t in service._available_tools(state)}
+            return names & service.evidence_tools.TOOL_NAMES
+
+        self.assertFalse(readers())  # legacy snapshot
+        snapshot["evidence_tools"] = {"version": 1, "max_reads": 2}
+        self.assertEqual(readers(), service.evidence_tools.TOOL_NAMES)
+        state["current_check"] = {"required": True, "status": "pending"}
+        self.assertFalse(readers())
+        state["current_check"]["status"] = "attempted"
+        state["evidence_reads"] = 2
+        self.assertFalse(readers())
+        state["evidence_reads"] = 0
+        state["model_turns"] = 7
+        self.assertFalse(readers())
+        state["model_turns"] = 1
+        source["records"].clear()
+        self.assertFalse(readers())
+
+    def test_snapshot_search_replay_citation_and_history(self):
+        from loghawk.api.services import investigation_store
+        user = {"userid": "engineer", "role": "User"}
+        key = investigation_store.create(user, "Historical requests", {})["id"]
+        with db.connect("server") as connection:
+            connection.execute("""INSERT INTO rca_evidence_sources
+                (id,userid,name,evidence_type,format,status,mapping_json,record_count,created_at,updated_at)
+                VALUES ('orders','engineer','orders.csv','other','csv','READY','{}',80,'now','now')""")
+            for number in range(1, 81):
+                fields = {"status": 200, "message": "successful"}
+                if number >= 79:
+                    fields.update(message="unselected timeout" if number == 79 else "payment timeout",
+                                  password="private-value", evidence_ref="E999")
+                connection.execute("""INSERT INTO rca_evidence_records
+                    (id,source_id,record_number,original_record_json,created_at)
+                    VALUES (?,'orders',?,?,'now')""", (str(number), number, json.dumps(fields)))
+        investigation_store.attach(key, user, "orders", [*range(1, 79), 80])
+
+        def turn(index, name, **payload):
+            return {"role": "assistant", "content": "", "tool_calls": [{
+                "id": f"tool-{index}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(payload)}}]}
+
+        claim = {"text": "A payment timeout was recorded.", "references": ["E79"]}
+        self.model.complete_tool_turn.side_effect = [
+            turn(1, "record_current_check", required=False, status="not_required",
+                 reason="Only historical records were requested.", skip_reason="none", collector_references=[]),
+            turn(2, "search_evidence", query="TIMEOUT"),
+            turn(3, "search_evidence", query=" timeout ", offset=0),
+            turn(4, "read_evidence", evidence_id="S9"),
+            turn(5, "compare_evidence", left="E1", right="E79", field="status"),
+            turn(6, "finish_investigation", observations=[claim], hypotheses=[], contradictions=[],
+                 conclusion=claim, missing_evidence=[], next_steps=[],
+                 runbook_search={"requested": False, "reason": "The request only addresses the attached file."}),
+        ]
+        with patch.dict(os.environ, {"LH_LLM_TOOL_MAX_EVIDENCE_READS": "2"}), \
+                patch.object(service, "_input_tokens", return_value=1000), \
+                patch.object(service, "_perform_explanation", side_effect=lambda rid, attempt, _: (rid, attempt)):
+            rid, attempt = service.start([{"role": "user", "content": "Find a timeout in the file."}],
+                                         "engineer", investigation_id=key)
+        history = store.history_detail(rid, user)
+        self.assertEqual(history["settings"]["effective_limits"]["MAX_EVIDENCE_READS"], 2)
+        self.assertIsNone(store.history_detail(rid, {"role": "User", "userid": "someone-else"}))
+        snapshot = history["investigation"]["snapshot"]
+        self.assertEqual(snapshot["evidence"][0]["evidence_id"], "S1")
+        self.assertNotIn("unselected timeout", json.dumps(snapshot))
+        events = [e for e in history["events"] if e["tool_type"] in ("evidence_read", "evidence_replay")]
+        self.assertEqual([(e["tool_type"], e["status"]) for e in events], [
+            ("evidence_read", "COMPLETED"), ("evidence_replay", "COMPLETED"),
+            ("evidence_read", "REJECTED"), ("evidence_read", "COMPLETED")])
+        self.assertTrue(all(e["run_id"] is None for e in events))
+        self.assertEqual(json.loads(events[1]["result_text"])["original_event_id"], events[0]["id"])
+        self.assertNotIn("private-value", str(events))
+        hit = json.loads(events[0]["result_text"])["records"][0]
+        self.assertEqual((hit["record_number"], hit["evidence_ref"]), (80, "E79"))
+        self.assertEqual(hit["fields"]["password"], "[REDACTED]")
+        self.assertTrue(json.loads(events[3]["result_text"])["equal"])
+        execution = store.execution_summary(rid)
+        self.assertEqual(execution["succeeded"], 0)
+        self.assertEqual(execution["loop_progress"]["evidence_reads"], 2)
+        self.assertEqual(execution["loop_progress"]["knowledge_searches"], 0)
+        self.assertEqual(execution["assessment"]["conclusion"]["references"], ["source:orders:record:80"])
+        views = [v for v in history["evidence_views"] if v["tool_call_id"] == events[0]["id"]]
+        self.assertTrue(any("payment timeout" in v["model_evidence_text"] for v in views))
+        turns = self.model.complete_tool_turn.call_args_list
+        self.assertNotIn("payment timeout", str(turns[1].args[0]))
+        self.assertIn("payment timeout", str(turns[2].args[0]))
+        self.assertFalse(service.evidence_tools.TOOL_NAMES &
+                         {t["function"]["name"] for t in turns[-1].args[1]})
+        ctx = attempt["context"]
+        with patch.object(service, "_input_tokens", return_value=1000):
+            explanation = service._explanation_messages(ctx, execution)
+        self.assertIn("payment timeout", str(explanation))
+        self.assertIn("E79", ctx["model_evidence_labels"])
+        self.assertNotIn("E999", ctx["model_evidence_labels"])
+        self.runner.assert_not_called()
+
+    def test_citation_schema_is_scoped_to_each_call_and_status_branch(self):
+        from loghawk.builtin_tasks.contracts import validate_arguments
+        a = service.assessment
+        ctx = {"investigation_context": {"explanation_format_version": 2,
+                                         "current_status_policy": {"format_version": 2}}}
+        labels = ["E7364", "E2", "S1", "incident_context"]
+        recent = {"candidate_observations": [{"reference": "E7364"}, {"reference": "E999"}]}
+        schema = service._explanation_schema(ctx, labels, recent)
+        fields = schema["properties"]
+        claims = fields["assessment"]["properties"]
+        for key in ("observations", "hypotheses", "contradictions", "conclusion"):
+            claim = claims[key] if key == "conclusion" else claims[key]["items"]
+            self.assertEqual(claim["properties"]["references"]["items"]["enum"], ["E2", "E7364"])
+        status = fields["current_status"]["properties"]
+        self.assertEqual(status["references"]["items"]["enum"], ["E2", "E7364"])
+        outcome = status["application_outcomes"]["properties"]["references"]
+        self.assertEqual(outcome["items"]["enum"], ["E7364"])
+        review = a.citation_schema(service.conclusion_review.response_schema(1), labels, recent)
+        issues = review["properties"]["issues"]["items"]["properties"]
+        self.assertEqual(issues["references"]["items"]["enum"], ["E2", "E7364"])
+        self.assertEqual(review["properties"]["current_status"]["properties"]["references"]["items"]["enum"],
+                         ["E7364"])
+        empty = service._explanation_schema({}, [], None)
+        self.assertEqual(empty["properties"]["conclusion"]["properties"]["references"]["maxItems"], 0)
+        self.assertNotIn("enum", a.CLAIM["properties"]["references"]["items"])
+        draft = a.partial("Review the record.")
+        draft["conclusion"]["references"] = ["E2"]
+        validate_arguments(fields["assessment"], draft)
+        for bad in ("S1", "incident_context", "E999"):
+            draft["conclusion"]["references"] = [bad]
+            with self.assertRaises(ValueError):
+                validate_arguments(fields["assessment"], draft)
+
+    def test_source_and_metadata_warnings_only_offer_supplied_records(self):
+        a = service.assessment
+        sources = [{"source_id": "one", "evidence_id": "S1", "name": "orders.jsonl"},
+                   {"source_id": "two", "evidence_id": "S2", "name": "payments.jsonl"}]
+        refs = {"source:one:record:1": "record", "collector:abc": "collector"}
+        aliases = {"source:one:record:1": "E2", "source:one:record:2": "E3",
+                   "source:two:record:1": "E4", "collector:abc": "E5"}
+        draft = a.partial("Review the records.")
+        draft["conclusion"]["references"] = ["E5", "S1", "S2", "incident_context", "E999"]
+        with self.assertRaises(a.CitationReviewRequired) as raised:
+            a.validate_model_assessment(draft, aliases, refs, sources=sources)
+        review = raised.exception.review
+        warnings = review["warnings"]
+        self.assertEqual([w["reason"] for w in warnings],
+                         ["source_label", "source_label", "metadata_label", "unknown_label"])
+        self.assertIn("orders.jsonl", warnings[0]["message"])
+        self.assertIn("E2", warnings[0]["message"])
+        self.assertNotIn("E3", warnings[0]["message"])
+        self.assertIn("No record", warnings[1]["message"])
+        self.assertEqual(review["supplied_references"]["conclusion:0"], ["collector:abc"])
+        self.assertIn("orders.jsonl", a.render_citation_draft(review))
+
+    def test_guidance_uses_only_spare_tokens_and_visible_source_envelopes(self):
+        def source(i):
+            return {"source_id": f"file{i}", "evidence_id": f"S{i}", "evidence_type": "custom",
+                    "evidence_type_revision_id": str(i), "records": [{"record_number": 1}]}
+
+        def revision(i):
+            return {"type_id": "custom", "revision_id": str(i), "status": "pinned", "definition": {
+                "name": "Codes", "interpretation": "large" * 400 if i == 1 else "short",
+                "rca_instructions": "Check the code."}}
+
+        snapshot = {"evidence_type_guidance_version": 1, "evidence": [source(i) for i in (1, 2, 3, 4)],
+                    "evidence_type_revisions": [revision(i) for i in (1, 2, 3)]}
+        prepared = {"evidence": [{"evidence_id": "S1", "records": [{"evidence_ref": "E1"}]},
+                                 {"evidence_id": "S4", "records": []}]}
+        read = {"records": [{"evidence_id": "S2", "evidence_ref": "E2", "fields": {"evidence_id": "S3"}}]}
+        events = [{"tool_type": "evidence_read", "call_id": "read", "evidence": json.dumps(read)}]
+
+        def build(context, views, guidance=None):
+            payload = {"context": context, "read": json.loads(views[0]["text"])}
+            if guidance:
+                payload["evidence_type_guidance"] = guidance
+            return [{"role": "user", "content": json.dumps(payload)}]
+
+        def cost(messages, tools, model):
+            return len(messages[0]["content"])
+
+        with patch.object(service.investigation_context, "prepared", return_value=prepared), \
+                patch.object(service, "_input_tokens", side_effect=cost):
+            def run(data, budget):
+                return service._prepare_model_inputs(data, events, {}, build, [], budget,
+                                                     context_length=budget + 500, max_tokens=500)
+            legacy = dict(snapshot)
+            legacy.pop("evidence_type_guidance_version")
+            base, previous = run(legacy, 5000)
+            self.assertNotIn("guidance_input", previous)
+            self.assertNotIn("evidence_type_guidance", previous["info"])
+            size = cost(base, [], None)
+            tight, skipped = run(snapshot, size + 1)
+            self.assertEqual(tight, base)
+            self.assertNotIn("guidance_input", skipped)
+            self.assertEqual(skipped["info"]["evidence_type_guidance"]["omitted_revisions"], 2)
+            messages, result = run(snapshot, size + 500)
+
+        payload = json.loads(messages[0]["content"])
+        self.assertEqual(payload["context"], prepared)
+        self.assertEqual(payload["read"], read)
+        self.assertEqual(payload["evidence_type_guidance"], [{
+            "name": "Codes", "applies_to": ["S2"], "interpretation": "short", "rca_instructions": "Check the code."}])
+        info = result["info"]
+        self.assertEqual(info["evidence_type_guidance"]["omitted_for_budget"], [["S1"]])
+        self.assertEqual(info["evidence_type_guidance"]["unavailable_sources"], ["S4"])
+        self.assertEqual(info["visible_evidence_labels"], ["E1", "E2"])
+        self.assertEqual(info["reduction_steps"], [])
+        self.assertEqual(info["reserved_output_tokens"], 500)
+        self.assertEqual(info["estimated_input_tokens"], cost(messages, [], None))
+        self.assertLessEqual(info["estimated_input_tokens"], size + 500)
+
+    def test_read_schemas_yield_to_minimum_evidence_coverage(self):
+        state = {"investigation_context": {
+                     "evidence_tools": {"version": 1, "max_reads": 2, "max_result_chars": 2000},
+                     "evidence": [{"source_id": "file", "evidence_id": "S1",
+                                   "records": [{"record_number": 1, "original_record": {"id": 4}}]}]},
+                 "evidence_aliases": {"source:file:record:1": "E1"},
+                 "messages": [{"role": "system", "content": "Investigation"},
+                              {"role": "user", "content": "Check history."}],
+                 "catalog": {}, "budget": 5000, "model_turns": 1, "discovery_calls": 0,
+                 "execution_requests": 0, "evidence_reads": 0}
+        tools = service._available_tools(state)
+        self.assertIn("search_evidence", [t["function"]["name"] for t in tools])
+
+        def cost(messages, offered, model=None):
+            return 9000 if any(t["function"]["name"] == "read_evidence" for t in offered) else 2000
+
+        with patch.object(store, "execution_summary", return_value={"events": []}), \
+                patch.object(service, "_input_tokens", side_effect=cost):
+            messages, preparation = service._prepare_loop_inputs("request", state, tools)
+        self.assertEqual(preparation["info"]["evidence_tools_omitted"], "input_budget")
+        self.assertIn("E1", preparation["info"]["visible_evidence_labels"])
+        finish = next(t["function"] for t in tools if t["function"]["name"] == "finish_investigation")
+        refs = finish["parameters"]["properties"]["conclusion"]["properties"]["references"]
+        self.assertEqual(refs["items"]["enum"], ["E1"])
+        self.assertFalse(service.evidence_tools.TOOL_NAMES & {t["function"]["name"] for t in tools})
 
     def test_historical_then_current_scheduling(self):
         state = {"investigation_context": {
@@ -230,7 +480,8 @@ class ToolTests(unittest.TestCase):
         for kwargs in ({"policy": "manual"}, {"policy": "disabled"}, {"approved": False},
                        {"enabled": False}, {"schema": None}, {"kind": "general"}):
             self.collector(**kwargs)
-        self.assertEqual(list(service.catalog()), ["collector_" + eligible["id"]])
+        custom = [key for key, item in service.catalog().items() if item["kind"] == "custom"]
+        self.assertEqual(custom, ["collector_" + eligible["id"]])
 
     def test_auto_approved_uses_exact_version_and_server_audit(self):
         task = self.collector()
@@ -239,10 +490,16 @@ class ToolTests(unittest.TestCase):
         self.runner.assert_called_once()
         self.assertEqual(self.runner.call_args.args[1]["id"], task["latest_artifact"]["id"])
         with db.connect("server") as connection:
-            row = connection.execute("SELECT * FROM llm_tool_calls").fetchone()
+            row = connection.execute(
+                "SELECT * FROM llm_tool_calls WHERE request_id=? AND run_id=?",
+                (result["request_id"], "run-1")).fetchone()
             self.assertEqual(row["origin_userid"], "engineer")
             self.assertEqual((row["origin"], row["run_id"], row["status"]), ("AI", "run-1", "COMPLETED"))
-            self.assertEqual(connection.execute("SELECT state_json FROM llm_tool_requests").fetchone()["state_json"], "{}")
+            state = json.loads(connection.execute(
+                "SELECT state_json FROM llm_tool_requests WHERE id=?", (result["request_id"],)
+            ).fetchone()["state_json"])
+            self.assertEqual(set(state), {"explanation"})
+            self.assertEqual(state["explanation"]["status"], "COMPLETED")
 
     def test_assisted_waits_and_rejects_wrong_user_id_and_replay(self):
         task = self.collector(policy="ai-assisted")
@@ -262,7 +519,8 @@ class ToolTests(unittest.TestCase):
         pending = self.pending(self.collector(policy="ai-assisted"))
         self.assertEqual(self.confirm(pending, False)["status"], "CANCELLED")
         self.runner.assert_not_called()
-        self.assertEqual(self.model.complete_tool_turn.call_count, 1)
+        self.assertEqual(self.model.complete_tool_turn.call_count, 2)
+        self.model.explain_collector_evidence.assert_not_called()
 
     def test_expired_confirmation(self):
         pending = self.pending(self.collector(policy="ai-assisted"))
@@ -276,9 +534,10 @@ class ToolTests(unittest.TestCase):
         task = self.collector(policy="ai-assisted")
         pending = self.pending(task)
         tasks.set_artifact_policy(task["id"], task["latest_artifact"]["id"], enabled=False)
-        self.confirm(pending)
+        result = self.confirm(pending)
         self.runner.assert_not_called()
-        self.assertIn("no longer eligible", str(self.model.complete_tool_turn.call_args))
+        self.assertEqual(result["execution"]["failed"], 1)
+        self.assertIn("no longer eligible", str(self.model.explain_collector_evidence.call_args.args[0]))
 
     def test_new_version_never_replaces_confirmed_version(self):
         task = self.collector(policy="ai-assisted")
@@ -301,32 +560,152 @@ class ToolTests(unittest.TestCase):
         self.confirm(pending)
         self.runner.assert_not_called()
 
-    def test_invalid_arguments_count_towards_limit(self):
+    def test_invalid_arguments_are_rejected_before_reserving_execution(self):
         self.patch(config, "LH_LLM_TOOL_MAX_EXECUTION_REQUESTS", 1)
         task = self.collector()
-        self.model.complete_tool_turn.side_effect = [self.call(task, {"undeclared": "value"}), self.call(task)]
+        self.model.complete_tool_turn.side_effect = [
+            self.discover(task), self.call(task, {"undeclared": "value"}), self.call(task, call_id="corrected")]
         result = self.start()
-        self.assertEqual(result["status"], "FAILED")
-        self.runner.assert_not_called()
+        self.assertEqual(result["execution"]["rejected"], 1)
+        self.assertEqual(result["execution"]["succeeded"], 1)
+        self.runner.assert_called_once()
+        self.assertEqual(self.runner.call_args.args[3], {})
 
     def test_excessive_parallel_calls_rejected_before_any_execution(self):
         self.patch(config, "LH_LLM_TOOL_MAX_EXECUTION_REQUESTS", 1)
         task = self.collector()
         response = self.call(task)
         response["tool_calls"].extend(self.call(task, call_id="call-2")["tool_calls"])
-        self.model.complete_tool_turn.return_value = response
-        self.assertEqual(self.start()["status"], "FAILED")
+        self.model.complete_tool_turn.side_effect = [self.discover(task), response]
+        result = self.start()
+        self.assertEqual(result["status"], "FAILED")
+        self.assertIn("in one batch", result["response"])
         self.runner.assert_not_called()
+
+    def _run_investigation(self, responses):
+        from loghawk.api.services import investigation_store
+        user = {"userid": "engineer", "role": "User"}
+        key = investigation_store.create(user, "Check pod health", {})["id"]
+        self.model.complete_tool_turn.side_effect = responses
+        with patch.object(service, "_input_tokens", return_value=1000), \
+                patch.object(service, "_perform_explanation", side_effect=lambda rid, *_: rid):
+            rid = service.start([{"role": "user", "content": "Review saved pod evidence."}],
+                                "engineer", investigation_id=key)
+        return store.history_detail(rid, user)
+
+    def test_model_timeout_uses_saved_evidence_once(self):
+        from litellm.exceptions import Timeout as LiteLLMTimeout
+        error = LiteLLMTimeout("Connection timed out", model="qwen", llm_provider="ollama_chat")
+        self._assert_saved_evidence_recovery(error, "model_call_timeout")
+
+    @staticmethod
+    def _provider_error(detail="XML syntax error on line 26: unexpected EOF", provider="ollama_chat"):
+        from litellm.exceptions import InternalServerError
+        return InternalServerError("Ollama_chatException - " + json.dumps({"error": detail}),
+                                   model="bonsai-2:9b", llm_provider=provider)
+
+    def test_ollama_tool_parse_error_uses_saved_evidence_once(self):
+        self._assert_saved_evidence_recovery(self._provider_error(), "tool_call_parse_error")
+
+    def _assert_saved_evidence_recovery(self, error, trigger):
+        task = self.collector()
+        check = {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "check", "type": "function", "function": {"name": "record_current_check",
+                "arguments": json.dumps({"required": False, "status": "not_required",
+                    "reason": "Only saved pod observations were requested.",
+                    "skip_reason": "none", "collector_references": []})}}]}
+        claim = {"text": "The collector reported healthy pods.", "references": ["E1"]}
+        result = {"observations": [claim], "hypotheses": [], "contradictions": [],
+                  "missing_evidence": [], "conclusion": claim, "next_steps": []}
+        self.patch(config, "LH_LLM_TOOL_MODEL_CALL_TIMEOUT_SECONDS", 50)
+        self.patch(config, "LH_LLM_TOOL_MAX_MODEL_TURNS", 6)
+        history = self._run_investigation([
+            check, self.discover(task), self.call(task),
+            error,
+            {"role": "assistant", "content": json.dumps(result)}])
+        failed, recovered = history["invocations"][-2:]
+        self.assertEqual((failed["status"], recovered["stage"], recovered["status"]),
+                         ("FAILED", "finish_recovery", "COMPLETED"))
+        recovery = self.model.complete_tool_turn.call_args
+        self.assertEqual(recovery.args[1], [])
+        schema = recovery.kwargs["response_schema"]
+        self.assertEqual(schema, service.assessment.citation_schema(service.assessment.ASSESSMENT_SCHEMA, ["E1"]))
+        self.assertIn(service._json(schema), recovery.args[0][0]["content"])
+        self.assertLessEqual(recovery.kwargs["timeout"], 50)
+        payload = json.loads(recovery.args[0][-1]["content"])
+        self.assertEqual(payload["finalization"]["kind"], trigger)
+        self.assertIn("healthy", str(payload["evidence"]))
+        execution = history["execution"]
+        self.assertEqual(execution["assessment"]["conclusion"]["text"], claim["text"])
+        self.assertEqual(execution["loop_progress"]["model_turns"], 5)
+        self.assertFalse(execution["loop_progress"]["partial"])
+        self.runner.assert_called_once()
+
+    def test_recovery_timeout_stops_and_unrelated_errors_do_not_retry(self):
+        for error, turns, count in [(TimeoutError("timed out"), 3, 2),
+                                    (TimeoutError("last turn"), 1, 1),
+                                    (self._provider_error(), 1, 1),
+                                    (self._provider_error("model unavailable"), 3, 1),
+                                    (self._provider_error(provider="bedrock"), 3, 1),
+                                    (ValueError("timeout"), 3, 1)]:
+            with self.subTest(error=error), patch.object(config, "LH_LLM_TOOL_MAX_MODEL_TURNS", turns):
+                history = self._run_investigation([error, TimeoutError("final timed out")])
+                self.assertEqual(len(history["invocations"]), count)
+                self.assertTrue(history["execution"]["loop_progress"]["partial"])
+        self.runner.assert_not_called()
+
+    def test_ollama_parse_error_during_json_recovery_stops(self):
+        self.patch(config, "LH_LLM_TOOL_MAX_MODEL_TURNS", 4)
+        error = self._provider_error()
+        history = self._run_investigation([error, error])
+        self.assertEqual(self.model.complete_tool_turn.call_count, 2)
+        self.assertTrue(history["execution"]["loop_progress"]["partial"])
+        self.runner.assert_not_called()
+
+    def test_finish_rejection_identifies_both_string_arrays(self):
+        def turn(key, name, **payload):
+            return {"role": "assistant", "content": "", "tool_calls": [{
+                "id": key, "type": "function",
+                "function": {"name": name, "arguments": json.dumps(payload)}}]}
+
+        self.patch(config, "LH_LLM_TOOL_MAX_MODEL_TURNS", 8)
+        task = self.collector()
+        claim = {"text": "The collector reported healthy pods.", "references": ["E1"]}
+        common = dict(observations=[claim], hypotheses=[], contradictions=[], conclusion=claim,
+                      runbook_search={"requested": False, "reason": "Only saved pod evidence requested."})
+        history = self._run_investigation([
+            turn("check", "record_current_check", required=False, status="not_required",
+                 reason="Historical records only.", skip_reason="none", collector_references=[]),
+            self.discover(task), self.call(task),
+            turn("bad", "finish_investigation", **common, missing_evidence=[claim], next_steps=[claim]),
+            turn("fixed", "finish_investigation", **common,
+                 missing_evidence=["No traces."], next_steps=["Check traces."])])
+        rejected = next(e for e in history["events"] if e["status"] == "REJECTED")
+        feedback = rejected["result_text"]
+        self.assertIn("must have type string", feedback)
+        correction = json.loads(feedback.split("Assessment format correction:\n")[1])
+        self.assertEqual(correction["invalid_fields"], ["missing_evidence", "next_steps"])
+        messages = self.model.complete_tool_turn.call_args.args[0]
+        self.assertTrue(any(m.get("role") == "tool" and feedback in m["content"] for m in messages))
+        self.assertEqual(history["execution"]["assessment"]["next_steps"], ["Check traces."])
+        self.runner.assert_called_once()
 
     def test_timeout_after_model_prevents_execution(self):
         task = self.collector()
         clock = [0]
         self.patch(service.time, "monotonic", lambda: clock[0])
-        def slow(*args, **kwargs):
+
+        def respond(*args, **kwargs):
+            if self.model.complete_tool_turn.call_count == 1:
+                return self.discover(task)
             clock[0] = 121
             return self.call(task)
-        self.model.complete_tool_turn.side_effect = slow
-        self.assertEqual(self.start()["status"], "FAILED")
+
+        self.model.complete_tool_turn.side_effect = respond
+        result = self.start()
+        self.assertEqual(result["status"], "FAILED")
+        self.assertIn("budget exhausted", result["response"])
+        self.assertEqual(self.model.complete_tool_turn.call_count, 2)
         self.runner.assert_not_called()
 
     def test_human_wait_does_not_consume_processing_budget(self):
@@ -341,7 +720,7 @@ class ToolTests(unittest.TestCase):
         task = self.collector(policy="ai-assisted")
         response = self.call(task)
         response["tool_calls"].extend(self.call(task, call_id="call-2")["tool_calls"])
-        self.model.complete_tool_turn.side_effect = [response, {"role": "assistant", "content": "Done"}]
+        self.model.complete_tool_turn.side_effect = [self.discover(task), response]
         first = self.start()
         second = self.confirm(first)
         self.assertEqual(second["status"], "PENDING")
@@ -353,8 +732,11 @@ class ToolTests(unittest.TestCase):
 
     def test_model_failure_does_not_retry_completed_collector(self):
         task = self.collector()
-        self.model.complete_tool_turn.side_effect = [self.call(task), RuntimeError("Model unavailable")]
-        self.assertEqual(self.start()["status"], "FAILED")
+        self.model.explain_collector_evidence.side_effect = RuntimeError("Model unavailable")
+        result = self.pending(task)
+        self.assertEqual(result["status"], "FAILED")
+        self.assertEqual(result["execution"]["succeeded"], 1)
+        self.assertIn("Model unavailable", result["response"])
         self.runner.assert_called_once()
 
     def test_concurrent_confirmation_claims_only_once(self):
@@ -385,9 +767,12 @@ class ToolTests(unittest.TestCase):
         self.patch(config, "LH_LLM_API_KEY", "private-example-key")
         self.runner.return_value = {"run_id": "run-1", "status": "COMPLETED", "password": "do-not-show",
                                     "stdout": "private-example-key " + "a" * 10000}
-        self.pending(self.collector())
-        messages = self.model.complete_tool_turn.call_args.args[0]
-        text = next(m["content"] for m in messages if m["role"] == "tool")
+        result = self.pending(self.collector())
+        self.assertEqual(result["execution"]["succeeded"], 1)
+        messages = self.model.explain_collector_evidence.call_args.args[0]
+        evidence = json.loads(messages[-1]["content"])["evidence"]
+        self.assertEqual(len(evidence), 1)
+        text = json.dumps(evidence[0], ensure_ascii=False, separators=(",", ":"))
         self.assertLessEqual(len(text), 2000)
         self.assertNotIn("private-example-key", text)
         self.assertNotIn("do-not-show", text)
@@ -461,7 +846,7 @@ class ToolTests(unittest.TestCase):
 
     def test_console_schema_editor_tracks_versions_and_cancel(self):
         import asyncio
-        from loghawk.cli.hawk_console import HawkConsole
+        from loghawk.cli.hawk_console import CollectorArgumentReviewScreen, HawkConsole
         from textual.widgets import TextArea, Button, Input
 
         async def no_mount(self):
@@ -487,6 +872,12 @@ class ToolTests(unittest.TestCase):
                 app._finish_tool_chat({"status": "PENDING", "request_id": "r", "response": "Confirm",
                                        "pending": {"collector": "pods", "version": "1", "arguments": {}, "confirmation_id": "c"}})
                 self.assertEqual(app._pending_collector_call["confirmation_id"], "c")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, CollectorArgumentReviewScreen)
+                self.assertTrue(app.query_one("#llm-input", Input).disabled)
+                app.screen.dismiss({"status": "CANCELLED", "response": "Cancelled"})
+                await pilot.pause()
+                self.assertIsNone(app._pending_collector_call)
                 self.assertFalse(app.query_one("#llm-input", Input).disabled)
         asyncio.run(check())
 
@@ -589,33 +980,32 @@ class ToolTests(unittest.TestCase):
             engine.dispose()
 
     def test_migration_preserves_existing_versions_for_both_roles(self):
-        from sqlalchemy import create_engine, MetaData, inspect
-        from alembic.migration import MigrationContext
-        from alembic.operations import Operations
-        from types import SimpleNamespace
-        migration = importlib.import_module("loghawk.database.migrations.versions.0014_collector_tool_calling")
+        from sqlalchemy import create_engine, inspect
+        from alembic import command
+        from alembic.config import Config
         for role in ("console", "server"):
             engine = create_engine("sqlite://")
             try:
-                old = MetaData()
-                for table in models.metadata_for_role(role).sorted_tables:
-                    if table.name.startswith("llm_tool_"):
-                        continue
-                    clone = table.to_metadata(old)
-                    if clone.name == "task_artifacts":
-                        clone._columns.remove(clone.c.arguments_schema_json)
-                    if clone.name == "collector_registry":
-                        clone._columns.remove(clone.c.execution_policy)
-                old.create_all(engine)
-                with engine.begin() as conn:
+                with self.subTest(role=role), engine.connect() as conn:
+                    cfg = Config(str(ROOT / "alembic.ini"))
+                    cfg.set_main_option("script_location", str(ROOT / "src/loghawk/database/migrations"))
+                    cfg.attributes.update(connection=conn, database_role=role)
+                    command.upgrade(cfg, "0013_task_description")
+                    columns = inspect(conn).get_columns("task_artifacts")
+                    self.assertNotIn("arguments_schema_json", {col["name"] for col in columns})
+                    self.assertNotIn("llm_tool_requests", inspect(conn).get_table_names())
                     conn.exec_driver_sql("INSERT INTO tasks (id,name,description,artifact_type,created_at,updated_at) VALUES ('t','kept','test','python','now','now')")
                     conn.exec_driver_sql("INSERT INTO task_artifacts (id,task_id,version,content,created_at) VALUES ('v','t',1,'print(42)','now')")
-                    context = SimpleNamespace(config=SimpleNamespace(attributes={"database_role": role}))
-                    with patch.object(migration, "op", Operations(MigrationContext.configure(conn))), patch.object(migration, "context", context):
-                        migration.upgrade()
+                    conn.commit()
+                    command.upgrade(cfg, "0014_collector_tool_calling")
                     self.assertEqual(conn.exec_driver_sql("SELECT content FROM task_artifacts").scalar(), "print(42)")
                     self.assertIn("arguments_schema_json", {c["name"] for c in inspect(conn).get_columns("task_artifacts")})
-                    self.assertEqual("llm_tool_requests" in inspect(conn).get_table_names(), role == "server")
+                    tables = inspect(conn).get_table_names()
+                    for table in ("llm_tool_requests", "llm_tool_calls"):
+                        self.assertEqual(table in tables, role == "server")
+                    if role == "server":
+                        columns = inspect(conn).get_columns("collector_registry")
+                        self.assertIn("execution_policy", {col["name"] for col in columns})
             finally:
                 engine.dispose()
 

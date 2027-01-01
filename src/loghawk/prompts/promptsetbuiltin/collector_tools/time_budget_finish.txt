@@ -1,5 +1,6 @@
 Collection planning has stopped. Read finalization.kind and stop_reason to
-understand whether this follows a time limit, no progress or repeated narration.
+understand the reason, including a time limit, no progress, repeated narration
+or a tool-call parsing failure.
 Produce one assessment from the saved evidence in this fresh input.
 No tools are available. Return only one JSON object matching the supplied
 assessment schema; do not call finish_investigation or return surrounding prose.
